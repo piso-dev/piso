@@ -364,20 +364,21 @@ type Store struct {
 // Record is the log-safe request record (this package's persistence/live
 // shape; the model has the API shape — the server converts).
 type Record struct {
-	ID        string    `json:"id"`
-	Worker    string    `json:"worker"`
-	Slug      string    `json:"slug,omitempty"`
-	Ts        time.Time `json:"ts"`
-	Method    string    `json:"method"`
-	Scheme    string    `json:"scheme"`
-	Host      string    `json:"host"`
-	Path      string    `json:"path"`
-	Status    int       `json:"status"`
-	Action    string    `json:"action"`
-	Reasons   []string  `json:"reasons"`
-	Findings  []Finding `json:"findings"`
-	RequestID string    `json:"requestId"`
-	Retryable bool      `json:"retryable"`
+	Usage     *RequestUsage `json:"usage,omitempty"`
+	ID        string        `json:"id"`
+	Worker    string        `json:"worker"`
+	Slug      string        `json:"slug,omitempty"`
+	Ts        time.Time     `json:"ts"`
+	Method    string        `json:"method"`
+	Scheme    string        `json:"scheme"`
+	Host      string        `json:"host"`
+	Path      string        `json:"path"`
+	Status    int           `json:"status"`
+	Action    string        `json:"action"`
+	Reasons   []string      `json:"reasons"`
+	Findings  []Finding     `json:"findings"`
+	RequestID string        `json:"requestId"`
+	Retryable bool          `json:"retryable"`
 	// Worker-context labels snapshotted from WorkerCtx at record time
 	// (folder/path, git repo, branch, commit, pi model). Enriched in
 	// AppendLog when the row doesn't already carry a label.

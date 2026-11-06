@@ -197,6 +197,11 @@ func (s *Store) openActivityDB(path string) error {
 		s.activitiesDB = nil
 		return err
 	}
+	if err := s.initUsage(); err != nil {
+		db.Close()
+		s.activitiesDB = nil
+		return err
+	}
 	return nil
 }
 

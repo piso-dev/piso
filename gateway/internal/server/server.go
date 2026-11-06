@@ -518,6 +518,11 @@ func (s *Server) routes(mux *http.ServeMux) {
 		w.WriteHeader(204)
 	})
 
+	// Durable model usage, independent of the bounded request log.
+	mux.HandleFunc("GET /api/v1/usage", s.handleUsage)
+	mux.HandleFunc("GET /api/v1/usage/prices", s.handleUsagePrices)
+	mux.HandleFunc("PUT /api/v1/usage/prices", s.handleUsagePrices)
+
 	// request log
 	mux.HandleFunc("GET /api/v1/requests", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, s.Store.Records(200))
