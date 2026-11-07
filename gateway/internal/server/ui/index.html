@@ -1233,6 +1233,15 @@
         gap: 16px;
       }
       /* Verdict and cost are one outcome column, not separate grid cells. */
+      dialog.provider-pricing-dialog { width: min(1100px, calc(100vw - 32px)); }
+      .provider-pricing-table { overflow-x: auto; margin-top: 18px; }
+      .provider-pricing-table table { width: 100%; border-collapse: collapse; font-size: 13px; }
+      .provider-pricing-table caption { text-align: left; color: var(--muted); padding-bottom: 10px; }
+      .provider-pricing-table th, .provider-pricing-table td { text-align: left; padding: 12px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+      .provider-pricing-table th { font-weight: 550; }
+      .provider-pricing-table tbody th { min-width: 160px; max-width: 260px; overflow-wrap: anywhere; }
+      .provider-pricing-table td { font-variant-numeric: tabular-nums; }
+      .provider-pricing-table button { display: block; margin-bottom: 6px; }
       .traffic-outcome {
         display: flex;
         flex-direction: column;
@@ -3479,6 +3488,9 @@
             if (current !== cursor) parent.insertBefore(current, cursor);
             if (current.nodeType === 1) {
               for (const attr of [...current.attributes]) {
+                // Expanded state belongs to the reader, not the rendered HTML.
+                // Removing and restoring it triggers native toggle/layout work.
+                if (attr.name === "open" && current.matches("details[data-key]")) continue;
                 if (!next.hasAttribute(attr.name)) current.removeAttribute(attr.name);
               }
               for (const attr of [...next.attributes]) {
@@ -3499,8 +3511,8 @@
         }
         patchChildren(box, template.content);
         box.querySelectorAll("details[data-key]").forEach((d) => {
-          if (open.has(d.dataset.key)) d.open = true;
-          if (focusKey === d.dataset.key)
+          if (open.has(d.dataset.key) && !d.open) d.open = true;
+          if (focusKey === d.dataset.key && !focused?.isConnected)
             d.querySelector("summary")?.focus({ preventScroll: true });
         });
         // Restore unconditionally, focus or not: this is the same page, so the
@@ -5029,7 +5041,7 @@
           if (!groups.has(row.worker)) groups.set(row.worker, []);
           groups.get(row.worker).push(row);
         }
-        return `<details class="record" data-key="worker-spend"><summary><span class="record-title"><strong>Worker spend</strong><small>Choose a period; expand a worker for model totals.</small></span></summary><div class="record-body"><form id="spendForm" class="toolbar search-row"><label>From<input id="spendFrom" type="datetime-local" required value="${esc(spendUI.from)}"></label><label>To<input id="spendTo" type="datetime-local" required value="${esc(spendUI.to)}"></label><button type="submit">Show spend</button></form><p>USD. Gateway-visible model requests only. Older requests and gateway-bypassing traffic are excluded; unknown costs are not counted as free.</p>${button("Set model pricing", "usage-price", "", "quiet")}${spendUI.error ? `<p role="alert">${esc(spendUI.error)}</p>` : ""}${spendUI.result ? `<p>${esc(new Date(spendUI.result.from).toLocaleString())} to ${esc(new Date(spendUI.result.to).toLocaleString())}</p>${[...groups].map(([worker, rows]) => record(`spend-${worker}`, worker, "", "", rows.map(r => `<p>${esc(r.provider)} / ${esc(r.model || "Unknown model")}: ${esc(usageSummary([r]))}</p>`).join(""), usageSummary(rows))).join("") || "<p>No model requests recorded in this period.</p>"}` : ""}</div></details>`;
+        return `<details class="record" data-key="worker-spend"><summary><span class="record-title"><strong>Worker spend</strong><small>Choose a period; expand a worker for model totals.</small></span></summary><div class="record-body"><form id="spendForm" class="toolbar search-row"><label>From<input id="spendFrom" type="datetime-local" required value="${esc(spendUI.from)}"></label><label>To<input id="spendTo" type="datetime-local" required value="${esc(spendUI.to)}"></label><button type="submit">Show spend</button></form><p>USD. Gateway-visible model requests only. Older requests and gateway-bypassing traffic are excluded; unknown costs are not counted as free.</p>${spendUI.error ? `<p role="alert">${esc(spendUI.error)}</p>` : ""}${spendUI.result ? `<p>${esc(new Date(spendUI.result.from).toLocaleString())} to ${esc(new Date(spendUI.result.to).toLocaleString())}</p>${[...groups].map(([worker, rows]) => record(`spend-${worker}`, worker, "", "", rows.map(r => `<p>${esc(r.provider)} / ${esc(r.model || "Unknown model")}: ${esc(usageSummary([r]))}</p>`).join(""), usageSummary(rows))).join("") || "<p>No model requests recorded in this period.</p>"}` : ""}</div></details>`;
       }
       async function loadSpend() {
         const generation = ++spendUI.generation;
@@ -5045,22 +5057,41 @@
         }
         if (view === "traffic") renderTraffic();
       }
-      async function usagePriceDialog() {
-        const prices = await api("usage/prices");
-        formDialog("Model pricing", "USD per million tokens. Provider is the endpoint prefix, for example https://api.example.com/v1. Prices are snapshotted when a request starts; changes affect future requests only. Blank cache rates mean unknown.",
-          field("provider", "Provider URL", "", {required: true, full: true}) + field("model", "Model ID", "", {required: true, full: true}) +
-          field("input", "Input", "", {required: true}) + field("output", "Output", "", {required: true}) +
-          field("cacheRead", "Cache read", "") + field("cacheWrite", "Cache write", "") +
-          `<div class="field full">${prices.map(p => `<p>${esc(p.provider)} / ${esc(p.model)}: input ${esc(p.input)}, output ${esc(p.output)}, cache read ${esc(p.cacheRead ?? "unknown")}, cache write ${esc(p.cacheWrite ?? "unknown")}</p>`).join("")}</div>`,
-          "Save pricing", async values => {
-            const price = {provider: values.provider.trim().replace(/\/$/, ""), model: values.model.trim()};
+      async function providerPricing(id, refresh = false) {
+        const provider = (data.provider?.providers || []).find(p => p.id === id);
+        if (!provider) return;
+        const result = await api(`pi-provider/pricing?id=${enc(id)}`, refresh ? "POST" : "GET");
+        const rates = new Map(result.prices.map(p => [p.model, p]));
+        const models = [...new Set([...(provider.models || []), ...rates.keys()])].sort();
+        const state = result.state;
+        const rate = value => value == null ? "Unknown" : `$${value}`;
+        mountDialog(`Pricing for ${provider.name || id}`,
+          `<p>USD per million tokens. Rates are snapshotted for each request; changes affect future requests only. Provider-reported request cost takes precedence.</p>
+           <p>${result.automatic ? "Automatic pricing from OpenRouter. Refreshed daily." : "Automatic pricing unavailable for this provider. Add manual rates below."}</p>
+           ${state.fetchedAt ? `<p>Last fetched ${esc(new Date(state.fetchedAt).toLocaleString())}</p>` : ""}
+           ${state.error ? `<p role="alert">${esc(state.error)}</p>` : ""}
+           <div class="actions">${result.automatic ? button("Refresh pricing", "provider-pricing-refresh", id) : ""}${button("Add manual rates", "provider-price-add", id)}</div>
+           <div class="provider-pricing-table"><table><caption>Model rates and pricing source</caption><thead><tr><th>Model</th><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th><th>Source</th><th>Actions</th></tr></thead><tbody>${models.map(model => {
+             const p = rates.get(model);
+             return `<tr><th scope="row">${esc(model)}</th><td>${esc(rate(p?.input))}</td><td>${esc(rate(p?.output))}</td><td>${esc(rate(p?.cacheRead))}</td><td>${esc(rate(p?.cacheWrite))}</td><td>${esc(p?.source === "manual" ? "Manual override" : p ? "OpenRouter" : "Unavailable")}${p?.stale ? " (stale)" : ""}${p?.incomplete ? " — extra charges not covered" : ""}</td><td><button type="button" class="small quiet" data-action="provider-price-edit" data-id="${esc(id)}" data-model="${esc(model)}">Override rates</button>${p?.source === "manual" ? `<button type="button" class="small quiet" data-action="provider-price-reset" data-id="${esc(id)}" data-model="${esc(model)}">Reset to automatic</button>` : ""}</td></tr>`;
+           }).join("")}</tbody></table></div>${models.length ? "" : "<p>No model rates available yet.</p>"}`, "provider-pricing-dialog");
+      }
+      async function providerPriceEdit(id, model = "") {
+        const result = await api(`pi-provider/pricing?id=${enc(id)}`);
+        const p = result.prices.find(p => p.model === model) || {};
+        formDialog("Manual pricing override", "USD per million tokens. Overrides survive automatic refreshes. Prices are snapshotted when a request starts; changes affect future requests only. Blank cache rates mean unknown, not free.",
+          field("model", "Model ID", model, {required: true, full: true}) +
+          field("input", "Input", p.input ?? "", {required: true}) + field("output", "Output", p.output ?? "", {required: true}) +
+          field("cacheRead", "Cache read", p.cacheRead ?? "") + field("cacheWrite", "Cache write", p.cacheWrite ?? ""),
+          "Save override", async values => {
+            const price = {model: values.model.trim()};
             for (const key of ["input", "output", "cacheRead", "cacheWrite"]) {
               if (!values[key].trim() && key.startsWith("cache")) continue;
               if (!values[key].trim() || !Number.isFinite(Number(values[key])) || Number(values[key]) < 0) throw new Error("Prices must be nonnegative numbers.");
               price[key] = Number(values[key]);
             }
-            await api("usage/prices", "PUT", price);
-            return "Pricing saved for future requests.";
+            await api(`pi-provider/pricing?id=${enc(id)}`, "PUT", price);
+            return "Pricing override saved for future requests.";
           });
       }
       function renderTraffic() {
@@ -6377,6 +6408,7 @@ function gitBindInputs() {
           ${driftAlert}${driftNote}${unknown}
           <div class="provider-card-actions">
             ${button("Edit", "provider-edit", p.id, "small")}
+            ${button("Pricing", "provider-pricing", p.id, "small")}
             ${button("Delete", "provider-delete", p.id, "small danger")}
           </div>
         </article>`;
@@ -7963,7 +7995,14 @@ function gitBindInputs() {
         if (!b || b.disabled) return;
         b.disabled = true;
         try {
-          if (b.dataset.action === "usage-price") await usagePriceDialog();
+          if (b.dataset.action === "provider-pricing") await providerPricing(b.dataset.id);
+          else if (b.dataset.action === "provider-pricing-refresh") await providerPricing(b.dataset.id, true);
+          else if (b.dataset.action === "provider-price-add") await providerPriceEdit(b.dataset.id);
+          else if (b.dataset.action === "provider-price-edit") await providerPriceEdit(b.dataset.id, b.dataset.model);
+          else if (b.dataset.action === "provider-price-reset") {
+            await api(`pi-provider/pricing?id=${enc(b.dataset.id)}`, "DELETE", {model: b.dataset.model});
+            await providerPricing(b.dataset.id);
+          }
           else await action(b.dataset.action, b.dataset.id, b);
         } catch (error) {
           errorDialog(error);
@@ -8007,10 +8046,13 @@ function gitBindInputs() {
           try {
             const r = JSON.parse(e.data);
             if (!r.id) return;
-            data.requests = [
-              r,
-              ...list("requests").filter((x) => x.id !== r.id),
-            ].slice(0, 300);
+            const records = list("requests");
+            const index = records.findIndex((x) => x.id === r.id);
+            // A usage update is not a new request. Preserve ordering (including
+            // equal timestamps) and replace rather than mutate frozen records.
+            data.requests = index < 0
+              ? [r, ...records].slice(0, 300)
+              : records.map((previous, i) => i === index ? r : previous);
             loaded.add("requests");
             renderGlobal();
             if (view === "traffic" && !paused) renderTraffic();

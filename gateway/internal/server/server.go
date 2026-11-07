@@ -230,6 +230,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/pi-provider/activate", s.handleActivatePiProvider)
 	mux.HandleFunc("POST /api/v1/pi-provider/delete", s.handleDeletePiProvider)
 	mux.HandleFunc("GET /api/v1/pi-provider/models", s.handleGetPiProviderModels)
+	for _, method := range []string{"GET", "POST", "PUT", "DELETE"} {
+		mux.HandleFunc(method+" /api/v1/pi-provider/pricing", s.handleProviderPricing)
+	}
 
 	mux.HandleFunc("GET /api/v1/secrets", func(w http.ResponseWriter, r *http.Request) {
 		recs := s.Store.Secrets()

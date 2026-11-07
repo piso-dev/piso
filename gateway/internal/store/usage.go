@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 )
 
 // Prices are USD per million tokens. Input excludes cache reads/writes.
@@ -17,6 +18,10 @@ type UsagePrice struct {
 	Output     float64  `json:"output"`
 	CacheRead  *float64 `json:"cacheRead,omitempty"`
 	CacheWrite *float64 `json:"cacheWrite,omitempty"`
+	Source     string   `json:"source,omitempty"`
+	FetchedAt  int64    `json:"fetchedAt,omitempty"`
+	Incomplete bool     `json:"incomplete,omitempty"` // catalog advertises charges we cannot quantify
+	Stale      bool     `json:"stale,omitempty"`
 }
 
 type RequestUsage struct {
@@ -56,6 +61,13 @@ CREATE INDEX IF NOT EXISTS usage_time ON request_usage(started_at);
 CREATE TABLE IF NOT EXISTS usage_prices (
  provider TEXT NOT NULL, model TEXT NOT NULL, detail TEXT NOT NULL,
  PRIMARY KEY(provider, model)
+);
+CREATE TABLE IF NOT EXISTS usage_catalog_prices (
+ provider TEXT NOT NULL, model TEXT NOT NULL, detail TEXT NOT NULL,
+ PRIMARY KEY(provider, model)
+);
+CREATE TABLE IF NOT EXISTS usage_catalogs (
+ provider TEXT PRIMARY KEY, detail TEXT NOT NULL
 );
 `
 
@@ -163,12 +175,19 @@ func (s *Store) UsagePrice(provider, model string) *UsagePrice {
 	}
 	provider, model = NormalizeProviderKey(provider), strings.TrimSpace(model)
 	var b string
-	if s.activitiesDB.QueryRow(`SELECT detail FROM usage_prices WHERE provider=? AND model=?`, provider, model).Scan(&b) != nil {
+	manual := s.activitiesDB.QueryRow(`SELECT detail FROM usage_prices WHERE provider=? AND model=?`, provider, model).Scan(&b) == nil
+	if !manual && s.activitiesDB.QueryRow(`SELECT detail FROM usage_catalog_prices WHERE provider=? AND model=?`, provider, model).Scan(&b) != nil {
 		return nil
 	}
 	var p UsagePrice
 	if json.Unmarshal([]byte(b), &p) != nil {
 		return nil
+	}
+	if manual {
+		p.Source = "manual"
+	} else {
+		state := s.UsageCatalog(provider)
+		p.Stale = state.Error != "" || time.Now().UnixMilli()-p.FetchedAt > (24*time.Hour).Milliseconds()
 	}
 	return &p
 }
@@ -197,11 +216,12 @@ func (s *Store) SetUsagePrice(p UsagePrice) error {
 	if s.activitiesDB == nil {
 		return errors.New("usage storage unavailable")
 	}
+	p.Provider = NormalizeProviderKey(p.Provider)
+	p.Model = strings.TrimSpace(p.Model)
 	if p.Provider == "" || p.Model == "" || len(p.Provider) > 512 || len(p.Model) > 256 {
 		return fmt.Errorf("provider and model required (max 512/256 characters)")
 	}
-	p.Provider = NormalizeProviderKey(p.Provider)
-	p.Model = strings.TrimSpace(p.Model)
+	p.Source, p.FetchedAt, p.Incomplete, p.Stale = "manual", 0, false, false
 	for _, v := range []*float64{&p.Input, &p.Output, p.CacheRead, p.CacheWrite} {
 		if v != nil && (*v < 0 || math.IsNaN(*v) || math.IsInf(*v, 0)) {
 			return errors.New("prices must be finite nonnegative USD per million tokens")
@@ -217,7 +237,7 @@ func (s *Store) SetUsagePrice(p UsagePrice) error {
 
 func (u *RequestUsage) Estimate() {
 	p := u.Price
-	if p == nil || u.CacheRead > 0 && p.CacheRead == nil || u.CacheWrite > 0 && p.CacheWrite == nil {
+	if p == nil || p.Incomplete || u.CacheRead > 0 && p.CacheRead == nil || u.CacheWrite > 0 && p.CacheWrite == nil {
 		return
 	}
 	cost := float64(u.Input)*p.Input + float64(u.Output)*p.Output

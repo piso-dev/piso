@@ -245,6 +245,12 @@ func (s *Server) handlePutPiProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if automaticPricing(pointer.BaseURL) && !piProviderIsLocal(pointer) {
+		// Pricing failure must not prevent saving a working provider.
+		if err := s.refreshProviderPricing(r.Context(), pointer); err != nil {
+			warning = joinWarning(warning, "pricing refresh failed; see Pricing")
+		}
+	}
 	publishWarning := s.publishPiProvider()
 	s.applyPiProviders()
 	view := s.piProviderViewByID(id)
@@ -825,7 +831,13 @@ func (s *Server) handleGetPiProviderModels(w http.ResponseWriter, r *http.Reques
 	// Cached models only describe the same endpoint; a changed URL must not
 	// fall back to another provider's catalog.
 	cached := saved != nil && saved.BaseURL == baseURL
-	ids, err := s.providerModelIDs(r.Context(), rec.Value, baseURL)
+	ids, prices, err := s.providerCatalog(r.Context(), rec.Value, baseURL)
+	if cached && automaticPricing(baseURL) {
+		if saveErr := s.saveProviderPricing(baseURL, prices, err); saveErr != nil {
+			writeJSON(w, 503, map[string]string{"error": "pricing storage unavailable"})
+			return
+		}
+	}
 	if err != nil {
 		// Record the failure for the saved endpoint but keep serving its
 		// cached list so the user can still pick a model. A changed URL has no
@@ -923,39 +935,51 @@ func piProviderEndpoint(kind, baseURL string) (string, string, error) {
 	return piProviderKindRemote, baseURL, nil
 }
 
-// providerModelIDs calls <baseURL>/models with the real key. Only model IDs
-// come back; the response body is never logged or forwarded.
-func (s *Server) providerModelIDs(ctx context.Context, apiKey, baseURL string) ([]string, error) {
+// providerCatalog returns only sanitized IDs and supported pricing fields.
+// The upstream response and credentials are never logged or forwarded.
+func (s *Server) providerCatalog(ctx context.Context, apiKey, baseURL string) ([]string, []store.UsagePrice, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
 	endpoint, err := url.JoinPath(strings.TrimRight(baseURL, "/"), "models")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
-	resp, err := s.httpClient().Do(req)
+	client := *s.httpClient()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (8<<20)+1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if len(body) > 8<<20 {
+		return nil, nil, fmt.Errorf("provider catalog too large")
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("provider returned HTTP %d", resp.StatusCode)
+		return nil, nil, fmt.Errorf("provider returned HTTP %d", resp.StatusCode)
 	}
 	var payload struct {
 		Data []struct {
-			ID string `json:"id"`
+			ID      string                     `json:"id"`
+			Pricing map[string]json.RawMessage `json:"pricing"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	if payload.Data == nil {
+		return nil, nil, fmt.Errorf("missing model catalog")
+	}
+	prices := []store.UsagePrice{}
 	ids := make([]string, 0, len(payload.Data))
 	seen := map[string]bool{}
 	for _, m := range payload.Data {
@@ -965,8 +989,13 @@ func (s *Server) providerModelIDs(ctx context.Context, apiKey, baseURL string) (
 		}
 		seen[id] = true
 		ids = append(ids, id)
+		if automaticPricing(baseURL) {
+			if p := openRouterPrice(baseURL, id, m.Pricing); p != nil {
+				prices = append(prices, *p)
+			}
+		}
 	}
-	return ids, nil
+	return ids, prices, nil
 }
 
 // cleanModelIDs normalizes catalog ids supplied by the provider picker:
