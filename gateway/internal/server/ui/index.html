@@ -1229,8 +1229,30 @@
       }
       .traffic > summary {
         display: grid;
-        grid-template-columns: 12px 68px 64px minmax(0, 1fr) 94px;
+        grid-template-columns: 12px 68px 64px minmax(0, 1fr) minmax(112px, max-content);
         gap: 16px;
+      }
+      /* Verdict and cost are one outcome column, not separate grid cells. */
+      dialog.provider-pricing-dialog { width: min(1100px, calc(100vw - 32px)); }
+      .provider-pricing-table { overflow-x: auto; margin-top: 18px; }
+      .provider-pricing-table table { width: 100%; border-collapse: collapse; font-size: 13px; }
+      .provider-pricing-table caption { text-align: left; color: var(--muted); padding-bottom: 10px; }
+      .provider-pricing-table th, .provider-pricing-table td { text-align: left; padding: 12px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+      .provider-pricing-table th { font-weight: 550; }
+      .provider-pricing-table tbody th { min-width: 160px; max-width: 260px; overflow-wrap: anywhere; }
+      .provider-pricing-table td { font-variant-numeric: tabular-nums; }
+      .provider-pricing-table button { display: block; margin-bottom: 6px; }
+      .traffic-outcome {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+        gap: 6px;
+      }
+      .traffic-cost {
+        color: var(--muted);
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
       }
       .traffic time {
         font-size: 12px;
@@ -1978,7 +2000,7 @@
         }
         .traffic > summary {
           gap: 10px;
-          grid-template-columns: 12px 60px 50px minmax(0, 1fr) 90px;
+          grid-template-columns: 12px 60px 50px minmax(0, 1fr) minmax(112px, max-content);
         }
       }
       @media (max-width: 720px) {
@@ -2072,9 +2094,17 @@
           flex-basis: 100%;
         }
         .traffic > summary {
-          grid-template-columns: 12px 55px minmax(0, 1fr) auto;
-          gap: 9px;
+          grid-template-columns: 12px minmax(0, 1fr) max-content;
+          grid-template-areas: "toggle title outcome" "toggle time outcome";
+          gap: 6px 10px;
         }
+        .traffic > summary::before {
+          grid-area: toggle;
+          margin-right: 0;
+        }
+        .traffic .record-title { grid-area: title; }
+        .traffic time { grid-area: time; }
+        .traffic-outcome { grid-area: outcome; }
         .traffic .method {
           display: none;
         }
@@ -3458,6 +3488,9 @@
             if (current !== cursor) parent.insertBefore(current, cursor);
             if (current.nodeType === 1) {
               for (const attr of [...current.attributes]) {
+                // Expanded state belongs to the reader, not the rendered HTML.
+                // Removing and restoring it triggers native toggle/layout work.
+                if (attr.name === "open" && current.matches("details[data-key]")) continue;
                 if (!next.hasAttribute(attr.name)) current.removeAttribute(attr.name);
               }
               for (const attr of [...next.attributes]) {
@@ -3478,8 +3511,8 @@
         }
         patchChildren(box, template.content);
         box.querySelectorAll("details[data-key]").forEach((d) => {
-          if (open.has(d.dataset.key)) d.open = true;
-          if (focusKey === d.dataset.key)
+          if (open.has(d.dataset.key) && !d.open) d.open = true;
+          if (focusKey === d.dataset.key && !focused?.isConnected)
             d.querySelector("summary")?.focus({ preventScroll: true });
         });
         // Restore unconditionally, focus or not: this is the same page, so the
@@ -4206,6 +4239,14 @@
         tip.className = "timeline-tip";
         tip.setAttribute("role", "tooltip");
         tip.innerHTML = `<strong>${esc(item.slug)} / ${esc(item.kind)}</strong><div class="timeline-tip-events">${item.kind === "active" ? `<p>${timelineDuration(item)}</p>` : item.events.map((e) => `<p><time>${esc(new Date(Number(e.ts)).toLocaleString())}</time>${esc(e.text || e.kind)}</p>`).join("")}</div>`;
+        const cost = document.createElement("p");
+        cost.textContent = "Cost loading…";
+        tip.append(cost);
+        const from = item.costFrom ?? item.start;
+        const to = item.costTo ?? Date.now();
+        api(`usage?worker=${enc(item.slug)}&from=${from}&to=${Math.max(from + 1, to)}`)
+          .then(result => { if (cost.isConnected) cost.textContent = `Cost: ${usageSummary(result.totals)} (by request start time)`; })
+          .catch(() => { if (cost.isConnected) cost.textContent = "Cost unavailable"; });
         document.body.append(tip);
         button.setAttribute("aria-describedby", tip.id);
         const rect = button.getBoundingClientRect(),
@@ -4377,6 +4418,10 @@
               const w = p.workers[0] || {},
                 context = w.context || {};
               const blocks = mergeTimelineEvents(p.events, now);
+              blocks.forEach((b, i) => {
+                b.costFrom = b.start;
+                b.costTo = blocks[i + 1]?.start ?? null;
+              });
               timeline.groups.set(p.slug, { blocks });
               return `<div class="timeline-group" data-slug="${esc(p.slug)}"><div class="timeline-row"><div class="timeline-label"><h2 title="${esc(p.slug)}">${esc(p.slug)}</h2>${p.hidden ? button("Restore", "project-restore", p.slug, "quiet small project-restore", `Restore project ${p.slug}`) : button("×", "project-hide", p.slug, "project-visibility", `Hide project ${p.slug}`)}<p title="${esc(context.branch || w.name || "")}">${esc(context.branch || w.name || "")}</p>${p.waiting ? badge("Needs attention", "warn") : p.events.some((e) => e.kind === "active" && now - e.ts < 600000) ? badge("Active", "good") : badge("No recent heartbeat")}</div><div class="timeline-track" data-slug="${esc(p.slug)}">${blocks.map((b) => itemButton(`block:${p.slug}:${b.key}`, { ...b, slug: p.slug }, `timeline-block${semantic(b) ? "" : " heartbeat"}`)).join("")}<span class="timeline-live-line" aria-hidden="true"></span></div></div><div class="timeline-detail" hidden><div class="timeline-label"></div><div class="timeline-detail-lane"></div></div><svg class="timeline-leads" aria-hidden="true"></svg></div>`;
             })
@@ -4967,6 +5012,88 @@
           return pause ? "Paused. It is out of the queue until you resume." : "Cancelled.";
         });
       }
+      const spendUI = { from: "", to: "", result: null, error: "", generation: 0 };
+      function requestCost(u) {
+        if (!u) return "";
+        if (u.status === "pending") return "Cost pending";
+        if (u.costUsd == null) return "Cost unknown";
+        return `${u.status === "estimated" ? "≈ " : ""}$${Number(u.costUsd).toFixed(6)}`;
+      }
+      function usageSummary(rows) {
+        const total = rows.reduce((a, r) => ({
+          cost: a.cost + Number(r.costUsd || 0), requests: a.requests + Number(r.requests || 0),
+          unknown: a.unknown + Number(r.unknown || 0), pending: a.pending + Number(r.pending || 0),
+          estimated: a.estimated + Number(r.estimated || 0),
+        }), {cost: 0, requests: 0, unknown: 0, pending: 0, estimated: 0});
+        return `${total.estimated ? "≈ " : ""}$${total.cost.toFixed(6)} / ${total.requests} requests${total.unknown ? ` / ${total.unknown} unknown` : ""}${total.pending ? ` / ${total.pending} pending` : ""}`;
+      }
+      function localUsageDate(ms) {
+        const d = new Date(ms);
+        return new Date(ms - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+      }
+      function spendMarkup() {
+        if (!spendUI.from) {
+          spendUI.from = localUsageDate(Date.now() - 86400000);
+          spendUI.to = localUsageDate(Date.now());
+        }
+        const groups = new Map();
+        for (const row of spendUI.result?.totals || []) {
+          if (!groups.has(row.worker)) groups.set(row.worker, []);
+          groups.get(row.worker).push(row);
+        }
+        return `<details class="record" data-key="worker-spend"><summary><span class="record-title"><strong>Worker spend</strong><small>Choose a period; expand a worker for model totals.</small></span></summary><div class="record-body"><form id="spendForm" class="toolbar search-row"><label>From<input id="spendFrom" type="datetime-local" required value="${esc(spendUI.from)}"></label><label>To<input id="spendTo" type="datetime-local" required value="${esc(spendUI.to)}"></label><button type="submit">Show spend</button></form><p>USD. Gateway-visible model requests only. Older requests and gateway-bypassing traffic are excluded; unknown costs are not counted as free.</p>${spendUI.error ? `<p role="alert">${esc(spendUI.error)}</p>` : ""}${spendUI.result ? `<p>${esc(new Date(spendUI.result.from).toLocaleString())} to ${esc(new Date(spendUI.result.to).toLocaleString())}</p>${[...groups].map(([worker, rows]) => record(`spend-${worker}`, worker, "", "", rows.map(r => `<p>${esc(r.provider)} / ${esc(r.model || "Unknown model")}: ${esc(usageSummary([r]))}</p>`).join(""), usageSummary(rows))).join("") || "<p>No model requests recorded in this period.</p>"}` : ""}</div></details>`;
+      }
+      async function loadSpend() {
+        const generation = ++spendUI.generation;
+        try {
+          const from = new Date(spendUI.from).getTime(), to = new Date(spendUI.to).getTime();
+          if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) throw new Error("Choose a valid period with From before To.");
+          const result = await api(`usage?from=${from}&to=${to}`);
+          if (generation !== spendUI.generation) return;
+          spendUI.result = result; spendUI.error = "";
+        } catch (e) {
+          if (generation !== spendUI.generation) return;
+          spendUI.result = null; spendUI.error = e.message;
+        }
+        if (view === "traffic") renderTraffic();
+      }
+      async function providerPricing(id, refresh = false) {
+        const provider = (data.provider?.providers || []).find(p => p.id === id);
+        if (!provider) return;
+        const result = await api(`pi-provider/pricing?id=${enc(id)}`, refresh ? "POST" : "GET");
+        const rates = new Map(result.prices.map(p => [p.model, p]));
+        const models = [...new Set([...(provider.models || []), ...rates.keys()])].sort();
+        const state = result.state;
+        const rate = value => value == null ? "Unknown" : `$${value}`;
+        mountDialog(`Pricing for ${provider.name || id}`,
+          `<p>USD per million tokens. Rates are snapshotted for each request; changes affect future requests only. Provider-reported request cost takes precedence.</p>
+           <p>${result.automatic ? "Automatic pricing from OpenRouter. Refreshed daily." : "Automatic pricing unavailable for this provider. Add manual rates below."}</p>
+           ${state.fetchedAt ? `<p>Last fetched ${esc(new Date(state.fetchedAt).toLocaleString())}</p>` : ""}
+           ${state.error ? `<p role="alert">${esc(state.error)}</p>` : ""}
+           <div class="actions">${result.automatic ? button("Refresh pricing", "provider-pricing-refresh", id) : ""}${button("Add manual rates", "provider-price-add", id)}</div>
+           <div class="provider-pricing-table"><table><caption>Model rates and pricing source</caption><thead><tr><th>Model</th><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th><th>Source</th><th>Actions</th></tr></thead><tbody>${models.map(model => {
+             const p = rates.get(model);
+             return `<tr><th scope="row">${esc(model)}</th><td>${esc(rate(p?.input))}</td><td>${esc(rate(p?.output))}</td><td>${esc(rate(p?.cacheRead))}</td><td>${esc(rate(p?.cacheWrite))}</td><td>${esc(p?.source === "manual" ? "Manual override" : p ? "OpenRouter" : "Unavailable")}${p?.stale ? " (stale)" : ""}${p?.incomplete ? " — extra charges not covered" : ""}</td><td><button type="button" class="small quiet" data-action="provider-price-edit" data-id="${esc(id)}" data-model="${esc(model)}">Override rates</button>${p?.source === "manual" ? `<button type="button" class="small quiet" data-action="provider-price-reset" data-id="${esc(id)}" data-model="${esc(model)}">Reset to automatic</button>` : ""}</td></tr>`;
+           }).join("")}</tbody></table></div>${models.length ? "" : "<p>No model rates available yet.</p>"}`, "provider-pricing-dialog");
+      }
+      async function providerPriceEdit(id, model = "") {
+        const result = await api(`pi-provider/pricing?id=${enc(id)}`);
+        const p = result.prices.find(p => p.model === model) || {};
+        formDialog("Manual pricing override", "USD per million tokens. Overrides survive automatic refreshes. Prices are snapshotted when a request starts; changes affect future requests only. Blank cache rates mean unknown, not free.",
+          field("model", "Model ID", model, {required: true, full: true}) +
+          field("input", "Input", p.input ?? "", {required: true}) + field("output", "Output", p.output ?? "", {required: true}) +
+          field("cacheRead", "Cache read", p.cacheRead ?? "") + field("cacheWrite", "Cache write", p.cacheWrite ?? ""),
+          "Save override", async values => {
+            const price = {model: values.model.trim()};
+            for (const key of ["input", "output", "cacheRead", "cacheWrite"]) {
+              if (!values[key].trim() && key.startsWith("cache")) continue;
+              if (!values[key].trim() || !Number.isFinite(Number(values[key])) || Number(values[key]) < 0) throw new Error("Prices must be nonnegative numbers.");
+              price[key] = Number(values[key]);
+            }
+            await api(`pi-provider/pricing?id=${enc(id)}`, "PUT", price);
+            return "Pricing override saved for future requests.";
+          });
+      }
       function renderTraffic() {
         const records = (paused ? frozenRequests : list("requests"))
           .filter(
@@ -4988,12 +5115,12 @@
           .slice(0, 300);
         count(records.length, "requests");
         replaceContent(
-          `${paused ? '<div class="notice">Feed paused. Requests are still being received; resume to see the latest.</div>' : ""}${
+          `${spendMarkup()}${paused ? '<div class="notice">Feed paused. Requests are still being received; resume to see the latest.</div>' : ""}${
             records.length
               ? records
                   .map(
                     (r) =>
-                      `<details class="record traffic" data-key="request-${esc(r.id)}"><summary><time>${esc(time(r.ts))}</time><span class="method">${esc(r.method)}</span><span class="record-title"><strong>${esc(r.host)}</strong><small>${esc(r.slug || r.worker || "gateway")}</small></span>${badge(r.action === "block" ? "Blocked" : r.action === "substitute" ? "Substituted" : "Allowed", r.action === "block" ? "bad" : r.action === "substitute" ? "info" : "good")}</summary><div class="record-body">${facts(
+                      `<details class="record traffic" data-key="request-${esc(r.id)}"><summary><time>${esc(time(r.ts))}</time><span class="method">${esc(r.method)}</span><span class="record-title"><strong>${esc(r.host)}</strong><small>${esc(r.slug || r.worker || "gateway")}</small></span><span class="traffic-outcome">${badge(r.action === "block" ? "Blocked" : r.action === "substitute" ? "Substituted" : "Allowed", r.action === "block" ? "bad" : r.action === "substitute" ? "info" : "good")}${r.usage ? `<span class="traffic-cost">${esc(requestCost(r.usage))}</span>` : ""}</span></summary><div class="record-body">${facts(
                         [
                           [
                             "Address",
@@ -5010,6 +5137,10 @@
                               .filter(Boolean)
                               .join(" / "),
                           ],
+                          ["Cost (USD)", requestCost(r.usage) || "Not tracked"],
+                          ["Usage provider/model", r.usage ? `${r.usage.provider} / ${r.usage.model}` : ""],
+                          ["Tokens", r.usage ? `Input ${r.usage.input}, output ${r.usage.output}, cache read ${r.usage.cacheRead}, cache write ${r.usage.cacheWrite}` : ""],
+                          ["Pricing snapshot (USD / million)", r.usage?.price ? JSON.stringify(r.usage.price) : ""],
                           ["When", new Date(r.ts).toLocaleString()],
                           ["Reasons", r.reasons],
                           [
@@ -5031,6 +5162,9 @@
                 )
           }`,
         );
+        $("#spendFrom").oninput = e => { spendUI.from = e.target.value; };
+        $("#spendTo").oninput = e => { spendUI.to = e.target.value; };
+        $("#spendForm").onsubmit = e => { e.preventDefault(); loadSpend(); };
       }
       // Directives are standing instructions, not tasks. Workers read them before
       // they plan, and the code (D4) is the name a worker cites when it follows
@@ -6274,6 +6408,7 @@ function gitBindInputs() {
           ${driftAlert}${driftNote}${unknown}
           <div class="provider-card-actions">
             ${button("Edit", "provider-edit", p.id, "small")}
+            ${button("Pricing", "provider-pricing", p.id, "small")}
             ${button("Delete", "provider-delete", p.id, "small danger")}
           </div>
         </article>`;
@@ -7860,7 +7995,15 @@ function gitBindInputs() {
         if (!b || b.disabled) return;
         b.disabled = true;
         try {
-          await action(b.dataset.action, b.dataset.id, b);
+          if (b.dataset.action === "provider-pricing") await providerPricing(b.dataset.id);
+          else if (b.dataset.action === "provider-pricing-refresh") await providerPricing(b.dataset.id, true);
+          else if (b.dataset.action === "provider-price-add") await providerPriceEdit(b.dataset.id);
+          else if (b.dataset.action === "provider-price-edit") await providerPriceEdit(b.dataset.id, b.dataset.model);
+          else if (b.dataset.action === "provider-price-reset") {
+            await api(`pi-provider/pricing?id=${enc(b.dataset.id)}`, "DELETE", {model: b.dataset.model});
+            await providerPricing(b.dataset.id);
+          }
+          else await action(b.dataset.action, b.dataset.id, b);
         } catch (error) {
           errorDialog(error);
         } finally {
@@ -7903,10 +8046,13 @@ function gitBindInputs() {
           try {
             const r = JSON.parse(e.data);
             if (!r.id) return;
-            data.requests = [
-              r,
-              ...list("requests").filter((x) => x.id !== r.id),
-            ].slice(0, 300);
+            const records = list("requests");
+            const index = records.findIndex((x) => x.id === r.id);
+            // A usage update is not a new request. Preserve ordering (including
+            // equal timestamps) and replace rather than mutate frozen records.
+            data.requests = index < 0
+              ? [r, ...records].slice(0, 300)
+              : records.map((previous, i) => i === index ? r : previous);
             loaded.add("requests");
             renderGlobal();
             if (view === "traffic" && !paused) renderTraffic();

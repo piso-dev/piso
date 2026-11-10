@@ -289,10 +289,19 @@ func (h *Handler) Replay(ctx context.Context, rec store.Record) (*http.Response,
 	}
 	out, err := h.forward(ctx, req, rec.Scheme)
 	if err == nil && out != nil {
+		// A replay is a new billable request, not an update to the old usage.
+		replayed := rec
+		replayed.ID, replayed.RequestID = recID(), newID()
+		replayed.Ts = time.Now().UTC()
+		replayed.Capture, replayed.Usage = nil, nil
+		replayed.Retryable = false
+		replayed.Status, replayed.Action = out.StatusCode, string(dec.Action)
 		// Same response backstop as process(). The replay body is discarded by
 		// the control plane, but headers and any future reader must not see a
 		// reflected real value.
 		h.protectResponse(out, nil)
+		h.observeUsage(out, req, body, &replayed)
+		h.Store.AppendLog(replayed)
 	}
 	return out, dec, err
 }
@@ -441,7 +450,7 @@ func (h *Handler) process(ctx context.Context, req *http.Request, scheme string)
 	prepareTunnelResponse(out)
 	out.Request = req
 	rec.Retryable = false
-	h.Store.AppendLog(rec)
+	rec.Status = out.StatusCode
 
 	// Response backstop: replace known real secrets that an origin reflects
 	// back (model echo, issue body, error page) with their placeholders. This
@@ -459,6 +468,10 @@ func (h *Handler) process(ctx context.Context, req *http.Request, scheme string)
 			}},
 		})
 	})
+	// Observe only the redacted response, so reflected credentials cannot
+	// become persisted provider/model labels.
+	h.observeUsage(out, req, body, &rec)
+	h.Store.AppendLog(rec)
 	return out, true
 }
 
