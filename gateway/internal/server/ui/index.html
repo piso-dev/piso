@@ -2464,6 +2464,7 @@
         mcp: "mcp",
         mcpPending: "mcp/pending",
         git: "git",
+        repoCreations: "git/repo-creations",
         connections: "connections",
         aiBoost: "ai-boost",
         whitenoise: "whitenoise",
@@ -3296,7 +3297,8 @@
         const n =
           list("asks").length +
           list("plans").length +
-          list("mcpPending").length;
+          list("mcpPending").length +
+          list("repoCreations").filter(r => ["proposed", "failed", "unknown", "creating"].includes(r.status)).length;
         $("#attentionCount").textContent = n || "";
         $("#blockedCount").textContent =
           list("requests").filter((r) => r.action === "block").length || "";
@@ -3866,9 +3868,42 @@
           <div class="card-actions">${verbs}</div>
         </article>`;
       }
+      function repoCreationCard(r) {
+        const status = r.status === "failed" ? "Approved · Creation failed" : r.status === "creating" ? "Approved · Creating" : r.status === "unknown" ? "Creation outcome unknown" : r.status;
+        const verbs = r.status === "proposed" ? button("Approve and create", "repo-approve", r.id, "primary") + button("Reject", "repo-reject", r.id) : r.status === "failed" && r.retryable ? button("Retry approved creation", "repo-retry", r.id) : "";
+        return `<article class="card inbox" data-type="proposal" data-key="repo-${esc(r.id)}">
+          <div class="card-top"><span class="card-title">Create repository ${esc(r.owner)}/${esc(r.name)}</span></div>
+          <div class="card-kicker"><span class="type-chip">Repository creation</span>${badge(status, r.error ? "bad" : "info")}<span>${esc(r.visibility)}</span><span>${esc(r.slug)}</span></div>
+          <p class="card-note"><code>${esc(r.baseURL)}</code> · ${esc(r.ownerType)} · revision ${esc(r.revision)}</p>
+          ${r.description ? `<p>${esc(r.description)}</p>` : ""}<p class="card-note">${esc(r.rationale)}</p>
+          ${r.error ? `<p class="notice error" role="alert">${esc(r.error)}</p>` : ""}
+          ${r.status === "creating" ? '<p class="card-note">Execution was started. Do not resubmit; wait for the gateway result.</p>' : ""}
+          ${r.repository ? `<p><code>${esc(r.repository.cloneURL)}</code></p>` : ""}
+          <div class="card-actions">${verbs}</div></article>`;
+      }
+      const repoDecisionBusy = new Set();
+      async function repoDecision(name, id, source) {
+        if (repoDecisionBusy.has(id)) return;
+        const r = list("repoCreations").find(r => r.id === id);
+        if (!r) return;
+        repoDecisionBusy.add(id);
+        if (source) source.disabled = true;
+        try {
+          await api("git/repo-creations/" + enc(id) + "/" + name, "POST", {expectedRevision: r.revision}, 35000);
+          notify(name === "reject" ? "Repository proposal rejected." : "Repository created.");
+        } catch (error) {
+          if (error.body?.request) data.repoCreations = list("repoCreations").map(r => r.id === id ? error.body.request : r);
+          notify(error.message);
+        } finally {
+          repoDecisionBusy.delete(id);
+          await changed(["repoCreations", "activities"]);
+        }
+      }
       function inboxCards() {
         const cards = [];
         const seen = new Set();
+        for (const r of list("repoCreations"))
+          if (["proposed", "failed", "unknown"].includes(r.status)) cards.push(repoCreationCard(r));
         for (const a of list("asks")) {
           const task = a.taskId ? allBoardTasks().find((t) => t.id === a.taskId) : null;
           if (task && !seen.has(task.id)) {
@@ -3908,9 +3943,9 @@
           {def: BOARD[0], cards: inboxCards()},
           {def: BOARD[1], cards: queued.map((t) => taskCard(t))},
           {def: BOARD[2], cards: taskUI.active.filter(paused).map((t) => taskCard(t))},
-          {def: BOARD[3], cards: byStatus("working")},
+          {def: BOARD[3], cards: [...byStatus("working"), ...list("repoCreations").filter(r => r.status === "creating").map(repoCreationCard)]},
           {def: BOARD[4], cards: byStatus("waiting")},
-          {def: BOARD[5], cards: taskUI.finished.map((t) => taskCard(t))},
+          {def: BOARD[5], cards: [...taskUI.finished.map((t) => taskCard(t)), ...list("repoCreations").filter(r => ["created", "rejected"].includes(r.status)).map(repoCreationCard)]},
         ];
       }
       function boardMarkup() {
@@ -3970,7 +4005,7 @@
       }
       function renderTasks() {
         const gate = coordinatorNotice("Tasks");
-        if (gate) return replaceContent(gate);
+        if (gate) return replaceContent(gate + boardMarkup());
         // Before the first pairing snapshot, "no tasks" would be a lie.
         if (!coordinatorState().known)
           return replaceContent('<p role="status">Loading tasks…</p>');
@@ -5377,6 +5412,7 @@ function gitStart(id = '') {
     tokenType: connection?.config.tokenType || 'user',
     baseURL: connection?.config.baseURL || 'https://github.com',
     hints: {...(connection?.config.hints || {})}, confirmHost: false,
+    allowRepoCreationWithoutApproval: !!connection?.config.allowRepoCreationWithoutApproval,
     error: '', busy: false,
   };
   gitRedraw();
@@ -5436,8 +5472,8 @@ function gitWizard() {
   let body = '';
   if (d.step === 0) body = `<p>The real token stays in the gateway. Workers receive a placeholder.</p>${gitInput('name', 'Connection name')}${gitInput('token', d.id ? 'Replacement token (leave blank to keep)' : 'Token', 'password')}${gitInput('envKey', 'Worker environment key', 'text', 'Use GH_TOKEN for your default GitHub credential, or a unique key for explicit selection. Use TEA_TOKEN for your default Gitea credential.')}${gitInput('workers', 'Workers', 'text', 'Comma-separated project slugs. Empty means all workers.')}`;
   if (d.step === 1) body = `<p>Select the server and credential type. Token formats are hints, not proof of identity or permissions.</p><label class="field full">Provider<select data-git-field="provider">${[['github','GitHub'],['gitea','Gitea']].map(([v,t])=>`<option value="${v}" ${d.provider === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label><label class="field full">Credential type<select data-git-field="tokenType"><option value="user" ${d.tokenType === 'user' ? 'selected' : ''}>User token (PAT or supplied OAuth token)</option>${d.provider === 'github' ? `<option value="installation" ${d.tokenType === 'installation' ? 'selected' : ''}>GitHub installation token</option>` : ''}</select></label><p>No sign-in, bot provisioning, invitations, or forks are performed by Piso.</p>`;
-  if (d.step === 2) body = `${gitInput('baseURL', 'Instance URL', 'url', 'HTTPS is required. Gitea may include a deployment path; GitHub Enterprise uses the instance origin.')}<p>No token has been sent to this host. Saving binds substitution to the confirmed destinations.</p><label class="field full"><span><input type="checkbox" data-git-field="confirmHost" ${d.confirmHost ? 'checked' : ''}> I allow this credential to be sent to <strong id="git-destinations">${esc(gitDestinations(d))}</strong>.</span></label>`;
-  if (d.step === 3) body = `<p class="notice">Operator-provided guidance; not verified or enforced by Piso. The Git server authorizes every operation. Unknown means no guidance was provided.</p><div class="git-hints">${gitCapabilities.map(([key,label])=>`<label>${esc(label)}<select data-git-hint="${key}">${[['unknown','Unknown'],['allowed','Allowed'],['denied','Not allowed']].map(([v,t])=>`<option value="${v}" ${(d.hints[key] || 'unknown') === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>`).join('')}</div>`;
+  if (d.step === 2) body = `${gitInput('baseURL', 'Instance URL', 'url', 'HTTPS is required. Gitea may include a deployment path; GitHub Enterprise uses the instance origin.')}<p>No token has been sent to this host. Saving binds substitution to the confirmed destinations.</p><label class="field full check"><span><input type="checkbox" data-git-field="confirmHost" ${d.confirmHost ? 'checked' : ''}> I allow this credential to be sent to <strong id="git-destinations">${esc(gitDestinations(d))}</strong>.</span></label>`;
+  if (d.step === 3) body = `<p class="notice">Operator-provided guidance; not verified or enforced by Piso. The Git server authorizes every operation. Unknown means no guidance was provided.</p><label class="field full check"><span><input type="checkbox" data-git-field="allowRepoCreationWithoutApproval" ${d.allowRepoCreationWithoutApproval ? 'checked' : ''}> Allow repository creation without approval</span><small>When enabled, gateway creation runs immediately with no proposal card. The token and account must have repository-creation permissions on the Git server. When disabled, a human must approve each proposal.</small></label><div class="git-hints">${gitCapabilities.map(([key,label])=>`<label>${esc(label)}<select data-git-hint="${key}">${[['unknown','Unknown'],['allowed','Allowed'],['denied','Not allowed']].map(([v,t])=>`<option value="${v}" ${(d.hints[key] || 'unknown') === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>`).join('')}</div>`;
   return `<div class="git-flow" id="git-wizard"><nav class="git-spine" aria-label="Git token setup steps"><ol>${spine}</ol></nav><section class="git-card" data-state="${d.error ? 'blocked' : 'active'}" aria-labelledby="git-step-title" aria-busy="${d.busy}"><p class="git-panel-count">Step ${d.step + 1} of 4</p><h3 id="git-step-title" tabindex="-1">${esc(gitStepTitles[d.step])}</h3><fieldset ${d.busy ? 'disabled' : ''}>${body}</fieldset>${d.error ? `<p class="notice error" role="alert">${esc(d.error)}</p>` : ''}<div class="actions">${button('Cancel','git-cancel')}${d.step ? button('Back','git-goto',String(d.step - 1)) : ''}${d.step < 3 ? button('Next','git-goto',String(d.step + 1),'primary') : button(d.busy ? 'Saving…' : 'Save connection','git-save','','primary')}</div></section></div>`;
 }
 async function gitSave() {
@@ -5451,7 +5487,7 @@ async function gitSave() {
     await api('git' + (d.id ? '/' + enc(d.id) : ''), d.id ? 'PUT' : 'POST', {
       name: d.name.trim(), token: d.token, envKey: d.envKey.trim(),
       workers: d.workers.split(',').map(x=>x.trim()).filter(Boolean), confirmHost: d.confirmHost,
-      config: {provider:d.provider,tokenType:d.tokenType,baseURL:d.baseURL.trim(),hints:d.hints},
+      config: {provider:d.provider,tokenType:d.tokenType,baseURL:d.baseURL.trim(),hints:d.hints,allowRepoCreationWithoutApproval:d.allowRepoCreationWithoutApproval},
     });
     if (d.id) gitProbes.delete(d.id);
     gitDraft = null;
@@ -7705,6 +7741,7 @@ function gitBindInputs() {
         }
       }
       async function action(name, id, source) {
+        if (["repo-approve", "repo-reject", "repo-retry"].includes(name)) return repoDecision(name.slice(5), id, source);
         if (name === "git-capabilities") return gitShowCapabilities(id);
         if (name === "git-add" || name === "git-edit") { $('#git-wizard')?.remove(); return gitStart(id); }
         if (name === "git-goto") return gitGo(id);
@@ -8086,6 +8123,7 @@ function gitBindInputs() {
               "mcp",
               "mcpPending",
               "git",
+              "repoCreations",
               "connections",
               "aiBoost",
               "routes",

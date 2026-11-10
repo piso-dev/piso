@@ -14,10 +14,11 @@ const Kind = "git-token"
 var Capabilities = []string{"read", "createBranch", "updateBranch", "deleteRef", "rewriteHistory", "openPR", "comment", "approve", "merge", "settings"}
 
 type Config struct {
-	Provider  string            `json:"provider"`
-	TokenType string            `json:"tokenType"`
-	BaseURL   string            `json:"baseURL"`
-	Hints     map[string]string `json:"hints"`
+	AllowRepoCreationWithoutApproval bool              `json:"allowRepoCreationWithoutApproval"`
+	Provider                         string            `json:"provider"`
+	TokenType                        string            `json:"tokenType"`
+	BaseURL                          string            `json:"baseURL"`
+	Hints                            map[string]string `json:"hints"`
 }
 
 // Normalize never contacts the host. Confirming the destination precedes any

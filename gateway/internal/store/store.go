@@ -33,6 +33,7 @@ type State struct {
 	Domains         []DomainRec          `json:"domains"`
 	Exceptions      []ExceptionRec       `json:"exceptions"`
 	Routes          []RouteRec           `json:"routes"`
+	RepoCreations   []RepoCreationRec    `json:"repoCreations,omitempty"`
 	IngressRequests []IngressRequestRec  `json:"ingressRequests,omitempty"`
 	Workers         []WorkerRec          `json:"workers,omitempty"`
 	Contexts        []WorkerCtx          `json:"contexts,omitempty"`
@@ -426,6 +427,9 @@ func New(path, logPath, patternsPath, activitiesPath string, maxLog int) (*Store
 		unreachable: map[string][]UnreachablePort{},
 	}
 	if err := s.load(); err != nil {
+		return nil, err
+	}
+	if err := s.recoverRepoCreations(); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
