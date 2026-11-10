@@ -281,6 +281,14 @@ function overrideCachePath(dir: string): string {
 }
 
 function gatewayBase(): string {
+	// Remote control calls must be origin-form requests to the local forwarder,
+	// just like the supervisor mailbox and gateway-post.sh. Fetching the public
+	// GATEWAY_URL through HTTPS_PROXY instead CONNECTs back to the gateway's own
+	// worker listener: its egress client cannot verify that listener's Piso CA.
+	// The forwarder owns worker authentication, TLS and relay/direct assignment.
+	if (process.env.PISO_EGRESS_UPSTREAM?.trim() && process.env.PISO_WORKER_TOKEN?.trim()) {
+		return `http://127.0.0.1:${process.env.PISO_EGRESS_LISTEN_PORT?.trim() || "18080"}`;
+	}
 	return (process.env.GATEWAY_URL ?? "").trim().replace(/\/+$/, "");
 }
 

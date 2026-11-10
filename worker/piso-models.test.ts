@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import pisoModels, { loadProfiles, mergeCatalog, normalizeModel, wireLiveApply } from "./piso-models";
@@ -10,10 +10,22 @@ const originalWarn = console.warn;
 const originalTimeout = AbortSignal.timeout;
 const originalGatewayUrl = process.env.GATEWAY_URL;
 const originalWorkerName = process.env.PISO_WORKER_NAME;
+const transportEnv = ["PISO_EGRESS_UPSTREAM", "PISO_WORKER_TOKEN", "PISO_EGRESS_LISTEN_PORT"] as const;
+const originalTransportEnv = Object.fromEntries(transportEnv.map((key) => [key, process.env[key]]));
 const tempDirs: string[] = [];
+
+beforeEach(() => {
+	for (const key of transportEnv) delete process.env[key];
+	delete process.env.GATEWAY_URL;
+	delete process.env.PISO_WORKER_NAME;
+});
 
 afterEach(async () => {
 	globalThis.fetch = originalFetch;
+	for (const key of transportEnv) {
+		if (originalTransportEnv[key] === undefined) delete process.env[key];
+		else process.env[key] = originalTransportEnv[key];
+	}
 	console.warn = originalWarn;
 	AbortSignal.timeout = originalTimeout;
 	if (originalOffline === undefined) delete process.env.PI_OFFLINE;
@@ -570,6 +582,41 @@ describe("Piso worker model overrides", () => {
 		});
 	});
 
+	for (const route of [
+		{ name: "ship", upstream: "https://worker-gateway.example", token: "test-worker-token", port: "", expected: "http://127.0.0.1:18080" },
+		{ name: "relay with custom port", upstream: "https://relay.example/gw/id", token: "test-worker-token", port: "18081", expected: "http://127.0.0.1:18081" },
+		{ name: "local worker without token", upstream: "gateway:8080", token: "", port: "", expected: "http://gateway:8083" },
+		{ name: "no forwarder assignment", upstream: "", token: "test-worker-token", port: "", expected: "http://gateway:8083" },
+	]) {
+		test(`${route.name}: policy poll uses the control route and switches off the previous provider`, async () => {
+			const dir = await stackDir(stack, { defaultProvider: "piso-two", defaultModel: "m2" });
+			process.env.GATEWAY_URL = route.token && route.upstream ? "https://worker-gateway.example" : "http://gateway:8083/";
+			process.env.PISO_WORKER_NAME = "piso-worker-demo";
+			process.env.PISO_EGRESS_UPSTREAM = route.upstream;
+			process.env.PISO_WORKER_TOKEN = route.token;
+			process.env.PISO_EGRESS_LISTEN_PORT = route.port;
+			const requests: Request[] = [];
+			globalThis.fetch = (async (input, init) => {
+				expect(init?.redirect).toBe("error");
+				requests.push(new Request(input, init));
+				return Response.json({ provider: "piso", model: "m1", allowedModels: ["m1"], providers: { piso: ["m1"], "piso-two": [] } });
+			}) as typeof fetch;
+			const { apply, ctx, setModels } = liveApply(catalogs);
+			ctx.model = { provider: "piso-two", id: "m2" };
+			await apply(ctx, true);
+			await apply(ctx, false);
+			expect(requests).toHaveLength(2);
+			for (const request of requests) {
+				expect(request.url).toBe(`${route.expected}/api/v1/worker/model?worker=piso-worker-demo`);
+				expect(request.method).toBe("GET");
+				// Credentials belong to the forwarder, not to extension requests.
+				expect(request.headers.get("authorization")).toBeNull();
+			}
+			expect(setModels.at(-1)).toEqual({ provider: "piso", id: "m1" });
+			expect(JSON.parse(await readFile(join(dir, "piso-model.json"), "utf8")).provider).toBe("piso");
+		});
+	}
+
 	test("the approved list filters /model and is read back from the cache", async () => {
 		await stackDir(stack, { defaultProvider: "piso", defaultModel: "m1" });
 		process.env.GATEWAY_URL = "http://gateway:8083";
@@ -1065,21 +1112,33 @@ describe("Piso /model mirrors the Model providers tab", () => {
 
 
 describe("worker-discovered local policy", () => {
- test("reports discovery, retries without a config change, and blocks the previous stream", async () => {
+ for (const remote of [false, true]) {
+ test(`${remote ? "remote" : "local"}: reports discovery, retries without a config change, and blocks the previous stream`, async () => {
   const dir = await profile([{id:"old"}]);
   const base = "http://127.0.0.1:3301/v1";
   await writeFile(join(dir,"models.json"),JSON.stringify({providers:{
    piso:{apiKey:"piso_old",baseUrl:"https://remote/v1",models:[{id:"old"}]},
    "piso-tinfoil":{apiKey:"piso_fake",baseUrl:base,models:[]},
   }}));
-  process.env.GATEWAY_URL="http://gateway:8083";
+  process.env.GATEWAY_URL=remote ? "https://worker-gateway.example" : "http://gateway:8083";
   process.env.PISO_WORKER_NAME="piso-worker-demo";
+  if (remote) {
+   process.env.PISO_EGRESS_UPSTREAM="https://relay.example/gw/id";
+   process.env.PISO_WORKER_TOKEN="test-worker-token";
+   process.env.PISO_EGRESS_LISTEN_PORT="18082";
+  }
+  const controlBase=remote ? "http://127.0.0.1:18082" : "http://gateway:8083";
   let ready=false; let discoveries=0; const reports:any[]=[];
   const now=Date.now; let clock=now(); Date.now=()=>clock;
   try {
    globalThis.fetch=(async(input:any,init:any)=>{
     const url=String(input);
-    if(url.endsWith("/model/catalog")) { reports.push(JSON.parse(init.body)); return Response.json({ok:true}); }
+    if(url.endsWith("/model/catalog")) {
+     expect(url).toBe(controlBase+"/api/v1/worker/model/catalog");
+     expect(init.method).toBe("POST");
+     expect(init.redirect).toBe("error");
+     reports.push(JSON.parse(init.body)); return Response.json({ok:true});
+    }
     if(url.includes("/worker/model?")) return Response.json({provider:"piso-tinfoil",model:"",providers:{piso:[]},modelPolicies:{
      piso:{mode:"unavailable",baseUrl:"https://remote/v1"},
      "piso-tinfoil":{mode:"worker-discovered",discovery:"worker",baseUrl:base},
@@ -1108,4 +1167,5 @@ describe("worker-discovered local policy", () => {
    expect(reports.some(r=>!r.failed && r.models[0]==="enclave")).toBe(true);
   } finally { Date.now=now; }
  });
+ }
 });
