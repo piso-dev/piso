@@ -25,8 +25,14 @@ type UsagePrice struct {
 }
 
 type RequestUsage struct {
-	RequestID  string      `json:"requestId"`
-	Worker     string      `json:"worker"`
+	RequestID string `json:"requestId"`
+	Worker    string `json:"worker"`
+	// Project/Branch/Commit are the origin worker's git context at request time
+	// (a snapshot, like the request-log labels). Empty means unknown; they are
+	// never guessed later from a worker's current checkout.
+	Project    string      `json:"project,omitempty"`
+	Branch     string      `json:"branch,omitempty"`
+	Commit     string      `json:"commit,omitempty"`
 	Provider   string      `json:"provider"`
 	Model      string      `json:"model"`
 	StartedAt  int64       `json:"startedAt"`
@@ -54,7 +60,8 @@ const usageSchema = `
 CREATE TABLE IF NOT EXISTS request_usage (
  request_id TEXT PRIMARY KEY, worker TEXT NOT NULL, provider TEXT NOT NULL,
  model TEXT NOT NULL, started_at INTEGER NOT NULL, cost_usd REAL,
- status TEXT NOT NULL, detail TEXT NOT NULL
+ status TEXT NOT NULL, detail TEXT NOT NULL,
+ project TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '', git_commit TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS usage_worker_time ON request_usage(worker, started_at);
 CREATE INDEX IF NOT EXISTS usage_time ON request_usage(started_at);
@@ -71,8 +78,63 @@ CREATE TABLE IF NOT EXISTS usage_catalogs (
 );
 `
 
+// usageMigrations add columns an existing request_usage table predates.
+// CREATE TABLE IF NOT EXISTS cannot add them, so each is applied only when
+// PRAGMA table_info says it is missing (the same idempotent pattern as the
+// activities table).
+var usageMigrations = []struct{ column, ddl string }{
+	{"project", `ALTER TABLE request_usage ADD COLUMN project TEXT NOT NULL DEFAULT ''`},
+	{"branch", `ALTER TABLE request_usage ADD COLUMN branch TEXT NOT NULL DEFAULT ''`},
+	{"git_commit", `ALTER TABLE request_usage ADD COLUMN git_commit TEXT NOT NULL DEFAULT ''`},
+}
+
+func (s *Store) applyUsageMigrations() error {
+	rows, err := s.activitiesDB.Query(`PRAGMA table_info(request_usage)`)
+	if err != nil {
+		return err
+	}
+	present := map[string]bool{}
+	for rows.Next() {
+		var (
+			cid, notnull, pk int
+			name, typ        string
+			dflt             any
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		present[name] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, m := range usageMigrations {
+		if present[m.column] {
+			continue
+		}
+		if _, err := s.activitiesDB.Exec(m.ddl); err != nil {
+			return fmt.Errorf("usage column %s: %w", m.column, err)
+		}
+	}
+	return nil
+}
+
+// usageIndexes are created after the attribution columns are guaranteed to
+// exist: an index on a column a pre-upgrade table lacks would fail the open.
+const usageIndexes = `
+CREATE INDEX IF NOT EXISTS usage_project_time ON request_usage(project, started_at);
+`
+
 func (s *Store) initUsage() error {
 	if _, err := s.activitiesDB.Exec(usageSchema); err != nil {
+		return err
+	}
+	if err := s.applyUsageMigrations(); err != nil {
+		return err
+	}
+	if _, err := s.activitiesDB.Exec(usageIndexes); err != nil {
 		return err
 	}
 	// A restart interrupted these responses; never leave them pending forever.
@@ -91,9 +153,10 @@ func (s *Store) SaveUsage(u RequestUsage) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.activitiesDB.Exec(`INSERT INTO request_usage VALUES(?,?,?,?,?,?,?,?)
- ON CONFLICT(request_id) DO UPDATE SET model=excluded.model,cost_usd=excluded.cost_usd,status=excluded.status,detail=excluded.detail`,
-		u.RequestID, u.Worker, u.Provider, u.Model, u.StartedAt, u.CostUSD, u.Status, string(b))
+	_, err = s.activitiesDB.Exec(`INSERT INTO request_usage(request_id,worker,provider,model,started_at,cost_usd,status,detail,project,branch,git_commit)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?)
+ ON CONFLICT(request_id) DO UPDATE SET model=excluded.model,cost_usd=excluded.cost_usd,status=excluded.status,detail=excluded.detail,project=excluded.project,branch=excluded.branch,git_commit=excluded.git_commit`,
+		u.RequestID, u.Worker, u.Provider, u.Model, u.StartedAt, u.CostUSD, u.Status, string(b), u.Project, u.Branch, u.Commit)
 	if err != nil {
 		return err
 	}
@@ -115,7 +178,7 @@ func (s *Store) SaveUsage(u RequestUsage) error {
 	return nil
 }
 
-func (s *Store) UsageTotals(from, to int64, worker, provider, model string) ([]UsageTotal, error) {
+func (s *Store) UsageTotals(from, to int64, worker, provider, model, project, branch string) ([]UsageTotal, error) {
 	if s.activitiesDB == nil {
 		return nil, errors.New("usage storage unavailable")
 	}
@@ -123,7 +186,7 @@ func (s *Store) UsageTotals(from, to int64, worker, provider, model string) ([]U
  SUM(status='unknown'),SUM(status='pending'),SUM(status='estimated')
  FROM request_usage WHERE started_at>=? AND started_at<?`
 	args := []any{from, to}
-	for _, f := range []struct{ k, v string }{{"worker", worker}, {"provider", provider}, {"model", model}} {
+	for _, f := range []struct{ k, v string }{{"worker", worker}, {"provider", provider}, {"model", model}, {"project", project}, {"branch", branch}} {
 		if f.v != "" {
 			q += " AND " + f.k + "=?"
 			args = append(args, f.v)

@@ -65,7 +65,7 @@ func TestUsagePersistenceBoundariesAndDedup(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	totals, e := s.UsageTotals(100, 200, "one", "", "")
+	totals, e := s.UsageTotals(100, 200, "one", "", "", "", "")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -78,7 +78,7 @@ func TestUsagePersistenceBoundariesAndDedup(t *testing.T) {
 	s.Close()
 	s = open()
 	defer s.Close()
-	totals, e = s.UsageTotals(0, 300, "", "", "")
+	totals, e = s.UsageTotals(0, 300, "", "", "", "", "")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -88,7 +88,7 @@ func TestUsagePersistenceBoundariesAndDedup(t *testing.T) {
 	if s.UsagePrice("p", "m") == nil {
 		t.Fatal("price lost")
 	}
-	totals, e = s.UsageTotals(0, 300, "", "p", "n")
+	totals, e = s.UsageTotals(0, 300, "", "p", "n", "", "")
 	if e != nil || len(totals) != 1 || totals[0].Worker != "two" {
 		t.Fatalf("filter %+v %v", totals, e)
 	}

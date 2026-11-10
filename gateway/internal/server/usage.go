@@ -24,7 +24,7 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "from/to must be Unix milliseconds with 0 <= from < to"})
 		return
 	}
-	totals, err := s.Store.UsageTotals(from, to, q.Get("worker"), q.Get("provider"), q.Get("model"))
+	totals, err := s.Store.UsageTotals(from, to, q.Get("worker"), q.Get("provider"), q.Get("model"), q.Get("project"), q.Get("branch"))
 	if err != nil {
 		writeJSON(w, 503, map[string]string{"error": "usage storage unavailable"})
 		return

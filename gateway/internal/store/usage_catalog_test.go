@@ -42,7 +42,7 @@ func TestUsageCatalogPersistsWithoutChangingSnapshots(t *testing.T) {
 	if got := s.UsageCatalog(base); got.FetchedAt != now {
 		t.Fatalf("lost metadata %+v", got)
 	}
-	totals, err := s.UsageTotals(now, now+1, "w", "", "")
+	totals, err := s.UsageTotals(now, now+1, "w", "", "", "", "")
 	if err != nil || len(totals) != 1 || totals[0].CostUSD != .005 {
 		t.Fatalf("historical cost changed: %+v %v", totals, err)
 	}

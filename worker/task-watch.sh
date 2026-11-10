@@ -27,6 +27,7 @@ if [ -z "$PI_BIN" ]; then
   PI_BIN="$(command -v pi 2>/dev/null || echo /usr/local/bin/pi)"
 fi
 PICK="${PISO_TASK_PICK:-/usr/local/lib/piso-task-pick.py}"
+USAGE="${PISO_TASK_USAGE:-/usr/local/lib/piso-task-usage.py}"
 PI_STATUS="${PISO_PI_STATUS:-/usr/local/lib/piso-activity-state.py}"
 IDLE_SECS="${PISO_TASK_IDLE_SECS:-300}"
 # Jitter the idle wake so a fleet booted together does not stampede inbox_list.
@@ -130,8 +131,44 @@ heartbeat() {
   done
 }
 
+# pi in text mode throws its accounting away, so after the session ends sum
+# the usage lines this attempt wrote and hand them to the server. A resumed task
+# shares one session file, so only lines past $before (its length at launch) are
+# counted; otherwise a second attempt would re-bill the first attempt's tokens.
+# Reporting is best-effort: the task already ended, so a failure here changes
+# nothing about its outcome.
+report_usage() {
+  local id="$1" attempt="$2" file="$3" before="$4" payload args
+  [ -n "$attempt" ] || return 0
+  [ -s "$file" ] || return 0
+  if ! payload=$(tail -n +"$((before + 1))" "$file" 2>/dev/null | timeout 30 python3 "$USAGE" - 2>/dev/null) || [ -z "$payload" ]; then
+    echo "piso-task-watch: usage not reported (could not read $file)"
+    return 0
+  fi
+  if ! args=$(python3 - "$id" "$attempt" "$(new_request_id)" "$payload" <<'PY' 2>/dev/null
+import json
+import sys
+
+summary = json.loads(sys.argv[4])
+args = {"id": sys.argv[1], "attemptId": sys.argv[2], "requestId": sys.argv[3]}
+args.update(summary)
+print(json.dumps({"name": "task_usage", "arguments": args}))
+PY
+  ); then
+    echo "piso-task-watch: usage not reported (bad summary)"
+    return 0
+  fi
+  if ! timeout 30 "$MCP" call tools/call "$args" >/dev/null 2>&1; then
+    echo "piso-task-watch: usage report failed for $id"
+  fi
+}
+
 start_pi() {
-  local mode="$1" id="$2" attempt="$3" hb=""
+  local mode="$1" id="$2" attempt="$3" hb="" file="" before=0
+  file="$SESSION_DIR/task-${id}.jsonl"
+  if [ -f "$file" ]; then
+    before=$(wc -l <"$file" 2>/dev/null || echo 0)
+  fi
   export PISO_TASK_ID="$id"
   export PISO_TASK_ATTEMPT="$attempt"
   echo "$mode $id"
@@ -139,11 +176,12 @@ start_pi() {
     heartbeat "$id" "$attempt" &
     hb=$!
   fi
-  "$PI_BIN" --session "$SESSION_DIR/task-${id}.jsonl" -p "Unattended run for task ${id}. The watcher already claimed it and exported PISO_TASK_ATTEMPT=${attempt}; read inbox_get for current feedback and checkpoint, then use that attemptId for all writes and renew the lease while working. A conflict means exit, not retry. Do not claim another task. Checkpoint and complete, fail with evidence, release, or task_wait, then exit. A PR normally means wait/review. Task-linked approval and human-action requests also wait atomically. Never sit at the prompt."
+  "$PI_BIN" --session "$file" -p "Unattended run for task ${id}. The watcher already claimed it and exported PISO_TASK_ATTEMPT=${attempt}; read inbox_get for current feedback and checkpoint, then use that attemptId for all writes and renew the lease while working. A conflict means exit, not retry. Do not claim another task. Checkpoint and complete, fail with evidence, release, or task_wait, then exit. A PR normally means wait/review. Task-linked approval and human-action requests also wait atomically. Never sit at the prompt."
   if [ -n "$hb" ]; then
     kill "$hb" 2>/dev/null
     wait "$hb" 2>/dev/null
   fi
+  report_usage "$id" "$attempt" "$file" "$before"
   unset PISO_TASK_ATTEMPT
   # Each task gets at most one launch per sweep, even when several sessions
   # fail before changing state. New work can still run without a 300s delay.

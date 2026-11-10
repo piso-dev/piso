@@ -37,7 +37,11 @@ func (h *Handler) observeUsage(resp *http.Response, req *http.Request, body []by
 		Model string `json:"model"`
 	}
 	_ = json.Unmarshal(body, &payload)
-	u := store.RequestUsage{RequestID: rec.RequestID, Worker: rec.Worker, Provider: provider, Model: boundedModel(payload.Model), StartedAt: rec.Ts.UnixMilli(), Status: "pending"}
+	// Snapshot the worker's git context before building the usage row, so the
+	// durable ledger can answer "which project/branch did this spend come from"
+	// even after the worker's checkout moves on.
+	h.Store.SnapshotLabels(rec)
+	u := store.RequestUsage{RequestID: rec.RequestID, Worker: rec.Worker, Project: rec.Project, Branch: rec.Branch, Commit: rec.Commit, Provider: provider, Model: boundedModel(payload.Model), StartedAt: rec.Ts.UnixMilli(), Status: "pending"}
 	u.Price = h.Store.UsagePrice(provider, u.Model)
 	rec.Usage = &u
 	if err := h.Store.SaveUsage(u); err != nil {

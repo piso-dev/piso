@@ -1588,10 +1588,12 @@ func (s *Store) WorkersCtx() []WorkerCtx {
 // ---- request log ----
 
 // AppendLog records a request and broadcasts it to SSE subscribers.
-func (s *Store) AppendLog(rec Record) {
-	// Snapshot the worker's live context onto this row (labels describe the
-	// origin worker at that moment). Only fills fields the record doesn't
-	// already carry so call sites that set a label explicitly win.
+// SnapshotLabels fills a record's worker-context labels from the worker's live
+// context (labels describe the origin worker at that moment). Only fields the
+// record doesn't already carry are filled, so a call site that sets a label
+// explicitly wins. Shared with usage capture so a request-log row and its
+// usage record cannot disagree about which branch a request came from.
+func (s *Store) SnapshotLabels(rec *Record) {
 	if ctx, ok := s.WorkerCtxBySlug(rec.Slug); ok {
 		if rec.Project == "" {
 			rec.Project = ctx.Project
@@ -1606,6 +1608,10 @@ func (s *Store) AppendLog(rec Record) {
 			rec.Model = ctx.Model
 		}
 	}
+}
+
+func (s *Store) AppendLog(rec Record) {
+	s.SnapshotLabels(&rec)
 	s.mu.Lock()
 	s.records = append([]Record{rec}, s.records...)
 	if len(s.records) > s.maxLog {
