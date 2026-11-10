@@ -4902,8 +4902,10 @@
           });
         const fields = task
           ? taskDraftFields(task) + note("Further instructions for the worker (optional)", false)
-          : note(hostAsk && decision === "completed" ? "What did the command print?" : spec.label,
-              !!spec.required || (hostAsk && decision === "completed"));
+          : note(hostAsk && decision === "completed"
+            ? "What did the command print? (optional)"
+            : spec.label,
+            !!spec.required);
         formDialog(
           spec.title,
           proposal

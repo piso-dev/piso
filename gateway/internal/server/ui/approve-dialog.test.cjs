@@ -135,8 +135,11 @@ test("other approvals keep the single decision note", async (t) => {
 // A host request is resolved by reporting what the command printed, so the one
 // field asks for output rather than guidance, and the prompt repeats the command
 // with the rendezvous path the worker will read.
+// A host request is resolved by reporting what the command printed. Output is
+// requested but never required: a human who ran the command without capturing
+// anything can still mark it Done, and the worker resumes with an empty verdict.
 test("resolving a host request asks what the command printed", async (t) => {
-  const { w, doc } = await harness(t, [
+  const { w, doc, calls } = await harness(t, [
     {
       kind: "human",
       id: "h-1",
@@ -148,11 +151,17 @@ test("resolving a host request asks what the command printed", async (t) => {
   ]);
   await w.t.decideAsk("completed", "h-1");
   await tick();
-  assert.deepEqual(labels(doc), ["What did the command print?"]);
-  assert.equal(inputs(doc).summary.required, true, "the worker resumes on a verdict");
+  assert.deepEqual(labels(doc), ["What did the command print? (optional)"]);
+  assert.equal(inputs(doc).summary.required, false, "Done must not require output");
   const intro = doc.querySelector("#dialogContent").textContent;
   assert.match(intro, /docker build -t piso \./);
   assert.match(intro, /\/workspace\/build\.log/);
+  inputs(doc).summary.value = "";
+  submit(w, doc);
+  await tick();
+  const post = calls.find((c) => c.method === "POST");
+  assert.equal(post.path, "/api/v1/asks/human-actions/h-1/resolve");
+  assert.deepEqual(post.body, { status: "completed", evidence: { summary: "" } });
 });
 
 for (const category of ["host", "dns"]) {
