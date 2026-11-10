@@ -320,7 +320,7 @@ func TestToolListIncludesInbox(t *testing.T) {
 	for _, want := range []string{
 		"whoami", "mcp_add", "inbox_list", "inbox_get", "directives_list",
 		"task_claim", "task_renew", "task_release", "task_complete", "task_fail",
-		"task_update", "task_wait",
+		"task_update", "task_wait", "task_usage",
 		"task_propose", "task_propose_edit", "task_propose_withdraw",
 	} {
 		if !names[want] {

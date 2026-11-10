@@ -111,6 +111,11 @@ if [[ "$args" == *task_renew* ]]; then
   printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"ok\":true}"}]}}'
   exit 0
 fi
+if [[ "$args" == *task_usage* ]]; then
+  printf '%s\n' "$args" >>"${USAGE_LOG:-/dev/null}"
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"status\":\"ok\"}"}]}}'
+  exit 0
+fi
 queue="${FAKE_MCP_QUEUE:-}"
 if [ -n "$queue" ] && [ -f "$queue" ]; then
   line=$(head -1 "$queue")
@@ -132,6 +137,16 @@ cat >"$root/bin/pi" <<'EOF'
 printf '%s\n' "PISO_TASK_ID=${PISO_TASK_ID-}" >>"${PI_LOG}"
 printf '%s\n' "PISO_TASK_ATTEMPT=${PISO_TASK_ATTEMPT-}" >>"${PI_LOG}"
 printf '%s\n' "$*" >>"${PI_LOG}"
+# Stand in for pi's session accounting: one usage line appended per run, with
+# a provider-reported cost. A resumed task reuses the same --session file.
+session=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--session" ]; then session="$2"; shift; fi
+  shift
+done
+if [ -n "$session" ]; then
+  printf '%s\n' '{"type":"message","message":{"role":"assistant","provider":"p","model":"m","usage":{"input":10,"output":5,"totalTokens":15,"cost":{"total":0.02,"totalFromProvider":true}}}}' >>"$session"
+fi
 EOF
 chmod +x "$root/bin/pi"
 
@@ -162,6 +177,7 @@ run_watch() {
     PISO_MCP="$root/bin/piso-mcp" \
     PISO_PI="${PISO_PI_BIN:-$root/bin/pi}" \
     PISO_TASK_PICK="$(pwd)/task-pick.py" \
+    PISO_TASK_USAGE="$(pwd)/piso-task-usage.py" \
     PISO_TASK_SESSION_DIR="$root/sessions" \
     PISO_PI_STATUS="$1" \
     PISO_TASK_IDLE_SECS=0 \
@@ -177,15 +193,18 @@ run_watch() {
     FAKE_ATTEMPT="${FAKE_ATTEMPT-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}" \
     CLAIM_LOG="${CLAIM_LOG-}" \
     RENEW_LOG="${RENEW_LOG-}" \
+    USAGE_LOG="${USAGE_LOG-}" \
     bash ./task-watch.sh
 }
 
 PI_LOG="$root/pi.log"
 CLAIM_LOG="$root/claim.log"
 RENEW_LOG="$root/renew.log"
+USAGE_LOG="$root/usage.log"
 : >"$PI_LOG"
 : >"$CLAIM_LOG"
 : >"$RENEW_LOG"
+: >"$USAGE_LOG"
 FAKE_MCP_OUT='{"status":"ok","tasks":[]}'
 out=$(run_watch "$root/bin/pi-status-down" 1)
 printf '%s\n' "$out" | grep -q 'peek empty' && ok "loop empty → peek empty" || bad "loop empty → peek empty ($out)"
@@ -211,6 +230,24 @@ printf '%s\n' "$out" | grep -q "start $UB" && ok "loop start" || bad "loop start
 grep -q -- "--session $root/sessions/task-$UB.jsonl" "$PI_LOG" && ok "start uses task session" || bad "start uses task session"
 grep -q "PISO_TASK_ATTEMPT=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" "$PI_LOG" && ok "start exports attemptId" || bad "start exports attemptId ($(cat "$PI_LOG"))"
 grep -q "$UB" "${CLAIM_LOG:-/dev/null}" && ok "watch claims before pi" || bad "watch claims before pi"
+
+# The watcher reports pi's session accounting after exit, fenced by attemptId.
+usage_args() { python3 -c 'import json,sys; s=sys.stdin.read().strip(); print(json.dumps(json.loads(s[s.index("{"):])["arguments"]))'; }
+grep -q task_usage "$USAGE_LOG" && ok "watch reports usage after pi" || bad "watch reports usage after pi ($(cat "$USAGE_LOG"))"
+last_usage=$(tail -1 "$USAGE_LOG" | usage_args)
+printf '%s' "$last_usage" | grep -q 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' && ok "usage carries the attemptId" || bad "usage attemptId ($last_usage)"
+printf '%s' "$last_usage" | grep -q '"totalTokens": 15' && ok "usage sums session tokens" || bad "usage tokens ($last_usage)"
+
+# A resumed task's session file already holds the first attempt's usage; the
+# second attempt must count only the lines it wrote, not re-bill the first.
+: >"$USAGE_LOG"
+: >"$PI_LOG"
+FAKE_MCP_OUT='{"status":"ok","tasks":[{"id":"'$UA'","resumable":true,"claimable":false,"priority":0}]}'
+run_watch "$root/bin/pi-status-down" 1 >/dev/null
+run_watch "$root/bin/pi-status-down" 1 >/dev/null
+last_usage=$(tail -1 "$USAGE_LOG" | usage_args)
+printf '%s' "$last_usage" | grep -q '"input": 10' && ok "resume bills only new lines" || bad "resume not re-billed ($last_usage)"
+grep -q 'piso-task-usage' ./Dockerfile && ok "image installs piso-task-usage" || bad "image installs piso-task-usage"
 
 # A lost race must not spend a pi session.
 : >"$PI_LOG"

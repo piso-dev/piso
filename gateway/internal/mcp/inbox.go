@@ -84,6 +84,42 @@ func (h *Handler) registerInbox() {
 			},
 		})
 	}
+	// task_usage is the only task write that is not a lifecycle transition: it
+	// records the pi session's token/cost totals after the session ends, and the
+	// attempt it names is usually already ended. It is sent by the unattended
+	// watcher, not by pi, so it can land after complete/fail/release.
+	h.Register(Tool{
+		Name:        "task_usage",
+		Description: "Record the pi session's token and cost totals for one attempt, after that session ends. The unattended watcher sums them from the session file. Cost is null when the provider did not report it; tokens are always recorded. A resumed task reports only the lines its own attempt wrote.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":           map[string]any{"type": "string"},
+				"requestId":    map[string]any{"type": "string"},
+				"attemptId":    map[string]any{"type": "string"},
+				"messages":     map[string]any{"type": "integer", "minimum": 0},
+				"input":        map[string]any{"type": "integer", "minimum": 0},
+				"output":       map[string]any{"type": "integer", "minimum": 0},
+				"cacheRead":    map[string]any{"type": "integer", "minimum": 0},
+				"cacheWrite":   map[string]any{"type": "integer", "minimum": 0},
+				"reasoning":    map[string]any{"type": "integer", "minimum": 0},
+				"totalTokens":  map[string]any{"type": "integer", "minimum": 0},
+				"costUsd":      map[string]any{"type": []string{"number", "null"}},
+				"costReported": map[string]any{"type": "boolean"},
+				"byModel":      map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+			},
+			"required":             []string{"id", "requestId", "attemptId"},
+			"additionalProperties": false,
+		},
+		Write: true,
+		Call: func(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+			var body map[string]any
+			if err := json.Unmarshal(args, &body); err != nil || body == nil {
+				return nil, &rpcError{Code: codeInvalidParams, Message: "object required"}
+			}
+			return h.postTask(caller, args, "/usage", body)
+		},
+	})
 	h.Register(Tool{
 		Name:        "task_propose",
 		Description: "Propose a structural change you found but were not asked to do: a repo-wide convention, architecture, or dependency upgrade that brings the project in line with a booster or an upstream standard. Not for failing tests, lint, missing guards, or routine cleanup — fix those in place when small or note them in the handoff. The proposal becomes a real task in the 'proposed' state that nobody can claim until a human approves it in Needs you; rejecting it cancels it. Pass the same requestId on retries so a duplicate proposal is not created.",
