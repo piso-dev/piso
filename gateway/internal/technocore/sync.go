@@ -436,6 +436,21 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 			// Never roll a newer local copy back.
 			return appliedEnvelope{RowID: local.ID, Kind: kind}, nil
 		}
+		// Adding a gateway (or updating public metadata) bumps the envelope
+		// version without changing the sealed Git bundle. If this gateway has
+		// a pending token/config edit, advance its publication base but keep
+		// the edit. Otherwise pull-before-publish silently restores the old
+		// token even after the dashboard reported a successful replacement.
+		// Only rebase unchanged upstream content: a genuinely changed bundle
+		// and revocation still follow the authoritative version rules.
+		if kind == gitaccess.Kind && obj.ContentVersion > local.ContentVersion &&
+			local.PublishedHash != "" && hash == local.PublishedHash {
+			localPlain, ok := sharePlaintext(st, local)
+			if ok && plaintextHash(localPlain) != local.PublishedHash {
+				local.ContentVersion = obj.ContentVersion
+				return appliedEnvelope{RowID: local.ID, Kind: kind}, st.ReplaceSecret(local)
+			}
+		}
 		localGitChanged := false
 		if kind == gitaccess.Kind && obj.ContentVersion == local.ContentVersion {
 			localPlain, ok := sharePlaintext(st, local)

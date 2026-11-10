@@ -14,7 +14,10 @@ const Kind = "git-token"
 var Capabilities = []string{"read", "createBranch", "updateBranch", "deleteRef", "rewriteHistory", "openPR", "comment", "approve", "merge", "settings"}
 
 type Config struct {
-	AllowRepoCreationWithoutApproval bool              `json:"allowRepoCreationWithoutApproval"`
+	// Omit the default to preserve pre-proposal bundle bytes during rolling
+	// upgrades. Otherwise old/new gateways repeatedly remove/add false and
+	// mistake the serialization difference for a credential edit.
+	AllowRepoCreationWithoutApproval bool              `json:"allowRepoCreationWithoutApproval,omitempty"`
 	Provider                         string            `json:"provider"`
 	TokenType                        string            `json:"tokenType"`
 	BaseURL                          string            `json:"baseURL"`
