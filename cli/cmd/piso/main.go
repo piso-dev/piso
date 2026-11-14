@@ -60,6 +60,8 @@ func main() {
 		err = cmdLogs(args)
 	case "dashboard":
 		err = cmdDashboard(args)
+	case "ask":
+		err = cmdAsk(args)
 	case "gateway":
 		err = cmdGateway(args)
 	case "worker":
@@ -113,6 +115,13 @@ Usage:
                            piso up; run restart manually after a sudo make install)
   piso logs [--follow]   tail the gateway request log (SSE when --follow)
   piso dashboard         open the gateway web UI (http://piso.local)
+  piso ask watch <worker-slug> [--all] [--once] [--yes] [--interval 2s]
+                         sit on pending host asks for that worker: show the
+                         script, run it on the host after confirming, then
+                         confirm the digest that is sent back to the worker.
+                         Running and delivering are two separate approvals.
+  piso ask list [worker-slug] [--all] [--json]
+                         print pending asks without acting on them
   piso gateway launch [--name n] [--server url] [--no-qr] [--standalone] [--url https://host]
                          pair this machine (QR + fingerprint; phone approves).
                          --standalone marks an always-on host that can run
