@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"piso/gateway/internal/patterns"
+	"piso/internal/patterns"
 )
 
 func testPatterns(t *testing.T) *patterns.Compiled {

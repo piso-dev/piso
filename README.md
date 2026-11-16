@@ -24,6 +24,12 @@ WORKER (pi, Bun)  ── named volume ~/.pi/agent (sessions persist)
 
 - **The worker never holds real credentials.** Only `piso_...` placeholders.
   Real values live in the gateway's secrets file (host-mounted, gateway-only).
+  Before local worker startup/recreation, `piso up` and `piso update` refuse
+  workspace files containing exact vault values. The host checks locally —
+  it holds both the vault file and the tree — so nothing is uploaded. No
+  patterns, filename rules, or bypass; fails closed when it cannot complete.
+  It cannot detect unknown secrets or prevent secrets being added after
+  startup.
 - **Any request that carries a real credential — or anything that *looks* like
   one — is blocked and flagged.** Detection uses a comprehensive, updatable
   regex library (plus exact matches against known real values) so a leaked key

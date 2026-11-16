@@ -97,6 +97,8 @@ Usage:
                          Confirms the name when that worker does not exist (--name skips).
                          --reset-worker-key deletes the channel key on the agent
                          volume before recreate; the next boot generates a new one.
+                         Refuses worker startup if workspace files contain exact
+                         vault values, or the vault check cannot complete.
   piso down              stop this project's worker (gateway stays up)
   piso attach [dir] [--shell] [--new] [--session <id|path>]
                          enter the worker and run pi (new session if none exist;
@@ -295,6 +297,11 @@ func cmdUp(args []string) error {
 			"run `piso worker launch` on another machine)")
 		printTrustCAHint()
 		return nil
+	}
+	// The gateway must be available to compare workspace bytes with its vault.
+	// Gateway-only startup above has no project mount and is exempt.
+	if err := checkWorkspaceSecrets(os.Stderr, proj.Dir); err != nil {
+		return err
 	}
 	// 2. worker (per-project). The image is already built (step 0); just render
 	// the project's compose and create the container. After buildSharedWorker
@@ -1625,6 +1632,7 @@ func rolloutWorkers(old, version string) error {
 
 	// recreate each registered running project worker
 	updated := 0
+	var failures []error
 	for _, w := range recs {
 		if isMonitorWorker(w.Name, w.Slug) {
 			continue // gateway compose, not a per-project file; see recreateMonitor
@@ -1639,6 +1647,7 @@ func rolloutWorkers(old, version string) error {
 		}
 		if err := recreateWorker(w); err != nil {
 			fmt.Printf("  %s: recreate failed: %v\n", w.Name, err)
+			failures = append(failures, fmt.Errorf("worker %s: %w", w.Name, err))
 			continue
 		}
 		fmt.Printf("  %s: recreated\n", w.Name)
@@ -1655,7 +1664,7 @@ func rolloutWorkers(old, version string) error {
 		updated++
 	}
 	fmt.Printf("piso: rollout complete (%d workers recreated)\n", updated)
-	return nil
+	return errors.Join(failures...)
 }
 
 // workerBuildArgs is the `docker build` argv for the shared piso-worker image.
@@ -1725,6 +1734,9 @@ func resetWorkerKey(container string) error {
 }
 
 func recreateWorker(w pisoconfig.WorkerRec) error {
+	if err := checkWorkspaceSecrets(os.Stderr, w.Dir); err != nil {
+		return err
+	}
 	composeEnv, err := dockerComposeEnv()
 	if err != nil {
 		return err

@@ -22,7 +22,7 @@ import (
 
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/model"
-	"piso/gateway/internal/patterns"
+	"piso/internal/patterns"
 	"piso/gateway/internal/policy"
 	"piso/gateway/internal/scanner"
 	"piso/gateway/internal/store"

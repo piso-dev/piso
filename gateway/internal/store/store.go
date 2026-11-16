@@ -17,7 +17,7 @@ import (
 
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/model"
-	"piso/gateway/internal/patterns"
+	"piso/internal/patterns"
 	"piso/internal/ownfile"
 )
 

@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"piso/gateway/internal/aiboost"
-	"piso/gateway/internal/patterns"
+	"piso/internal/patterns"
 )
 
 const versionArgs = `{"boosterId":"22222222-2222-2222-2222-222222222222","baseVersionId":"11111111-1111-1111-1111-111111111111","version":"1.1.0","content":{"format":"markdown","body":"\n# Updated\n"},"changelog":"Checks","rationale":"Useful","idempotencyKey":"stable-version"}`

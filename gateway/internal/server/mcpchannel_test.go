@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"piso/gateway/internal/patterns"
+	"piso/internal/patterns"
 	"piso/gateway/internal/store"
 	"piso/internal/mcpchannel"
 	tc "piso/internal/technocore"

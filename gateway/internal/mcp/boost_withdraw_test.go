@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"piso/gateway/internal/aiboost"
-	"piso/gateway/internal/patterns"
+	"piso/internal/patterns"
 )
 
 func TestWithdrawDraftToolRegistered(t *testing.T) {

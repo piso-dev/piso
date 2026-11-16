@@ -19,7 +19,7 @@ import (
 
 	"piso/gateway/internal/aiboost"
 	"piso/gateway/internal/model"
-	"piso/gateway/internal/patterns"
+	"piso/internal/patterns"
 	"piso/gateway/internal/proxy"
 	"piso/gateway/internal/store"
 	"piso/gateway/internal/technocore"

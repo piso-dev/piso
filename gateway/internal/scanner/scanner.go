@@ -15,7 +15,7 @@ import (
 	"strings"
 
 	"piso/gateway/internal/model"
-	"piso/gateway/internal/patterns"
+	"piso/internal/patterns"
 )
 
 // PlaceholderRegex matches piso_ tokens. Placeholders are the ONLY credential
