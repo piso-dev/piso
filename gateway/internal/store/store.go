@@ -17,8 +17,8 @@ import (
 
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/model"
-	"piso/internal/patterns"
 	"piso/internal/ownfile"
+	"piso/internal/patterns"
 )
 
 // CurrentStateVersion is written into state.json. Bump when adding a
@@ -1100,6 +1100,11 @@ func HasSuffixWildcard(hosts []string) bool {
 func (s *Store) SyncRulesForSecret(rec SecretRec) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.syncRulesForSecretLocked(rec)
+	return s.save()
+}
+
+func (s *Store) syncRulesForSecretLocked(rec SecretRec) {
 	hosts := CanonicalRuleHosts(rec.AllowedHosts)
 	if rec.GatewayOnly || rec.Revoked {
 		hosts = nil
@@ -1113,7 +1118,6 @@ func (s *Store) SyncRulesForSecret(rec SecretRec) error {
 			SecretID: rec.ID, Host: h, Placeholder: rec.Placeholder,
 		})
 	}
-	return s.save()
 }
 
 func (s *Store) AddRule(rec RuleRec) error {

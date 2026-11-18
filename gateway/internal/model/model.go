@@ -285,15 +285,16 @@ type CapturedRequest struct {
 
 // SecretSummary is the log-safe view of a secret (never Value).
 type SecretSummary struct {
-	GatewayOnly  bool      `json:"gatewayOnly,omitempty"`
-	ID           string    `json:"id"`
-	Name         string    `json:"name"`
-	Placeholder  string    `json:"placeholder"`
-	Kind         string    `json:"kind,omitempty"`
-	EnvKey       string    `json:"envKey,omitempty"`
-	AllowedHosts []string  `json:"allowedHosts,omitempty"`
-	Workers      []string  `json:"workers,omitempty"`
-	CreatedAt    time.Time `json:"createdAt"`
+	ScopeRevision string    `json:"scopeRevision,omitempty"`
+	GatewayOnly   bool      `json:"gatewayOnly,omitempty"`
+	ID            string    `json:"id"`
+	Name          string    `json:"name"`
+	Placeholder   string    `json:"placeholder"`
+	Kind          string    `json:"kind,omitempty"`
+	EnvKey        string    `json:"envKey,omitempty"`
+	AllowedHosts  []string  `json:"allowedHosts,omitempty"`
+	Workers       []string  `json:"workers,omitempty"`
+	CreatedAt     time.Time `json:"createdAt"`
 	// TechnocoreID is the coordinator resource UUID, when this secret has been
 	// shared. The pi provider dropdown stores this, not the local sec_ id.
 	TechnocoreID string `json:"technocoreId,omitempty"`

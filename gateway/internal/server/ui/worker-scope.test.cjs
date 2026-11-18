@@ -20,7 +20,7 @@ const helpers = [
   [at("function notify("), at("function mountDialog(")],
   [at("function mountDialog("), at("function closeDialog(")],
   [at("function closeDialog("), at("function field(")],
-  [at("function formDialog("), at("function confirmAction(")],
+  [at("function formDialog("), at("function errorDialog(")],
   [at("function secretForm("), at("function workerScopeField(")],
   [at("function workerScopeField("), at("function providerForm(")],
 ]
@@ -33,7 +33,7 @@ const WORKERS = [
   { slug: "gamma", name: "piso-worker-gamma" },
 ];
 
-function scopeHarness(t, secret = {}, workers = WORKERS) {
+function scopeHarness(t, secret = {}, workers = WORKERS, workerSlug = "") {
   // Scope tests need a valid host binding; unbound worker secrets are rejected.
   secret = { allowedHosts: ["api.example.test"], ...secret };
   const dom = new JSDOM(
@@ -44,7 +44,12 @@ function scopeHarness(t, secret = {}, workers = WORKERS) {
   const { window } = dom;
   const calls = [];
   const sandbox = {
+    window,
     document: window.document,
+    refresh: async () => {},
+    record: (...args) => args.join(""),
+    badge: s => s,
+    facts: rows => JSON.stringify(rows),
     setTimeout: window.setTimeout,
     clearTimeout: window.clearTimeout,
     Event: window.Event,
@@ -68,17 +73,17 @@ function scopeHarness(t, secret = {}, workers = WORKERS) {
   };
   sandbox.$ = (s) => window.document.querySelector(s);
   vm.createContext(sandbox);
-  vm.runInContext(`"use strict";\n${helpers}\nsecretForm(${JSON.stringify(secret.id || "")});`, sandbox);
+  vm.runInContext(`"use strict";\n${helpers}\nsecretForm(${JSON.stringify(secret.id || "")}, ${JSON.stringify(workerSlug)});`, sandbox);
   if (!secret.id) {
     window.document.querySelector("#f-name").value = "test secret";
     window.document.querySelector("#f-placeholder").value = "piso_test_secret";
     window.document.querySelector("#f-value").value = "test-value";
     window.document.querySelector("#f-allowedHosts").value = "api.example.test";
   }
-  return { window, calls, dialog: window.document.querySelector("dialog") };
+  return { sandbox, run: code => vm.runInContext(code, sandbox), window, calls, dialog: window.document.querySelector("dialog") };
 }
 
-test("add secret shows the triple scope control with All workers active", (t) => {
+test("global add requires explicit scope choice", (t) => {
   const { dialog } = scopeHarness(t);
   const options = [...dialog.querySelectorAll(".scope-option")];
   assert.deepEqual(
@@ -87,13 +92,13 @@ test("add secret shows the triple scope control with All workers active", (t) =>
   );
   assert.equal(
     dialog.querySelector('.scope-option[data-scope="all"]').classList.contains("active"),
-    true,
-    "legacy default is All workers",
+    false,
+    "global creation must not silently grant all workers",
   );
   assert.equal(dialog.querySelector("#workerPick").hidden, true);
 });
 
-test("Select workers reveals the picker with every toggle switched on", (t) => {
+test("Select workers starts with no implicit grants", (t) => {
   const { window, dialog } = scopeHarness(t);
   dialog.querySelector('.scope-option[data-scope="some"]').click();
   assert.equal(dialog.querySelector("#workerPick").hidden, false);
@@ -101,15 +106,14 @@ test("Select workers reveals the picker with every toggle switched on", (t) => {
   assert.equal(toggles.length, 3);
   assert.deepEqual(
     toggles.map((b) => b.dataset.on),
-    ["1", "1", "1"],
-    "defaults switched on",
+    ["0", "0", "0"],
+    "defaults switched off",
   );
-  toggles.forEach((b) => assert.equal(b.classList.contains("on"), true));
-  // toggling off works
+  toggles.forEach((b) => assert.equal(b.classList.contains("on"), false));
   toggles[0].click();
-  assert.equal(toggles[0].dataset.on, "0");
-  assert.equal(toggles[0].textContent.trim(), "Off");
-  assert.equal(toggles[1].dataset.on, "1");
+  assert.equal(toggles[0].dataset.on, "1");
+  assert.equal(toggles[0].textContent.trim(), "On");
+  assert.equal(toggles[1].dataset.on, "0");
 });
 
 test("filter narrows rows and saving persists the selected slugs", async (t) => {
@@ -126,8 +130,7 @@ test("filter narrows rows and saving persists the selected slugs", async (t) => 
   );
   search.value = "";
   search.dispatchEvent(new window.Event("input"));
-  dialog.querySelector('.worker-toggle[data-slug="alpha"]').click();
-  dialog.querySelector('.worker-toggle[data-slug="gamma"]').click();
+  dialog.querySelector('.worker-toggle[data-slug="beta"]').click();
   dialog.querySelector('button[type="submit"]').click();
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(calls.length, 1);
@@ -160,6 +163,85 @@ test("No workers saves a gateway-only secret", async (t) => {
   const [, , body] = calls[0];
   assert.equal(body.gatewayOnly, true);
   assert.deepEqual(body.workers, []);
+});
+
+test("worker creation defaults to this worker only", async t => {
+  const {dialog, calls} = scopeHarness(t, {}, WORKERS, "beta");
+  assert.equal(dialog.querySelector(".scope-option.active").dataset.scope, "some");
+  assert.deepEqual([...dialog.querySelectorAll(".worker-toggle")].map(b => b.dataset.on), ["0","1","0"]);
+  dialog.querySelector('button[type="submit"]').click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(calls[0][2].workers, ["beta"]);
+});
+
+test("global creation cannot save without an access choice", async t => {
+  const {dialog, calls} = scopeHarness(t);
+  dialog.querySelector('button[type="submit"]').click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(calls.length, 0);
+  assert.match(dialog.querySelector("#formError").textContent, /explicitly/);
+});
+
+test("scope dialog uses PATCH only and preserves offline workers", async t => {
+  const s = {id:"s", name:"test", envKey:"KEY", placeholder:"piso_test", workers:["beta","offline"], scopeRevision:"rev"};
+  const {run, dialog, calls} = scopeHarness(t, s);
+  run('secretScopeForm("s")');
+  dialog.querySelector('[data-slug="alpha"]').click();
+  dialog.querySelector('button[type="submit"]').click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(calls[0], ["secrets/s/scope", "PATCH", {mode:"selected", workers:["alpha","beta","offline"], expectedRevision:"rev"}]);
+});
+
+test("last-worker removal confirms Gateway only and never deletes credential", async t => {
+  const {run, dialog, calls} = scopeHarness(t, {id:"s", name:"test", workers:["beta"], scopeRevision:"rev"});
+  run('removeWorkerSecret("beta", "s")');
+  assert.match(dialog.textContent, /last worker grant.*Gateway only/s);
+  assert.equal(calls.length, 0);
+  dialog.querySelector('button[type="submit"]').click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(calls[0], ["secrets/s/scope", "PATCH", {mode:"gateway",workers:[],expectedRevision:"rev"}]);
+});
+
+test("worker view exposes global management, configured variables and collisions", async t => {
+  const {run, sandbox, dialog} = scopeHarness(t);
+  sandbox.data.secrets = [
+    {id:"a",name:"Alpha",envKey:"KEY",placeholder:"piso_a",workers:[]},
+    {id:"b",name:"Beta",envKey:"KEY",placeholder:"piso_b",workers:["beta"],allowedHosts:["api.test"]},
+    {id:"c",name:"Hidden",envKey:"HIDDEN",placeholder:"piso_c",gatewayOnly:true},
+  ];
+  await run('workerSecrets("beta")');
+  assert.match(dialog.textContent,/Configured environment/);
+  assert.match(dialog.textContent,/Collision: KEY/);
+  assert.match(dialog.textContent,/Manage global access/);
+  assert.equal(dialog.querySelectorAll('[data-action="worker-secret-remove"]').length,1);
+  assert.equal(dialog.textContent.includes("Hidden"),false);
+  await assert.rejects(run('copyWorkerEnv("beta")'), /collisions/);
+});
+
+test("copy exports only placeholders and does not change processes", async t => {
+  const {run,sandbox} = scopeHarness(t);
+  sandbox.data.secrets=[{id:"s",name:"Scoped",envKey:"KEY",placeholder:"piso_safe",workers:["beta"]}, {id:"h",name:"Hidden",envKey:"OTHER",placeholder:"piso_hidden",workers:["alpha"]}];
+  let copied="";sandbox.navigator={clipboard:{writeText:async value=>{copied=value}}};
+  await run('copyWorkerEnv("beta")');
+  assert.equal(copied,"KEY='piso_safe'\n");
+});
+
+test("grant existing Gateway-only credential without broadening to every worker", async t => {
+  const {run, sandbox, dialog, calls} = scopeHarness(t);
+  sandbox.data.secrets=[{id:"s",name:"Vault",envKey:"KEY",placeholder:"piso_s",gatewayOnly:true,workers:[],allowedHosts:["api.test"],scopeRevision:"rev"}];
+  run('grantSecretForm("beta")');
+  dialog.querySelector('button[type="submit"]').click();
+  await new Promise(r => setTimeout(r,10));
+  assert.deepEqual(calls[0], ["secrets/s/scope","PATCH",{mode:"selected",workers:["beta"],expectedRevision:"rev"}]);
+});
+
+test("collision warning requires acknowledgement, disjoint scopes do not collide", t => {
+  const {run,sandbox,window} = scopeHarness(t);
+  sandbox.data.secrets=[{id:"s",name:"Existing",envKey:"API_KEY",workers:["beta"]}];
+  let warnings=0;window.confirm=()=>{warnings++;return false};
+  assert.throws(()=>run('warnSecretCollisions({name:"api key",workers:["beta"]})'),/different environment key/);
+  run('warnSecretCollisions({name:"api key",workers:["alpha"]})');
+  assert.equal(warnings,1);
 });
 
 test("editing a scoped secret preselects only its workers and saves the narrowed set", async (t) => {

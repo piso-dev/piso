@@ -26,7 +26,9 @@ func (s *Server) storeSecret(rec store.SecretRec) error {
 // were blocked on its placeholder. It is the edit path: the secret already
 // exists, only its scope or hosts changed.
 func (s *Server) seedSecretRules(ctx context.Context, rec store.SecretRec) ([]RetryResult, error) {
-	if err := s.Store.SyncRulesForSecret(rec); err != nil {
+	var err error
+	rec, err = s.Store.SyncCurrentSecretRules(rec.ID)
+	if err != nil {
 		return nil, err
 	}
 	seenRetry := map[string]bool{}

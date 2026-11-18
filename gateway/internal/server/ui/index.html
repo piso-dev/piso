@@ -5910,11 +5910,12 @@ function gitBindInputs() {
                     ? r.allowedHosts
                     : "No host rules listed",
                 ],
-                ["Workers", r.workers?.length ? r.workers : "All workers"],
+                ["Granted to", r.gatewayOnly ? "Gateway only" : globalSecret(r) ? "All current and future workers" : r.workers],
               ]);
               actions =
-                button("Edit secret", "secret-edit", r.id, "small") +
-                del("secrets");
+                button("Edit credential", "secret-edit", r.id, "small") +
+                button("Manage access", "secret-scope", r.id, "small") +
+                button("Delete credential", "delete-secrets", r.id, "small danger");
             }
             if (sub === "mcp") {
               title = r.name;
@@ -5971,7 +5972,8 @@ function gitBindInputs() {
                   r.name,
                   "small " + (r.internetDisabled ? "" : "danger"),
                 ) +
-                button("Inspect traffic", "project-traffic", r.name, "small");
+                button("Inspect traffic", "project-traffic", r.name, "small") +
+                button("Secrets & environment", "worker-secrets", r.slug, "small");
             }
             if (sub === "routes") {
               title = r.name;
@@ -6105,11 +6107,11 @@ function gitBindInputs() {
       async function changed(keys) {
         await refresh([...new Set([...keys, ...(keys.includes("telegram") ? ["secrets"] : [])])]);
       }
-      function secretForm(id) {
-        const s = list("secrets").find((s) => s.id === id) || {};
+      function secretForm(id, workerSlug = "") {
+        const s = list("secrets").find((s) => s.id === id) || (workerSlug ? { workers: [workerSlug] } : { requireScope: true });
         formDialog(
           id ? "Edit secret" : "Add secret",
-          "Real values are stored only at the gateway. They are never returned to this console.",
+          "For supported outbound HTTP(S) credentials only. Local signing/encryption keys and native database authentication need a different mechanism. Values are stored at the gateway and never returned here. Rotation keeps the placeholder stable.",
           field("name", "Name", s.name, { required: true }) +
             field("envKey", "Environment variable", s.envKey, {
               hint: "Derived from the name if left blank.",
@@ -6149,7 +6151,8 @@ function gitBindInputs() {
             if (!id && !body.placeholder.startsWith("piso_"))
               throw new Error("The placeholder must begin with piso_.");
             const scope =
-              $("#workerScope .scope-option.active")?.dataset.scope || "all";
+              $("#workerScope .scope-option.active")?.dataset.scope;
+            if (!scope) throw new Error("Choose worker access explicitly.");
             body.gatewayOnly = scope === "none";
             const selected = [
               ...($("#workerList")?.querySelectorAll("button") || []),
@@ -6159,19 +6162,21 @@ function gitBindInputs() {
             body.workers = scope === "some" ? selected : [];
             if (scope === "some" && body.workers.length === 0)
               throw new Error(
-                "Select at least one worker, or choose No workers.",
+                "Select at least one worker, or choose Gateway only.",
               );
             if (!body.gatewayOnly && body.allowedHosts.length === 0)
               throw new Error(
                 "List at least one allowed host. An unbound secret can never be substituted; use * only for intentional global access.",
               );
+            warnSecretCollisions({ ...s, ...body }, id);
+            if (id) body.expectedRevision = s.scopeRevision;
             await api(
               "secrets" + (id ? "/" + enc(id) : ""),
               id ? "PUT" : "POST",
               body,
             );
             await changed(["secrets", "rules", "requests", "provider"]);
-            return "Secret saved. Workers receive only its placeholder.";
+            return "Secret saved. Running process environments are unchanged; reload the placeholder environment or recreate containers.";
           },
         );
         if (!id) {
@@ -6192,6 +6197,83 @@ function gitBindInputs() {
       // Worker scope: three-way choice. "none" maps to the gateway-only
       // secret mode (env export AND proxy substitution are both denied);
       // "all" is the legacy empty-list; "some" shows the worker picker.
+      const globalSecret = (s) => !s.workers?.length || s.workers.includes("*") || s.workers.includes("");
+      const secretVisible = (s, slug) => !s.gatewayOnly && !s.revoked && !!s.envKey && !!s.placeholder && /^[\p{L}_][\p{L}\p{N}_]*$/u.test(s.envKey) &&
+        (globalSecret(s) || s.workers.some(w => w.toLowerCase() === slug.toLowerCase()));
+      function environmentCollisions(slug, secrets = list("secrets")) {
+        const keys = new Map();
+        secrets.filter(s => secretVisible(s, slug)).forEach(s => {
+          const rows = keys.get(s.envKey) || []; rows.push(s); keys.set(s.envKey, rows);
+        });
+        return [...keys].filter(([, rows]) => rows.length > 1);
+      }
+      function warnSecretCollisions(candidate, excluding = "") {
+        if (candidate.gatewayOnly) return;
+        const envKey = candidate.envKey || (candidate.name || "").toUpperCase().replace(/[^A-Z0-9_]/gu, "_").replace(/^_+|_+$/g, "").replace(/^(?=[0-9])/, "_");
+        const clashes = list("secrets").filter(s => s.id !== excluding && !s.gatewayOnly && s.envKey === envKey &&
+          (globalSecret(s) || globalSecret(candidate) || s.workers.some(w => candidate.workers.some(c => c.toLowerCase() === w.toLowerCase()))));
+        if (clashes.length && !window.confirm(`Environment key ${envKey} also belongs to ${clashes.map(s => s.name).join(", ")} in an overlapping worker scope. The generated environment is ambiguous. Continue?`))
+          throw new Error("Choose a different environment key or resolve the existing grant.");
+      }
+      async function workerSecrets(slug) {
+        await refresh(["secrets", "workers"]);
+        const rows = list("secrets").filter(s => secretVisible(s, slug));
+        const collisions = environmentCollisions(slug);
+        mountDialog(`${slug} · Secrets & environment`, `<h3>Configured environment</h3>
+          <p>Grants are configuration, not the environment of a running process. Reload the placeholder environment in a fresh shell or recreate application containers. Existing processes and old shells keep their environment. Revocation is enforced by gateway policy, even for stale placeholders.</p>
+          <p>Gateway substitution supports outbound HTTP(S) credentials, not local signing/encryption keys or native database authentication.</p>
+          ${collisions.map(([key, secrets]) => `<p class="notice error" role="alert">Collision: ${esc(key)} belongs to ${esc(secrets.map(s => s.name).join(", "))}. Resolve it before relying on this environment.</p>`).join("")}
+          ${rows.map(s => record(`worker-secret-${s.id}`, s.envKey, s.name,
+            badge(globalSecret(s) ? "All current and future workers" : "This worker"),
+            facts([["Destination", s.allowedHosts || []], ["Placeholder", s.placeholder]]) + `<div class="actions">${globalSecret(s) ? button("Manage global access", "secret-scope", s.id) : button("Remove access", "worker-secret-remove", JSON.stringify([slug, s.id]), "danger")}</div>`)).join("") || "<p>No configured variables. Add a secret or grant access to an existing credential.</p>"}
+          <div class="actions">${button("Add secret", "worker-secret-add", slug)}${button("Use existing secret", "worker-secret-grant", slug)}${button("Copy placeholder env", "worker-env-copy", slug)}${button("Close", "close")}</div>`);
+      }
+      async function copyWorkerEnv(slug) {
+        if (environmentCollisions(slug).length) throw new Error("Resolve environment-key collisions before copying.");
+        const text = list("secrets").filter(s => secretVisible(s, slug)).sort((a,b) => a.envKey.localeCompare(b.envKey))
+          .map(s => `${s.envKey}='${s.placeholder.replaceAll("'", "'\\''")}'`).join("\n") + "\n";
+        await navigator.clipboard.writeText(text);
+        notify("Placeholder environment copied. Running processes are unchanged.");
+      }
+      async function updateSecretScope(s, mode, workers) {
+        await api(`secrets/${enc(s.id)}/scope`, "PATCH", { mode, workers, expectedRevision: s.scopeRevision });
+        await changed(["secrets", "rules"]);
+      }
+      function secretScopeForm(id) {
+        const s = list("secrets").find(s => s.id === id);
+        if (!s) throw new Error("Refresh the vault and try again.");
+        formDialog("Manage access", "Changes grants only. Credential, variable, placeholder and destinations stay unchanged. Saved offline-worker grants are retained.", workerScopeField(s), "Save access", async () => {
+          const choice = $("#workerScope .active")?.dataset.scope;
+          const workers = [...$("#workerList")?.querySelectorAll('[data-on="1"]') || []].map(b => b.dataset.slug);
+          if (choice === "some" && !workers.length) throw new Error("Select at least one worker or choose Gateway only.");
+          const mode = {none:"gateway", some:"selected", all:"all"}[choice];
+          if (!mode) throw new Error("Choose access explicitly.");
+          const candidate = {...s, gatewayOnly: mode === "gateway", workers: mode === "selected" ? workers : []};
+          if (mode === "gateway" && !s.gatewayOnly && !window.confirm("Switch to Gateway only? Every worker grant will be removed; the credential is retained.")) throw new Error("Access unchanged.");
+          warnSecretCollisions(candidate, s.id);
+          await updateSecretScope(s, mode, candidate.workers);
+          return "Access updated. Running process environments are unchanged.";
+        });
+        workerScopeInit();
+      }
+      function grantSecretForm(slug) {
+        const available = list("secrets").filter(s => !secretVisible(s, slug) && s.allowedHosts?.length && s.envKey && s.placeholder);
+        if (!available.length) return mountDialog("Use existing secret", "<p>No eligible credentials to grant. Configure a credential with allowed destinations in the vault first.</p>" + button("Close", "close"));
+        formDialog("Use existing secret", `Grant ${slug} access without changing the credential or destinations.`,
+          `<label class="field full"><span>Credential</span><select name="secretID" required>${available.map(s => `<option value="${esc(s.id)}">${esc(s.name)} (${esc(s.envKey)})</option>`).join("")}</select></label>`, "Grant access", async f => {
+            const s = available.find(s => s.id === f.secretID);
+            const workers = [...(s.gatewayOnly ? [] : (s.workers || [])), slug];
+            warnSecretCollisions({...s, gatewayOnly: false, workers}, s.id);
+            await updateSecretScope(s, "selected", workers);
+            return "Access granted. Reload the placeholder environment before starting new processes.";
+          });
+      }
+      function removeWorkerSecret(slug, id) {
+        const s = list("secrets").find(s => s.id === id);
+        if (!s || globalSecret(s)) throw new Error("Use Manage global access for a global grant.");
+        const workers = s.workers.filter(w => w.toLowerCase() !== slug.toLowerCase());
+        confirmAction("Remove access?", workers.length ? `Revoke ${slug}'s access. The credential and other grants remain.` : "This is the last worker grant. Switch to Gateway only? The credential will be retained, but no worker may use it.", "Remove access", () => updateSecretScope(s, workers.length ? "selected" : "gateway", workers));
+      }
       function workerScopeField(s) {
         const allWorkers = !s.workers?.length || s.workers.includes("*");
         const workers = [...new Map(list("workers")
@@ -6202,14 +6284,12 @@ function gitBindInputs() {
           if (slug && slug !== "*" && !workers.some((w) => w.slug === slug))
             workers.push({ slug, name: slug });
         }
-        // Toggles default ON (per spec); an existing narrow scope preselects
-        // its own workers instead.
-        const preset = (w) =>
-          allWorkers || (s.workers || []).includes(w.slug);
-        const mode = s.gatewayOnly ? "none" : allWorkers ? "all" : "some";
+        // Only explicit grants are selected, including offline workers.
+        const preset = (w) => !allWorkers && (s.workers || []).includes(w.slug);
+        const mode = s.requireScope ? "" : s.gatewayOnly ? "none" : allWorkers ? "all" : "some";
         return `<div class="field full worker-scope" id="workerScope"><span>Worker access</span><div class="scope-group" role="group" aria-label="Worker access">${[
-          ["none", "No workers"],
-          ["all", "All workers"],
+          ["none", "Gateway only"],
+          ["all", "All current and future workers"],
           ["some", "Select workers"],
         ]
           .map(
@@ -6225,7 +6305,7 @@ function gitBindInputs() {
                 })
                 .join("")}</div>`
             : `<p class="muted" id="workerEmpty">No named workers yet. A worker appears here after its first check-in.</p>`
-        }</div><small id="scopeHint">${mode === "none" ? "Gateway only: workers cannot receive or use this secret." : mode === "some" ? "Only the highlighted workers receive this placeholder." : "Every worker receives this placeholder in its environment."}</small></div>`;
+        }</div><small id="scopeHint">${mode === "none" ? "Gateway only: workers cannot receive or use this secret." : mode === "some" ? "Only the highlighted workers receive this placeholder." : mode === "all" ? "All current and future workers are granted access; this does not update running process environments." : "Choose access explicitly before saving."}</small></div>`;
       }
       function workerScopeInit() {
         const root = $("#workerScope");
@@ -6239,7 +6319,7 @@ function gitBindInputs() {
           $("#workerPick").hidden = m !== "some";
           const hint = {
             none: "Gateway only: workers cannot receive or use this secret.",
-            all: "Every worker receives this placeholder in its environment.",
+            all: "All current and future workers are granted access; this does not update running process environments.",
             some: "Only the highlighted workers receive this placeholder.",
           }[m];
           $("#scopeHint").textContent = hint;
@@ -7847,6 +7927,15 @@ function gitBindInputs() {
           }, 0);
           return;
         }
+        if (name === "worker-secrets") return workerSecrets(id);
+        if (name === "worker-secret-add") return secretForm("", id);
+        if (name === "worker-secret-grant") return grantSecretForm(id);
+        if (name === "worker-env-copy") return copyWorkerEnv(id);
+        if (name === "worker-secret-remove") {
+          const [slug, secretID] = JSON.parse(id);
+          return removeWorkerSecret(slug, secretID);
+        }
+        if (name === "secret-scope") return secretScopeForm(id);
         if (name === "secret-add" || name === "secret-edit")
           return secretForm(id);
         if (name === "boost-review-refresh") return loadBoostDrafts("");
@@ -8020,8 +8109,8 @@ function gitBindInputs() {
         if (name.startsWith("delete-")) {
           const key = name.slice(7);
           return confirmAction(
-            "Delete " + key.replace(/s$/, "") + "?",
-            "Remove " + id + ". This cannot be undone.",
+            key === "secrets" ? "Delete credential?" : "Delete " + key.replace(/s$/, "") + "?",
+            key === "secrets" ? "Delete this credential for every worker and gateway consumer? To revoke only one worker, use Remove access instead." : "Remove " + id + ". This cannot be undone.",
             "Delete",
             async () => {
               await api(key + "/" + enc(id), "DELETE");
