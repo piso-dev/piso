@@ -167,8 +167,8 @@ test("No workers saves a gateway-only secret", async (t) => {
 
 test("worker creation defaults to this worker only", async t => {
   const {dialog, calls} = scopeHarness(t, {}, WORKERS, "beta");
-  assert.equal(dialog.querySelector(".scope-option.active").dataset.scope, "some");
-  assert.deepEqual([...dialog.querySelectorAll(".worker-toggle")].map(b => b.dataset.on), ["0","1","0"]);
+  assert.equal(dialog.querySelector("#workerScope"), null);
+  assert.equal(dialog.textContent.includes("Worker access"), false);
   dialog.querySelector('button[type="submit"]').click();
   await new Promise(r => setTimeout(r, 10));
   assert.deepEqual(calls[0][2].workers, ["beta"]);
@@ -224,6 +224,28 @@ test("copy exports only placeholders and does not change processes", async t => 
   let copied="";sandbox.navigator={clipboard:{writeText:async value=>{copied=value}}};
   await run('copyWorkerEnv("beta")');
   assert.equal(copied,"KEY='piso_safe'\n");
+});
+
+test("clipboard fallback works on HTTP without Clipboard API", async t => {
+  const {run,sandbox,window} = scopeHarness(t);
+  sandbox.data.secrets=[{envKey:"KEY",placeholder:"piso_safe",workers:["beta"]}];
+  sandbox.navigator={};
+  let copied="";
+  window.document.execCommand=command=>{assert.equal(command,"copy");copied=window.document.activeElement.value;return true};
+  await run('copyWorkerEnv("beta")');
+  assert.equal(copied,"KEY='piso_safe'\n");
+  assert.equal(window.document.querySelector('textarea[aria-label="Placeholder environment"]'),null);
+});
+
+test("denied clipboard access offers selected read-only manual copy", async t => {
+  const {run,sandbox,dialog} = scopeHarness(t);
+  sandbox.data.secrets=[{envKey:"KEY",placeholder:"piso_safe",workers:["beta"]}];
+  sandbox.navigator={clipboard:{writeText:async()=>{throw new Error("denied")}}};
+  await run('copyWorkerEnv("beta")');
+  const field=dialog.querySelector('#f-placeholderEnv');
+  assert.equal(field.readOnly,true);
+  assert.equal(field.value,"KEY='piso_safe'\n");
+  assert.equal(field.selectionEnd,field.value.length);
 });
 
 test("grant existing Gateway-only credential without broadening to every worker", async t => {

@@ -557,6 +557,10 @@
       .toolbar input {
         width: 100%;
       }
+      #secretWorkerFilter { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+      #secretWorkerFilter .worker-combobox { position: relative; }
+      #secretWorkerFilter input { width: 250px; max-width: 100%; }
+      #secretWorkerOptions { position: absolute; top: 100%; left: 0; right: 0; z-index: 10; }
       .toolbar .count {
         margin-left: auto;
         font-size: 12px;
@@ -3385,7 +3389,7 @@
         // page renders: a task must not stay out of the queue because a tab was
         // navigated away from.
         if (!location.hash.startsWith("#/tasks/")) stopViewBeat();
-        const parts = location.hash.replace(/^#\//, "").split("/");
+        const parts = location.hash.replace(/^#\//, "").split("?")[0].split("/");
         if (parts[0] === "access" && parts[1] === "github") { location.replace("#/access/git"); return; }
         if (gitDraft && !(parts[0] === "access" && parts[1] === "git")) gitDraft = null;
         // "Needs you" is the board's first column now. Old links, bookmarks and
@@ -5840,11 +5844,59 @@ function gitBindInputs() {
           await changed(["whitenoise"]);
         });
       }
+      function focusedSecretWorker() {
+        return new URLSearchParams(window.location.hash.split("?")[1] || "").get("worker") || "";
+      }
+      function focusSecretWorker(slug) {
+        window.location.hash = "#/access/secrets" + (slug ? "?worker=" + encodeURIComponent(slug) : "");
+      }
+      function secretWorkerChoices() {
+        const workers = new Map();
+        list("workers").filter(w => w.slug).forEach(w => workers.set(w.slug.toLowerCase(), {slug:w.slug, name:w.name || w.slug}));
+        list("secrets").forEach(s => (s.workers || []).filter(w => w && w !== "*").forEach(slug => {
+          if (!workers.has(slug.toLowerCase())) workers.set(slug.toLowerCase(), {slug, name:"Saved grant · offline worker"});
+        }));
+        return [...workers.values()].sort((a,b) => a.slug.localeCompare(b.slug));
+      }
+      function mountSecretWorkerFilter(slug) {
+        const toolbar = $("#search")?.closest(".toolbar");
+        if (!toolbar) return;
+        if (!$("#secretWorkerFilter")) {
+          const box = document.createElement("div");
+          box.id = "secretWorkerFilter";
+          box.innerHTML = `<div class="worker-combobox"><input id="secretWorkerInput" type="text" role="combobox" aria-label="Select worker" aria-autocomplete="list" aria-expanded="false" aria-controls="secretWorkerOptions" placeholder="Select worker…" autocomplete="off"><ul id="secretWorkerOptions" class="suggestions" role="listbox" hidden></ul></div>${button("Clear worker", "secret-worker-clear", "", "quiet")}`;
+          toolbar.insertBefore(box, toolbar.firstChild);
+          const input = $("#secretWorkerInput");
+          input.value = slug;
+          const choose = () => {
+            const value = input.value.trim();
+            const match = secretWorkerChoices().find(w => w.slug.toLowerCase() === value.toLowerCase());
+            input.setCustomValidity(value && !match && value !== focusedSecretWorker() ? "Select a worker from the suggestions." : "");
+            if (input.checkValidity()) focusSecretWorker(match?.slug || value);
+            else input.reportValidity();
+          };
+          attachSuggest(input, $("#secretWorkerOptions"), {
+            getItems: () => secretWorkerChoices().map(w => w.slug),
+            onPick: focusSecretWorker,
+          });
+          input.onfocus = () => input.dispatchEvent(new Event("input"));
+          input.oninput = () => { input.setCustomValidity(""); };
+          input.onchange = choose;
+          input.addEventListener("keydown", e => {
+            if (e.key === "Enter" && !e.defaultPrevented) { e.preventDefault(); choose(); }
+          });
+        }
+        if (document.activeElement !== $("#secretWorkerInput")) $("#secretWorkerInput").value = slug;
+        $("#secretWorkerFilter [data-action]").hidden = !slug;
+      }
       function renderSettings() {
         const [title, description, add, act] = intros[sub];
+        const worker = sub === "secrets" ? focusedSecretWorker() : "";
+        if (sub === "secrets") mountSecretWorkerFilter(worker);
         let rows = list(sub);
         const actions = [
-          add ? button(add, act, "", "primary") : "",
+          add ? button(add, worker ? "worker-secret-add" : act, worker, "primary") : "",
+          ...(worker ? [button("Use existing secret", "worker-secret-grant", worker), button("Copy placeholder env", "worker-env-copy", worker)] : []),
         ].filter(Boolean);
         const intro = `<div class="section-intro"><div><h2>${title}</h2><p>${description}</p></div>${actions.length ? `<div class="intro-actions">${actions.join("")}</div>` : ""}</div>`;
         if (sub === "git") return renderGit(intro);
@@ -5879,6 +5931,13 @@ function gitBindInputs() {
               (providers.length ? overrideSection() : ""),
           );
         }
+        let workerSummary = "";
+        if (worker) {
+          rows = rows.filter(r => secretVisible(r, worker));
+          const all = rows.filter(globalSecret).length;
+          workerSummary = `<div class="notice" role="status"><strong>Configured environment for ${esc(worker)}</strong><p>Showing ${rows.length} secrets: ${rows.length - all} granted to this worker, ${all} available to all workers. Running processes are unchanged; reload the environment or recreate application containers.</p></div>` +
+            environmentCollisions(worker).map(([key, secrets]) => `<p class="notice error" role="alert">Collision: ${esc(key)} belongs to ${esc(secrets.map(s => s.name).join(", "))}. Resolve it before relying on this environment.</p>`).join("");
+        }
         rows = rows.filter((r) =>
           matches(
             ...Object.entries(r)
@@ -5897,9 +5956,9 @@ function gitBindInputs() {
             const del = (name, id = r.id) =>
               button("Delete", "delete-" + name, id, "small danger");
             if (sub === "secrets") {
-              title = r.name;
-              description = r.envKey;
-              status = badge("Vault");
+              title = worker ? r.envKey : r.name;
+              description = worker ? r.name : r.envKey;
+              status = badge(worker ? (globalSecret(r) ? "All current and future workers" : "This worker") : "Vault");
               body = facts([
                 ["ID", r.id],
                 ["Environment key", r.envKey],
@@ -5914,8 +5973,12 @@ function gitBindInputs() {
               ]);
               actions =
                 button("Edit credential", "secret-edit", r.id, "small") +
-                button("Manage access", "secret-scope", r.id, "small") +
-                button("Delete credential", "delete-secrets", r.id, "small danger");
+                (worker
+                  ? globalSecret(r)
+                    ? button("Manage global access", "secret-scope", r.id, "small")
+                    : button("Remove access", "worker-secret-remove", JSON.stringify([worker, r.id]), "small danger")
+                  : button("Manage access", "secret-scope", r.id, "small") +
+                    button("Delete credential", "delete-secrets", r.id, "small danger"));
             }
             if (sub === "mcp") {
               title = r.name;
@@ -6086,13 +6149,13 @@ function gitBindInputs() {
           })
           .join("");
         replaceContent(
-          intro +
+          intro + workerSummary +
             (content ||
               empty(
                 query
                   ? "No matches"
                   : loaded.has(sub)
-                    ? "Nothing configured here yet"
+                    ? worker ? "No secrets configured for " + worker : "Nothing configured here yet"
                     : "Data not available yet",
                 query
                   ? "Try another search."
@@ -6108,6 +6171,7 @@ function gitBindInputs() {
         await refresh([...new Set([...keys, ...(keys.includes("telegram") ? ["secrets"] : [])])]);
       }
       function secretForm(id, workerSlug = "") {
+        const fixedWorker = !id && workerSlug;
         const s = list("secrets").find((s) => s.id === id) || (workerSlug ? { workers: [workerSlug] } : { requireScope: true });
         formDialog(
           id ? "Edit secret" : "Add secret",
@@ -6138,7 +6202,7 @@ function gitBindInputs() {
                 full: true,
               },
             ) +
-            workerScopeField(s),
+            (fixedWorker ? "" : workerScopeField(s)),
           "Save secret",
           async (f) => {
             const body = {
@@ -6151,7 +6215,7 @@ function gitBindInputs() {
             if (!id && !body.placeholder.startsWith("piso_"))
               throw new Error("The placeholder must begin with piso_.");
             const scope =
-              $("#workerScope .scope-option.active")?.dataset.scope;
+              fixedWorker ? "some" : $("#workerScope .scope-option.active")?.dataset.scope;
             if (!scope) throw new Error("Choose worker access explicitly.");
             body.gatewayOnly = scope === "none";
             const selected = [
@@ -6159,7 +6223,7 @@ function gitBindInputs() {
             ]
               .filter((b) => b.dataset.on === "1")
               .map((b) => b.dataset.slug);
-            body.workers = scope === "some" ? selected : [];
+            body.workers = fixedWorker ? [fixedWorker] : scope === "some" ? selected : [];
             if (scope === "some" && body.workers.length === 0)
               throw new Error(
                 "Select at least one worker, or choose Gateway only.",
@@ -6192,7 +6256,7 @@ function gitBindInputs() {
                   .replace(/^_+|_+$/g, "");
           };
         }
-        workerScopeInit();
+        if (!fixedWorker) workerScopeInit();
       }
       // Worker scope: three-way choice. "none" maps to the gateway-only
       // secret mode (env export AND proxy substitution are both denied);
@@ -6226,14 +6290,41 @@ function gitBindInputs() {
           ${rows.map(s => record(`worker-secret-${s.id}`, s.envKey, s.name,
             badge(globalSecret(s) ? "All current and future workers" : "This worker"),
             facts([["Destination", s.allowedHosts || []], ["Placeholder", s.placeholder]]) + `<div class="actions">${globalSecret(s) ? button("Manage global access", "secret-scope", s.id) : button("Remove access", "worker-secret-remove", JSON.stringify([slug, s.id]), "danger")}</div>`)).join("") || "<p>No configured variables. Add a secret or grant access to an existing credential.</p>"}
-          <div class="actions">${button("Add secret", "worker-secret-add", slug)}${button("Use existing secret", "worker-secret-grant", slug)}${button("Copy placeholder env", "worker-env-copy", slug)}${button("Close", "close")}</div>`);
+          <div class="actions">${button("Manage secrets", "worker-secrets-manage", slug)}${button("Add secret", "worker-secret-add", slug)}${button("Use existing secret", "worker-secret-grant", slug)}${button("Copy placeholder env", "worker-env-copy", slug)}${button("Close", "close")}</div>`);
       }
       async function copyWorkerEnv(slug) {
         if (environmentCollisions(slug).length) throw new Error("Resolve environment-key collisions before copying.");
         const text = list("secrets").filter(s => secretVisible(s, slug)).sort((a,b) => a.envKey.localeCompare(b.envKey))
           .map(s => `${s.envKey}='${s.placeholder.replaceAll("'", "'\\''")}'`).join("\n") + "\n";
-        await navigator.clipboard.writeText(text);
-        notify("Placeholder environment copied. Running processes are unchanged.");
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+            notify("Placeholder environment copied. Running processes are unchanged.");
+            return;
+          }
+        } catch { /* HTTP origins and denied permissions need a local fallback. */ }
+        const previous = document.activeElement;
+        const textarea = document.createElement("textarea");
+        textarea.value = text;
+        textarea.readOnly = true;
+        textarea.setAttribute("aria-label", "Placeholder environment");
+        textarea.style.cssText = "position:fixed;left:-9999px;top:0";
+        // A modal dialog makes the rest of the page inert, so copy inside it.
+        (document.querySelector("dialog[open]") || document.body).append(textarea);
+        textarea.focus();
+        textarea.select();
+        let copied = false;
+        try { copied = !!document.execCommand?.("copy"); } catch {}
+        textarea.remove();
+        previous?.focus();
+        if (copied) notify("Placeholder environment copied. Running processes are unchanged.");
+        else {
+          mountDialog("Copy placeholder environment", `<p>Automatic clipboard access is unavailable. Select the text and copy it with Ctrl+C or ⌘C.</p>${field("placeholderEnv", "Placeholder environment", text, {type:"textarea", full:true})}<div class="actions">${button("Close", "close")}</div>`);
+          const fallback = $("#f-placeholderEnv");
+          fallback.readOnly = true;
+          fallback.focus();
+          fallback.select();
+        }
       }
       async function updateSecretScope(s, mode, workers) {
         await api(`secrets/${enc(s.id)}/scope`, "PATCH", { mode, workers, expectedRevision: s.scopeRevision });
@@ -7927,6 +8018,8 @@ function gitBindInputs() {
           }, 0);
           return;
         }
+        if (name === "secret-worker-clear") return focusSecretWorker("");
+        if (name === "worker-secrets-manage") { closeDialog(); return focusSecretWorker(id); }
         if (name === "worker-secrets") return workerSecrets(id);
         if (name === "worker-secret-add") return secretForm("", id);
         if (name === "worker-secret-grant") return grantSecretForm(id);
