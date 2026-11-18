@@ -1,0 +1,40 @@
+# Development only. Requires existing piso_vpc and a running piso gateway.
+# No application proxy variables; only HTTPS port 443 is supported by this PoC.
+services:
+  egress:
+    build:
+      context: ../..
+      dockerfile: sidecar/egress/Dockerfile
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, SETUID, SETGID, SETPCAP, CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "1"
+      net.ipv6.conf.default.disable_ipv6: "1"
+    environment:
+      PISO_EGRESS_GATEWAY: ${PISO_EGRESS_GATEWAY:-gateway:8080}
+    tmpfs: [/run]
+    read_only: true
+    networks: [piso]
+    healthcheck:
+      test: [CMD-SHELL, "test -f /run/piso-egress/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 30
+  app:
+    image: curlimages/curl:8.14.1
+    user: "10000:10000"
+    entrypoint: [/bin/sh, -c, "sleep 86400"]
+    network_mode: service:egress
+    depends_on:
+      egress:
+        condition: service_healthy
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    volumes:
+      - ${PISO_CA_FILE:?Set PISO_CA_FILE to the gateway public CA certificate}:/piso-ca.pem:ro
+networks:
+  piso:
+    external: true
+    name: piso_vpc
