@@ -1,10 +1,20 @@
 # Development only. Requires existing piso_vpc and a running piso gateway.
 # No application proxy variables; only HTTPS port 443 is supported by this PoC.
+#
+# The piso-egress image must already exist locally (tag: piso-egress:dev);
+# Compose uses it with pull_policy: never and neither builds nor pulls it.
+# Set PISO_CA_FILE to the absolute path of the gateway's public CA certificate.
+#
+# Local network access uses explicit, validated allowances:
+#   PISO_EGRESS_LOCAL_TCP   space-separated host:port outbound TCP destinations
+#   PISO_EGRESS_INBOUND_TCP space-separated listening TCP ports
+# Only exact private IPv4 destinations and ports are accepted; there is no
+# subnet bypass. Keep PISO_EGRESS_TOKEN_FILE pointing at the token file that
+# `piso up` wrote under $PISO_DATA/applications/<slug>/token (0600, host-only).
 services:
   egress:
-    build:
-      context: ../..
-      dockerfile: sidecar/egress/Dockerfile
+    image: piso-egress:dev
+    pull_policy: never
     cap_drop: [ALL]
     cap_add: [NET_ADMIN, SETUID, SETGID, SETPCAP, CHOWN]
     security_opt: ["no-new-privileges:true"]
@@ -13,8 +23,13 @@ services:
       net.ipv6.conf.default.disable_ipv6: "1"
     environment:
       PISO_EGRESS_GATEWAY: ${PISO_EGRESS_GATEWAY:-gateway:8080}
+      PISO_EGRESS_LOCAL_TCP: ${PISO_EGRESS_LOCAL_TCP:-}
+      PISO_EGRESS_INBOUND_TCP: ${PISO_EGRESS_INBOUND_TCP:-}
+      PISO_EGRESS_TOKEN_FILE: ${PISO_EGRESS_TOKEN_FILE:?application token from piso up}
     tmpfs: [/run]
     read_only: true
+    volumes:
+      - ${PISO_EGRESS_TOKEN_FILE:?application token from piso up}:/run/host-token:ro
     networks: [piso]
     healthcheck:
       test: [CMD-SHELL, "test -f /run/piso-egress/ready"]
@@ -32,6 +47,10 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     read_only: true
+    environment:
+      CURL_CA_BUNDLE: /piso-ca.pem
+    # For credential-using apps, add an env_file containing only placeholders
+    # for the registered application identity, never real vault values.
     volumes:
       - ${PISO_CA_FILE:?Set PISO_CA_FILE to the gateway public CA certificate}:/piso-ca.pem:ro
 networks:

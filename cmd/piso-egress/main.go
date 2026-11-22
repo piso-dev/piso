@@ -2,14 +2,29 @@
 package main
 
 import (
+	"context"
 	"log"
 	"net"
 	"os"
+	"os/exec"
 	"piso/internal/egress"
 	"strings"
+	"time"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "configure-local" {
+		rules, err := egress.LocalRules(os.Getenv("PISO_EGRESS_LOCAL_TCP"), os.Getenv("PISO_EGRESS_INBOUND_TCP"), os.Getenv("PISO_EGRESS_GATEWAY"), net.LookupIP)
+		if err != nil {
+			log.Fatal(err)
+		}
+		for _, args := range rules {
+			if err := exec.Command("iptables", args...).Run(); err != nil {
+				log.Fatal("cannot configure local TCP allowance")
+			}
+		}
+		return
+	}
 	gateway := os.Getenv("PISO_EGRESS_GATEWAY")
 	if gateway == "" {
 		log.Fatal("PISO_EGRESS_GATEWAY is required")
@@ -22,6 +37,17 @@ func main() {
 		}
 		token = strings.TrimSpace(string(b))
 	}
+	if token == "" {
+		log.Fatal("application token file is required; run piso up in the project")
+	}
+	// Keep readiness absent while waiting; applications must not start early.
+	for {
+		if err := egress.Checkin(context.Background(), gateway, token); err == nil {
+			break
+		}
+		log.Print("waiting for authenticated application registration")
+		time.Sleep(3 * time.Second)
+	}
 	adapter := egress.Adapter{Gateway: gateway, Token: token}
 	listener, e := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4zero, Port: 15001})
 	if e != nil {
@@ -31,6 +57,14 @@ func main() {
 	if e = os.WriteFile("/run/piso-egress/ready", []byte("ready"), 0600); e != nil {
 		log.Fatal(e)
 	}
+	go func() {
+		for range time.Tick(10 * time.Second) {
+			if err := egress.Checkin(context.Background(), gateway, token); err != nil {
+				_ = os.Remove("/run/piso-egress/ready")
+				log.Fatal("application registration lost; restarting fail-closed")
+			}
+		}
+	}()
 	for {
 		c, e := listener.AcceptTCP()
 		if e != nil {

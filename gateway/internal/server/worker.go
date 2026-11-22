@@ -30,6 +30,7 @@ func (s *Server) WorkerHandler() http.Handler {
 	mux.HandleFunc("POST /api/v1/worker/planning", s.handleCreateIngress)
 	mux.HandleFunc("POST /api/v1/worker/planning/cancel", s.handleCancelIngress)
 	mux.HandleFunc("POST /api/v1/worker/context", s.handleWorkerPostContext)
+	mux.HandleFunc("POST /api/v1/worker/application/checkin", s.handleApplicationCheckin)
 	mux.HandleFunc("POST /api/v1/worker/checkin", s.handleWorkerCheckin)
 	mux.HandleFunc("GET /api/v1/worker/capabilities", s.handleWorkerCapabilities)
 	mux.HandleFunc("GET /api/v1/worker/pi-profile", s.handleWorkerGetPiProfile)

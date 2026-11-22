@@ -338,7 +338,18 @@ func cmdUp(args []string) error {
 		return err
 	}
 	fmt.Printf("piso: worker %s ready. Run `piso attach`.\n", proj.WorkerName())
-	return nil
+	appSlug, err := prepareApplication(proj)
+	if err != nil {
+		return fmt.Errorf("application environment: %w", err)
+	}
+	caFile, envFile, tokenFile, err := appEnvPaths(appSlug)
+	if err != nil {
+		return fmt.Errorf("application environment: %w", err)
+	}
+	if appEnvConfigured(proj.Dir, caFile, envFile, tokenFile) {
+		return nil
+	}
+	return printAppEnv(os.Stdout, appSlug)
 }
 
 // upNeedsWorkerImage decides whether `piso up` pays for the shared worker image

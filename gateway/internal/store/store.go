@@ -265,6 +265,7 @@ type RouteRec struct {
 // The proxy resolves a request's origin IP to a worker slug via IPs, so logs
 // are marked with the project slug rather than a generic "worker".
 type WorkerRec struct {
+	Application      bool      `json:"application,omitempty"`      // token-only local application sidecar
 	Name             string    `json:"name"`                       // container name, e.g. "piso-worker-demo"
 	Slug             string    `json:"slug"`                       // project slug, e.g. "demo"
 	Dir              string    `json:"dir,omitempty"`              // host project dir mounted at /workspace
@@ -1351,6 +1352,11 @@ func (s *Store) Workers() []WorkerRec {
 func (s *Store) UpsertWorker(rec WorkerRec) (WorkerRec, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for _, existing := range s.state.Workers {
+		if existing.Application && (existing.Name == rec.Name || existing.Slug == rec.Slug) {
+			return WorkerRec{}, fmt.Errorf("application identities require their provisioned token")
+		}
+	}
 	rec.UpdatedAt = time.Now().UTC()
 	want := make(map[string]bool, len(rec.IPs))
 	for _, ip := range rec.IPs {
