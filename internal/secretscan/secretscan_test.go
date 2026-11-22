@@ -72,8 +72,13 @@ func TestScanFailClosed(t *testing.T) {
 	if err := os.Symlink(filepath.Join(root, "gone"), filepath.Join(root, "dangling")); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	if _, err := Scan(root, []string{"x"}); err == nil {
-		t.Fatal("dangling symlink passed")
+	// A dangling symlink (e.g. a build tool's stale link to a path that no
+	// longer exists) cannot be opened through, so it is skipped rather than
+	// failing the whole scan.
+	if paths, err := Scan(root, []string{"x"}); err != nil {
+		t.Fatalf("dangling symlink failed the scan: %v", err)
+	} else if len(paths) != 0 {
+		t.Fatalf("dangling symlink produced findings: %v", paths)
 	}
 	outside := t.TempDir()
 	fixture(t, outside, "file", []byte("x"))

@@ -286,7 +286,13 @@ func cmdUp(args []string) error {
 	if err := waitGatewayHealthy(); err != nil {
 		return err
 	}
-	if err := syncIngressHosts(); err != nil {
+	// The privileged hosts-sync daemon owns /etc/hosts and reconciles on the
+	// gateway's route stream. When it is already running, a direct write here
+	// would fail for an unprivileged user and warn about a job that is already
+	// handled, so skip it. Without a ready daemon, fall back to a one-shot write.
+	if st, err := pisoconfig.SyncDaemonStatus(); err == nil && st.Running && st.Ready {
+		fmt.Printf("piso: hosts sync daemon: ready (pid %s)\n", st.Pid)
+	} else if err := syncIngressHosts(); err != nil {
 		fmt.Fprintf(os.Stderr, "piso: warning: hosts sync: %v\n", err)
 	}
 	if err := syncPiProfile(); err != nil {

@@ -69,7 +69,8 @@ func SameVault(a, b []string) bool {
 // values as an exact substring. Every regular file is checked — hidden,
 // gitignored, dependency, binary, and large files alike; there are no filename
 // rules, regexes, or exemptions. Unreadable paths, non-regular files, and
-// symlinks leaving the tree are errors, never silent passes.
+// symlinks leaving the tree are errors, never silent passes. A dangling
+// symlink is skipped: it cannot be opened through, so it cannot hide a value.
 func Scan(root string, values []string) ([]string, error) {
 	if len(values) == 0 {
 		return nil, nil
@@ -113,10 +114,17 @@ func Scan(root string, values []string) ([]string, error) {
 		}
 		if d.Type()&os.ModeSymlink != 0 {
 			// A resolved link inside the tree adds nothing: WalkDir reaches the
-			// target as its own entry. Anything else is outside the mount the
-			// worker would see, and pretending it was checked would lie.
+			// target as its own entry. A dangling link (a build tool's stale
+			// pointer at a path that no longer exists) cannot be opened
+			// through either, so it cannot expose vault content; skip it
+			// rather than failing the whole scan. Anything that resolves
+			// outside the tree is outside the mount the worker would see, and
+			// pretending it was checked would lie.
 			target, e := filepath.EvalSymlinks(p)
 			if e != nil {
+				if errors.Is(e, fs.ErrNotExist) {
+					return nil
+				}
 				return fmt.Errorf("cannot resolve workspace symlink %q", rel)
 			}
 			r, e := filepath.Rel(abs, target)
