@@ -53,6 +53,21 @@ func TestPrepareApplicationEnvironment(t *testing.T) {
 	if !strings.Contains(out.String(), "PISO_EGRESS_TOKEN_FILE='") {
 		t.Fatal("PISO_EGRESS_TOKEN_FILE missing from output")
 	}
+	// Keep startup guidance concise; integration details belong in the booster.
+	guidance := "Next, configure your development Compose services to use piso egress.\nSample prompt for your coding agent:\n\n  " + strings.ReplaceAll(appComposePrompt, "\n", "\n  ") + "\n\n"
+	if !strings.Contains(out.String(), guidance) {
+		t.Fatal("compose guidance or padded prompt missing")
+	}
+	if !strings.Contains(appComposePrompt, "Piso egress: integrate a development Docker Compose project") ||
+		!strings.Contains(appComposePrompt, "Ask me which services") ||
+		!strings.Contains(appComposePrompt, "Keep application code and production configuration unchanged.") {
+		t.Fatal("prompt must name the booster and preserve the integration scope")
+	}
+	if len(strings.Split(appComposePrompt, "\n")) > 4 ||
+		strings.Contains(out.String(), "does not route traffic through piso yet") ||
+		strings.Contains(appComposePrompt, "network_mode:") {
+		t.Fatal("verbose wiring or unverified routing claim in startup guidance")
+	}
 	// Paths survive a symlinked PISO_DATA: EvalSymlinks resolves it, so pasted
 	// values keep working when a launcher hands Compose the real path.
 	real, err := filepath.EvalSymlinks(data)

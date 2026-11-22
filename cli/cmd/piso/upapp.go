@@ -61,8 +61,22 @@ func printAppEnv(w io.Writer, slug string) error {
 	}
 	fmt.Fprint(w, "\n")
 	fmt.Fprintln(w, "Use image: piso-egress:dev in Compose. Grant credentials to this application in Access > Secrets.")
+	fmt.Fprintln(w, "\nNext, configure your development Compose services to use piso egress.")
+	fmt.Fprintln(w, "Sample prompt for your coding agent:")
+	fmt.Fprintln(w)
+	for _, line := range strings.Split(appComposePrompt, "\n") {
+		fmt.Fprintf(w, "  %s\n", line)
+	}
+	fmt.Fprintln(w)
 	return nil
 }
+
+// appComposePrompt points to the published booster rather than duplicating
+// its integration details in startup output.
+const appComposePrompt = `Integrate piso egress into this project's development Compose configuration
+using the “Piso egress: integrate a development Docker Compose project”
+booster. Ask me which services to route and which local connections to allow.
+Keep application code and production configuration unchanged.`
 
 // appEnvConfigured reports whether the project's Compose .env files already
 // carry every value printed below. `piso up` stays quiet in that case: paste
