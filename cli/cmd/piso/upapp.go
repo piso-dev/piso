@@ -52,7 +52,6 @@ func printAppEnv(w io.Writer, slug string) error {
 	for _, v := range [][2]string{
 		{"PISO_CA_FILE", caFile},
 		{"PISO_APP_ENV", envFile},
-		{"PISO_APP_TOKEN_FILE", tokenFile},
 		{"PISO_EGRESS_TOKEN_FILE", tokenFile},
 	} {
 		if strings.ContainsAny(v[1], "\r\n") {
@@ -92,7 +91,7 @@ func appEnvConfigured(dir, caFile, envFile, tokenFile string) bool {
 				if value == envFile {
 					found |= 2
 				}
-			case "PISO_APP_TOKEN_FILE":
+			case "PISO_EGRESS_TOKEN_FILE":
 				if value == tokenFile {
 					found |= 4
 				}

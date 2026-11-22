@@ -45,6 +45,14 @@ func TestPrepareApplicationEnvironment(t *testing.T) {
 	if strings.Contains(out.String(), "piso_demo") {
 		t.Fatal("environment content printed")
 	}
+	// One token variable only: the name the sidecar and the Compose example
+	// actually consume. A second alias would invite drift between the two.
+	if strings.Contains(out.String(), "PISO_APP_TOKEN_FILE") {
+		t.Fatal("PISO_APP_TOKEN_FILE should no longer be printed")
+	}
+	if !strings.Contains(out.String(), "PISO_EGRESS_TOKEN_FILE='") {
+		t.Fatal("PISO_EGRESS_TOKEN_FILE missing from output")
+	}
 	// Paths survive a symlinked PISO_DATA: EvalSymlinks resolves it, so pasted
 	// values keep working when a launcher hands Compose the real path.
 	real, err := filepath.EvalSymlinks(data)
@@ -76,18 +84,18 @@ func TestAppEnvConfigured(t *testing.T) {
 	if appEnvConfigured(project, caFile, envFile, tokenFile) {
 		t.Fatal("partial configuration must not count")
 	}
-	write(".env", "PISO_CA_FILE='"+caFile+"'\nPISO_APP_ENV=\""+envFile+"\"\nPISO_APP_TOKEN_FILE="+tokenFile+"\n")
+	write(".env", "PISO_CA_FILE='"+caFile+"'\nPISO_APP_ENV=\""+envFile+"\"\nPISO_EGRESS_TOKEN_FILE="+tokenFile+"\n")
 	if !appEnvConfigured(project, caFile, envFile, tokenFile) {
 		t.Fatal("quoted values across .env should match")
 	}
 	// A stale token path (old slug) must not silence the section.
-	write(".env", "PISO_CA_FILE="+caFile+"\nPISO_APP_ENV="+envFile+"\nPISO_APP_TOKEN_FILE="+filepath.Join(data, "applications", "other-app", "token")+"\n")
+	write(".env", "PISO_CA_FILE="+caFile+"\nPISO_APP_ENV="+envFile+"\nPISO_EGRESS_TOKEN_FILE="+filepath.Join(data, "applications", "other-app", "token")+"\n")
 	if appEnvConfigured(project, caFile, envFile, tokenFile) {
 		t.Fatal("stale token path must not count as configured")
 	}
 	// A second env file in the list can supply the remaining value.
 	write(".env", "PISO_CA_FILE="+caFile+"\nPISO_APP_ENV="+envFile+"\n")
-	write("compose.override.env", "PISO_APP_TOKEN_FILE="+tokenFile+"\n")
+	write("compose.override.env", "PISO_EGRESS_TOKEN_FILE="+tokenFile+"\n")
 	if !appEnvConfigured(project, caFile, envFile, tokenFile) {
 		t.Fatal("values split across env files should match")
 	}
