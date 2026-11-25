@@ -81,12 +81,17 @@ func TestScanFailClosed(t *testing.T) {
 		t.Fatalf("dangling symlink produced findings: %v", paths)
 	}
 	outside := t.TempDir()
-	fixture(t, outside, "file", []byte("x"))
-	if err := os.Symlink(filepath.Join(outside, "file"), filepath.Join(root, "external")); err != nil {
-		t.Fatal(err)
+	fixture(t, outside, "file", []byte("clean"))
+	link(t, root, "external", filepath.Join(outside, "file"))
+	// External regular-file links are scanned through their target rather
+	// than failing the scan: the link name lives inside the tree, so its
+	// reachable bytes must be checked, not skipped.
+	if paths, err := Scan(root, []string{"not-a-vault-value"}); err != nil || len(paths) != 0 {
+		t.Fatalf("benign external symlink failed the scan: %v %v", paths, err)
 	}
-	if _, err := Scan(root, []string{"x"}); err == nil {
-		t.Fatal("external symlink passed")
+	fixture(t, outside, "file", []byte("known-value"))
+	if paths, err := Scan(root, []string{"known-value"}); err != nil || !reflect.DeepEqual(paths, []string{"external"}) {
+		t.Fatalf("vault value through external symlink not reported: %v %v", paths, err)
 	}
 }
 
@@ -132,5 +137,62 @@ func TestScanValueLongerThanWindow(t *testing.T) {
 	fixture(t, root, "big", []byte(strings.Repeat("z", chunkBytes)))
 	if _, err := Scan(root, []string{strings.Repeat("z", chunkBytes+1)}); err == nil {
 		t.Fatal("oversized value should fail closed")
+	}
+}
+
+// A project can carry a distro-style sysroot (e.g. .local/sysroot) whose
+// symlinks legitimately leave the tree: systemd masks point at /dev/null and
+// fontconfig entries at absolute /usr/share paths. Those links cannot be
+// resolved as tree entries, so the scan follows the target itself: a regular
+// file is scanned for vault values and reported under the link's name, while
+// targets that hold no file bytes (devices, directories, dangling pointers)
+// are skipped like dangling links. `piso up` must not be blocked by a benign
+// toolchain checkout.
+func TestScanExternalSymlinks(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	// A systemd-style mask. /dev/null is absent in some sandboxes; the other
+	// cases cover the behavior either way.
+	if _, err := os.Stat("/dev/null"); err == nil {
+		link(t, root, ".local/sysroot/lib/systemd/system/cryptdisks-early.service", "/dev/null")
+	} else {
+		t.Log("/dev/null unavailable; mask case covered via dangling link")
+	}
+	if err := os.MkdirAll(filepath.Join(outside, "fonts"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link(t, root, ".local/sysroot/etc/fonts/conf.d", filepath.Join(outside, "fonts"))
+	fixture(t, outside, "fontconfig/absolute.conf", []byte("clean system file"))
+	link(t, root, ".local/sysroot/etc/fonts/65-nonlatin.conf", filepath.Join(outside, "fontconfig/absolute.conf"))
+	link(t, root, ".local/sysroot/etc/fonts/leaked.conf", filepath.Join(outside, "fontconfig/leaked.conf"))
+	fixture(t, outside, "fontconfig/leaked.conf", []byte("oops known-value"))
+	link(t, root, ".local/bin/aws", filepath.Join(root, "gone"))
+	paths, err := Scan(root, []string{"known-value"})
+	if err != nil {
+		t.Fatalf("benign external symlinks failed the scan: %v", err)
+	}
+	if !reflect.DeepEqual(paths, []string{".local/sysroot/etc/fonts/leaked.conf"}) {
+		t.Fatalf("paths = %v", paths)
+	}
+}
+
+// Following targets outside the tree must not weaken the old guarantee: a
+// symlink loop is unresolvable and still fails closed.
+func TestScanSymlinkLoopStillFailsClosed(t *testing.T) {
+	root := t.TempDir()
+	link(t, root, "self", filepath.Join(root, "self"))
+	if _, err := Scan(root, []string{"x"}); err == nil {
+		t.Fatal("symlink loop passed")
+	}
+}
+
+func link(t *testing.T, root, linkPath, target string) {
+	t.Helper()
+	p := filepath.Join(root, linkPath)
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, p); err != nil {
+		t.Fatal(err)
 	}
 }

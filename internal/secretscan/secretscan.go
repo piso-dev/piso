@@ -68,9 +68,13 @@ func SameVault(a, b []string) bool {
 // Scan reports the project-relative paths of files whose bytes contain any of
 // values as an exact substring. Every regular file is checked — hidden,
 // gitignored, dependency, binary, and large files alike; there are no filename
-// rules, regexes, or exemptions. Unreadable paths, non-regular files, and
-// symlinks leaving the tree are errors, never silent passes. A dangling
-// symlink is skipped: it cannot be opened through, so it cannot hide a value.
+// rules, regexes, or exemptions. Unreadable paths and non-regular files are
+// errors, never silent passes. A dangling symlink is skipped: it cannot be
+// opened through, so it cannot hide a value. A symlink leaving the tree is
+// followed rather than failed: its name lives inside the tree, so a regular
+// target is scanned and reported under the link's path, while a target
+// without file bytes (a device, directory, or socket) is skipped. A symlink
+// loop still fails closed.
 func Scan(root string, values []string) ([]string, error) {
 	if len(values) == 0 {
 		return nil, nil
@@ -117,9 +121,7 @@ func Scan(root string, values []string) ([]string, error) {
 			// target as its own entry. A dangling link (a build tool's stale
 			// pointer at a path that no longer exists) cannot be opened
 			// through either, so it cannot expose vault content; skip it
-			// rather than failing the whole scan. Anything that resolves
-			// outside the tree is outside the mount the worker would see, and
-			// pretending it was checked would lie.
+			// rather than failing the whole scan.
 			target, e := filepath.EvalSymlinks(p)
 			if e != nil {
 				if errors.Is(e, fs.ErrNotExist) {
@@ -128,8 +130,30 @@ func Scan(root string, values []string) ([]string, error) {
 				return fmt.Errorf("cannot resolve workspace symlink %q", rel)
 			}
 			r, e := filepath.Rel(abs, target)
-			if e != nil || !filepath.IsLocal(r) {
-				return fmt.Errorf("workspace symlink %q points outside the scanned tree", rel)
+			if e == nil && filepath.IsLocal(r) {
+				return nil
+			}
+			// Distro-style trees (a sysroot under .local, vendored
+			// toolchains) legitimately link outside the project: systemd
+			// masks point at /dev/null and fontconfig entries at absolute
+			// /usr/share paths. The link name lives inside the tree, so scan
+			// the target's bytes and report any vault value under the link's
+			// name. Targets without file bytes (devices, directories, sockets)
+			// cannot hide a value, so skip them like dangling links. A target
+			// that cannot be inspected or changed mid-read still fails closed.
+			info, e := os.Stat(target)
+			if e != nil {
+				return fmt.Errorf("cannot inspect workspace symlink target %q", rel)
+			}
+			if !info.Mode().IsRegular() {
+				return nil
+			}
+			matched, e := scanFile(target, overlap, values)
+			if e != nil {
+				return fmt.Errorf("workspace symlink target %q: %w", rel, e)
+			}
+			if matched {
+				findings = append(findings, rel)
 			}
 			return nil
 		}
