@@ -107,8 +107,13 @@ Usage:
                          --shell drops into bash)
   piso status            show gateway + worker state
   piso secrets list|add|rm|share|publish
+  piso up [dir] --secret-group <name-or-id> | --choose-secret-group
                          manage gateway secrets (real values never leave it;
                          share/publish wrap ciphertext for other gateways)
+  piso secrets add ... --workers label-a,label-b
+                         grant local worker labels; stored with this gateway's
+                         identity on sync, not automatically granted to same-
+                         label workers on other gateways
   piso expose <port> [--name n]  reverse-proxy a worker port as https://n.piso.local
   piso sync [--watch]     reconcile /etc/hosts with gateway routes; --watch keeps
                            syncing live as auto routes appear/expire
@@ -337,6 +342,9 @@ func cmdUp(args []string) error {
 	if err := waitWorkerReady(proj.WorkerName()); err != nil {
 		return err
 	}
+	if err := chooseSecretGroup(proj.Slug, opts.SecretGroup, opts.ChooseSecretGroup); err != nil {
+		return fmt.Errorf("secret sharing: %w", err)
+	}
 	fmt.Printf("piso: worker %s ready. Run `piso attach`.\n", proj.WorkerName())
 	appSlug, err := prepareApplication(proj)
 	if err != nil {
@@ -365,6 +373,8 @@ type upOpts struct {
 	Name           string
 	Ports          pisoconfig.HostPorts
 	ResetWorkerKey bool
+ SecretGroup string
+ ChooseSecretGroup bool
 }
 
 // parseUpArgs reads `piso up [dir] [--name n] [--proxy-port N] [--ctrl-port N] [--ingress-port N]`.
@@ -374,6 +384,8 @@ func parseUpArgs(args []string) (upOpts, error) {
 	fs.SetOutput(io.Discard)
 	var opts upOpts
 	fs.StringVar(&opts.Name, "name", "", "worker slug (first piso up only)")
+ fs.StringVar(&opts.SecretGroup,"secret-group","","join this secret group (name or ID)")
+ fs.BoolVar(&opts.ChooseSecretGroup,"choose-secret-group",false,"revisit secret group membership")
 	fs.IntVar(&opts.Ports.Proxy, "proxy-port", 0, "host port for the egress proxy")
 	fs.IntVar(&opts.Ports.Control, "ctrl-port", 0, "host port for the dashboard / control API")
 	fs.IntVar(&opts.Ports.Ingress, "ingress-port", 0, "host port for name.piso.local ingress")
@@ -924,7 +936,7 @@ func cmdSecrets(args []string) error {
 		return nil
 	case "add":
 		if len(args) < 4 {
-			return fmt.Errorf("usage: piso secrets add <name> <placeholder> <value> <host[,host...]> [--any-host] [--workers a,b]")
+			return fmt.Errorf("usage: piso secrets add <name> <placeholder> <value> <host[,host...]> [--any-host] [--workers label-a,label-b]\n--workers selects local worker labels; synced grants are qualified by this gateway identity")
 		}
 		name := args[1]
 		ph := args[2]

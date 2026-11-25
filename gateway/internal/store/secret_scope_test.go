@@ -77,7 +77,7 @@ func TestScopeCheckpointAndConcurrentRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if SecretVisibleToWorker(gateway, "offline") {
+	if s.SecretVisibleToWorker(gateway, "offline") {
 		t.Fatal("last grant not removed")
 	}
 	if err := s.RevokeSecret(rec.ID, 1); err != nil {

@@ -74,10 +74,10 @@ func TestGitGatewayDiscovery(t *testing.T) {
 		t.Fatal("untrusted clone URL or credential leaked")
 	}
 	rec, _ := s.Store.SecretByID(connection.ID)
-	if rec.GatewayOnly || !store.SecretVisibleToWorker(rec, "demo") || store.SecretVisibleToWorker(rec, "other") {
+	if rec.GatewayOnly || !s.Store.SecretVisibleToWorker(rec, "demo") || s.Store.SecretVisibleToWorker(rec, "other") {
 		t.Fatal("incorrect worker scope")
 	}
-	if !strings.Contains(store.RenderPlaceholdersEnvForWorker([]store.SecretRec{rec}, "demo"), "GH_TOKEN=piso_git_") {
+	if !strings.Contains(store.RenderPlaceholdersEnvForWorker(nil, []store.SecretRec{rec}, "demo"), "GH_TOKEN=piso_git_") {
 		t.Fatal("placeholder missing")
 	}
 	if len(s.Store.Rules()) != 2 {

@@ -8,6 +8,7 @@ import (
 )
 
 func (s *Server) secretAccessRoutes(mux *http.ServeMux) {
+	s.secretSharingRoutes(mux)
 	mux.HandleFunc("PATCH /api/v1/secrets/{id}/scope", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Mode             string   `json:"mode"`

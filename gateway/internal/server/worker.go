@@ -478,7 +478,7 @@ func (s *Server) handleWorkerCapabilities(w http.ResponseWriter, r *http.Request
 	// the env-file renderer (SecretVisibleToWorker): empty/* Workers = all.
 	var scoped []string
 	for _, sec := range s.Store.Secrets() {
-		if store.SecretVisibleToWorker(sec, slug) {
+		if s.Store.SecretVisibleToWorker(sec, slug) {
 			scoped = append(scoped, sec.Placeholder)
 		}
 	}

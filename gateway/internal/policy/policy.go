@@ -35,8 +35,12 @@ type Input struct {
 	Exceptions          []model.Exception
 	// Worker is the origin worker SLUG (e.g. "demo", "monitor"). Used to
 	// enforce Secret.Workers scoping: a secret whose Workers list is non-empty
-	// only substitutes for a listed worker. Empty Workers = all workers.
+	// only substitutes for a listed worker ("*" = all). A gateway-qualified
+	// entry substitutes for a local worker only when that worker has a
+	// confirmed secret link whose source matches the entry.
 	Worker string
+	SecretGroupID string
+	SecretAccessRefs []model.WorkerRef
 }
 
 // Decide runs the pipeline and returns the action plus reasons.
@@ -172,20 +176,33 @@ func substituteAll(in Input) ([]string, bool) {
 
 // secretAllowedForWorker reports whether the origin worker may substitute this
 // placeholder's secret. Secret.Workers scoping: non-empty list = ONLY those
-// slugs may use it ("*" = all); empty = all. A worker outside the list is
-// treated as having no rule → blocked no-secret-rule (retryable).
+// slugs may use it ("*" = all). A gateway-qualified entry
+// "label@gateway:<id>" matches a local worker only when the worker has a
+// confirmed secret link whose source matches that identity. A worker outside
+// the list is treated as having no rule → blocked no-secret-rule (retryable).
 func (in Input) secretAllowedForWorker(token string) bool {
 	sec, ok := in.SecretByPlaceholder[token]
-	if ok && sec.GatewayOnly {
+	if ok && (sec.GatewayOnly || sec.ScopeUnresolved) {
 		return false
 	}
-	if !ok || len(sec.Workers) == 0 {
-		return true
-	}
+	if !ok { return false }
+ if sec.GroupID != "" && sec.GroupID == in.SecretGroupID { return true }
+ if len(sec.Workers) == 0 { return sec.GroupID == "" }
 	for _, w := range sec.Workers {
 		if w == "*" || w == in.Worker {
 			return true
 		}
+		ref, isRef := model.ParseWorkerRef(w)
+		if !isRef {
+			continue
+		}
+
+		for _, allowed := range in.SecretAccessRefs {
+			if ref.WorkerLabel == allowed.WorkerLabel && ref.GatewayID == allowed.GatewayID {
+				return true
+			}
+		}
+
 	}
 	return false
 }

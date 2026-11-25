@@ -240,7 +240,12 @@ func (s *Server) routes(mux *http.ServeMux) {
 		recs := s.Store.Secrets()
 		out := make([]model.SecretSummary, 0, len(recs))
 		for _, rc := range recs {
-			out = append(out, storeRecToSummary(rc))
+			if !s.Store.SecretVisibleOnGateway(rc) {
+				continue
+			}
+			summary := storeRecToSummary(rc)
+			summary.Workers = s.Store.DisplaySecretWorkers(rc.Workers)
+			out = append(out, summary)
 		}
 		writeJSON(w, 200, out)
 	})
@@ -860,6 +865,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func storeRecToSummary(rc store.SecretRec) model.SecretSummary {
 	return model.SecretSummary{
+ GroupID:rc.GroupID, ScopeUnresolved:rc.ScopeUnresolved,
 		ID: rc.ID, Name: rc.Name, Placeholder: rc.Placeholder, Kind: rc.Kind, EnvKey: rc.EnvKey,
 		AllowedHosts: rc.AllowedHosts, Workers: rc.Workers, GatewayOnly: rc.GatewayOnly, CreatedAt: rc.CreatedAt,
 		TechnocoreID: rc.TechnocoreID, ScopeRevision: store.SecretScopeRevision(rc),

@@ -169,6 +169,17 @@ func applyMigrations(st *State) bool {
 		st.Version = 12
 		changed = true
 	}
+	if st.Version < 13 {
+  for i := range st.Secrets {
+   rec := &st.Secrets[i]
+   rec.ScopeVersion = 1
+   // Old replicated scopes may have lost restrictions. Never infer their
+   // ownership or global intent from labels or envelope recipients.
+   if rec.TechnocoreID != "" { rec.ScopeUnresolved = true }
+  }
+  st.Version = 13
+  changed = true
+ }
 	return changed
 }
 

@@ -23,7 +23,7 @@ func (h *Handler) toolCapabilities(caller store.WorkerRec, args json.RawMessage)
 	scoped := []string{}
 	if h.Store != nil {
 		for _, sec := range h.Store.Secrets() {
-			if store.SecretVisibleToWorker(sec, slug) {
+			if h.Store.SecretVisibleToWorker(sec, slug) {
 				scoped = append(scoped, sec.Placeholder)
 			}
 		}

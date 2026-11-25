@@ -23,10 +23,15 @@ import (
 
 // CurrentStateVersion is written into state.json. Bump when adding a
 // migration in applyMigrations.
-const CurrentStateVersion = 12
+const CurrentStateVersion = 13
 
 // State is the persisted configuration.
 type State struct {
+	GatewayID string `json:"gatewayId,omitempty"`
+	GatewayName string `json:"gatewayName,omitempty"`
+	GatewayNames map[string]string `json:"gatewayNames,omitempty"`
+	SecretGroups []model.SecretGroup `json:"secretGroups,omitempty"`
+	SecretGroupSkips map[string]bool `json:"secretGroupSkips,omitempty"`
 	Version         int                  `json:"version"`
 	Secrets         []SecretRec          `json:"secrets"`
 	Rules           []RuleRec            `json:"rules"`
@@ -36,7 +41,10 @@ type State struct {
 	RepoCreations   []RepoCreationRec    `json:"repoCreations,omitempty"`
 	IngressRequests []IngressRequestRec  `json:"ingressRequests,omitempty"`
 	Workers         []WorkerRec          `json:"workers,omitempty"`
-	Contexts        []WorkerCtx          `json:"contexts,omitempty"`
+	// SecretLinks holds user-confirmed cross-gateway secret shares; see
+	// SecretLink. Synced copies never carry links: they are confirmed locally.
+	SecretLinks []SecretLink `json:"secretLinks,omitempty"`
+	Contexts    []WorkerCtx  `json:"contexts,omitempty"`
 	ModelCatalogs   []WorkerModelCatalog `json:"workerModelCatalogs,omitempty"`
 	McpServers      []McpServerRec       `json:"mcpServers,omitempty"`
 	// Telegram is the gateway's Telegram front door: which bot the allow-list
@@ -180,6 +188,9 @@ func (p *PiProviderRec) AllowedModelIDs() []string {
 
 // JSON-friendly records (this package owns persistence shape).
 type SecretRec struct {
+ ScopeVersion int `json:"scopeVersion,omitempty"`
+ ScopeUnresolved bool `json:"scopeUnresolved,omitempty"`
+ GroupID string `json:"groupId,omitempty"`
 	Git          *gitaccess.Config `json:"git,omitempty"`
 	GatewayOnly  bool              `json:"gatewayOnly,omitempty"` // never substituted into worker traffic; still replicated to every enrolled gateway
 	ID           string            `json:"id"`
@@ -207,6 +218,11 @@ type SecretRec struct {
 	PublishedHash string `json:"publishedHash,omitempty"`
 	// PublishedRecipients are principal IDs wrapped on the last share.
 	PublishedRecipients []string `json:"publishedRecipients,omitempty"`
+	// PublishedScopeRev is the SecretScopeRevision the coordinator last
+	// accepted. Scope-only changes (worker grants, destination hosts) bump
+	// nothing else, so without this stamp a scope edit would never republish
+	// and peers would keep stale restrictions.
+	PublishedScopeRev string `json:"publishedScopeRev,omitempty"`
 	// PublishedEnvKey is the worker env name the coordinator is holding, which
 	// is not necessarily EnvKey: a rename is local metadata, so it neither
 	// changes the plaintext nor bumps ContentVersion. Empty means never
@@ -279,6 +295,16 @@ type WorkerRec struct {
 	ProjectHidden    bool      `json:"projectHidden,omitempty"`    // hidden from the default project stack
 	InternetDisabled bool      `json:"internetDisabled,omitempty"` // true = gateway refuses egress
 	UpdatedAt        time.Time `json:"updatedAt"`
+}
+
+// SecretLink records a user-confirmed cross-gateway share: the local worker
+// DestLabel inherits the secret set of the worker identified by Source on the
+// remote gateway, including future additions, until the link is removed. The
+// link is directional; it never grants the source side anything.
+type SecretLink struct {
+	Source    model.WorkerRef `json:"source"`
+	DestLabel string          `json:"destLabel"`
+	CreatedAt time.Time       `json:"createdAt"`
 }
 
 // WorkerCtx is the worker's live context, reported by piso-context-watch and
@@ -621,6 +647,9 @@ func (s *Store) IngressRequests() []IngressRequestRec {
 func (s *Store) AddSecret(rec SecretRec) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	rec.Workers = s.qualifyWorkersLocked(rec.Workers)
+ if rec.ScopeVersion == 0 { rec.ScopeVersion = 1 }
+ rec.GroupID = s.secretGroupForResourceLocked(rec.TechnocoreID)
 	s.state.Secrets = append(s.state.Secrets, rec)
 	if err := s.save(); err != nil {
 		return err
@@ -987,6 +1016,8 @@ func (s *Store) ReplaceSecret(rec SecretRec) error {
 		if existing.ID != rec.ID {
 			continue
 		}
+		rec.Workers = s.qualifyWorkersLocked(rec.Workers)
+ rec.GroupID = s.secretGroupForResourceLocked(rec.TechnocoreID)
 		s.state.Secrets[i] = rec
 		if err := s.save(); err != nil {
 			return err

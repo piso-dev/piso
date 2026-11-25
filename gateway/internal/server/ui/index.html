@@ -2478,6 +2478,7 @@
         telegram: "telegram",
         telegramAssignments: "telegram/assignments",
         secrets: "secrets",
+        secretGroups: "secret-groups",
         provider: "pi-provider",
         modelOverrides: "model-overrides",
         rules: "rules",
@@ -3247,7 +3248,7 @@
         return job;
       }
       async function refresh(keys = Object.keys(endpoints)) {
-        const wanted = [...new Set([...keys, ...(keys.includes("telegram") ? ["telegramAssignments"] : [])])];
+        const wanted = [...new Set([...keys, ...(keys.includes("telegram") ? ["telegramAssignments"] : []), ...(keys.includes("secrets") ? ["secretGroups"] : [])])];
         const wasReady = coordinatorState().ready;
         // Learn the pairing state first, so an unpaired gateway never sends a
         // request for a coordinator-owned view that can only be refused.
@@ -5853,7 +5854,7 @@ function gitBindInputs() {
       function secretWorkerChoices() {
         const workers = new Map();
         list("workers").filter(w => w.slug).forEach(w => workers.set(w.slug.toLowerCase(), {slug:w.slug, name:w.name || w.slug}));
-        list("secrets").forEach(s => (s.workers || []).filter(w => w && w !== "*").forEach(slug => {
+        list("secrets").forEach(s => (s.workers || []).filter(w => w && w !== "*" && !w.includes("@gateway:")).forEach(slug => {
           if (!workers.has(slug.toLowerCase())) workers.set(slug.toLowerCase(), {slug, name:"Saved grant · offline worker"});
         }));
         return [...workers.values()].sort((a,b) => a.slug.localeCompare(b.slug));
@@ -5896,7 +5897,7 @@ function gitBindInputs() {
         let rows = list(sub);
         const actions = [
           add ? button(add, worker ? "worker-secret-add" : act, worker, "primary") : "",
-          ...(worker ? [button("Use existing secret", "worker-secret-grant", worker), button("Copy placeholder env", "worker-env-copy", worker)] : []),
+          ...(worker ? [button("Use existing secret", "worker-secret-grant", worker), button("Secret group", "secret-groups", worker), button("Copy placeholder env", "worker-env-copy", worker)] : []),
         ].filter(Boolean);
         const intro = `<div class="section-intro"><div><h2>${title}</h2><p>${description}</p></div>${actions.length ? `<div class="intro-actions">${actions.join("")}</div>` : ""}</div>`;
         if (sub === "git") return renderGit(intro);
@@ -5937,6 +5938,10 @@ function gitBindInputs() {
           const all = rows.filter(globalSecret).length;
           workerSummary = `<div class="notice" role="status"><strong>Configured environment for ${esc(worker)}</strong><p>Showing ${rows.length} secrets: ${rows.length - all} granted to this worker, ${all} available to all workers. Running processes are unchanged; reload the environment or recreate application containers.</p></div>` +
             environmentCollisions(worker).map(([key, secrets]) => `<p class="notice error" role="alert">Collision: ${esc(key)} belongs to ${esc(secrets.map(s => s.name).join(", "))}. Resolve it before relying on this environment.</p>`).join("");
+          if (data.secretGroups?.groupId) {
+            const group = (data.secretGroups.groups || []).find(g => g.id === data.secretGroups.groupId);
+            if (group) workerSummary += `<p class="notice">Secret group: ${esc(group.name)} — ${group.secretIds?.length || 0} shared secrets, ${group.members.length} members. ${button("Manage group", "secret-groups", worker, "small")}</p>`;
+          }
         }
         rows = rows.filter((r) =>
           matches(
@@ -6263,7 +6268,8 @@ function gitBindInputs() {
       // "all" is the legacy empty-list; "some" shows the worker picker.
       const globalSecret = (s) => !s.workers?.length || s.workers.includes("*") || s.workers.includes("");
       const secretVisible = (s, slug) => !s.gatewayOnly && !s.revoked && !!s.envKey && !!s.placeholder && /^[\p{L}_][\p{L}\p{N}_]*$/u.test(s.envKey) &&
-        (globalSecret(s) || s.workers.some(w => w.toLowerCase() === slug.toLowerCase()));
+        (globalSecret(s) || s.workers.some(w => w.toLowerCase() === slug.toLowerCase()) ||
+          (data.secretGroups?.groups || []).some(g => g.id === data.secretGroups?.groupId && (g.secretIds || []).includes(s.id)));
       function environmentCollisions(slug, secrets = list("secrets")) {
         const keys = new Map();
         secrets.filter(s => secretVisible(s, slug)).forEach(s => {
@@ -6278,6 +6284,25 @@ function gitBindInputs() {
           (globalSecret(s) || globalSecret(candidate) || s.workers.some(w => candidate.workers.some(c => c.toLowerCase() === w.toLowerCase()))));
         if (clashes.length && !window.confirm(`Environment key ${envKey} also belongs to ${clashes.map(s => s.name).join(", ")} in an overlapping worker scope. The generated environment is ambiguous. Continue?`))
           throw new Error("Choose a different environment key or resolve the existing grant.");
+      }
+      async function secretGroupForm(slug) {
+        const state = await api("secret-groups?worker=" + enc(slug));
+        const current = (state.groups || []).find(g => g.id === state.groupId);
+        if (current) return confirmAction("Leave secret group?",
+          `${slug} currently inherits ${current.secretIds?.length || 0} group secrets from ${current.members.length} members. Leaving removes inherited access; independent local grants and the credential remain.`,
+          "Leave group", async () => {
+            await api("secret-groups", "POST", {operation: "join", worker: slug, groupId: ""});
+            await changed(["secrets", "secretGroups"]);
+          });
+        if (!state.groups?.length) return mountDialog("No secret groups yet", `<p>Create one with <code>piso up --secret-group &lt;name&gt;</code> or join after the first group exists.</p><div class="actions">${button("Close", "close")}</div>`);
+        formDialog("Secret group membership", "Joining grants access to all current and future group secrets. Membership references stable gateway and worker identities; matching labels never join automatically.",
+          `<label>Group<select name="groupId" required><option value="">Choose a group…</option>${state.groups.map(g => `<option value="${esc(g.id)}">${esc(g.name)} (${g.secretIds?.length || 0} secrets, ${g.members.length} workers)</option>`).join("")}</select></label>`,
+          "Join group", async d => {
+            if (!d.groupId) throw new Error("Choose a group.");
+            await api("secret-groups", "POST", {operation: "join", worker: slug, groupId: d.groupId});
+            await changed(["secrets", "secretGroups"]);
+            return "Group joined. Reload the placeholder environment in running sessions.";
+          });
       }
       async function workerSecrets(slug) {
         await refresh(["secrets", "workers"]);
@@ -6365,6 +6390,14 @@ function gitBindInputs() {
         const workers = s.workers.filter(w => w.toLowerCase() !== slug.toLowerCase());
         confirmAction("Remove access?", workers.length ? `Revoke ${slug}'s access. The credential and other grants remain.` : "This is the last worker grant. Switch to Gateway only? The credential will be retained, but no worker may use it.", "Remove access", () => updateSecretScope(s, workers.length ? "selected" : "gateway", workers));
       }
+      function workerScopeLabel(entry) {
+        const separator = "@gateway:";
+        const at = entry.indexOf(separator);
+        if (at < 1) return entry;
+        const gatewayID = entry.slice(at + separator.length);
+        const gatewayName = gatewayID;
+        return `${entry.slice(0, at)} on gateway ${gatewayName}`;
+      }
       function workerScopeField(s) {
         const allWorkers = !s.workers?.length || s.workers.includes("*");
         const workers = [...new Map(list("workers")
@@ -6373,7 +6406,7 @@ function gitBindInputs() {
         // Keep saved workers editable even when absent from the registry.
         for (const slug of s.workers || []) {
           if (slug && slug !== "*" && !workers.some((w) => w.slug === slug))
-            workers.push({ slug, name: slug });
+            workers.push({ slug, name: workerScopeLabel(slug) });
         }
         // Only explicit grants are selected, including offline workers.
         const preset = (w) => !allWorkers && (s.workers || []).includes(w.slug);
@@ -6392,7 +6425,7 @@ function gitBindInputs() {
             ? `<div id="workerList">${workers
                 .map((w) => {
                   const on = preset(w);
-                  return `<div class="worker-row"><span class="worker-name">${esc(w.name || w.slug)}</span><button type="button" class="worker-toggle${on ? " on" : ""}" data-slug="${esc(w.slug)}" data-on="${on ? "1" : "0"}" aria-label="Access for ${esc(w.slug)}" aria-pressed="${on}">${on ? "On" : "Off"}</button></div>`;
+                  return `<div class="worker-row"><span class="worker-name">${esc(w.name || w.slug)}</span><button type="button" class="worker-toggle${on ? " on" : ""}" data-slug="${esc(w.slug)}" data-on="${on ? "1" : "0"}" aria-label="Access for ${esc(workerScopeLabel(w.slug))}" aria-pressed="${on}">${on ? "On" : "Off"}</button></div>`;
                 })
                 .join("")}</div>`
             : `<p class="muted" id="workerEmpty">No named workers yet. A worker appears here after its first check-in.</p>`
@@ -8018,6 +8051,7 @@ function gitBindInputs() {
           }, 0);
           return;
         }
+        if (name === "secret-groups") return secretGroupForm(id);
         if (name === "secret-worker-clear") return focusSecretWorker("");
         if (name === "worker-secrets-manage") { closeDialog(); return focusSecretWorker(id); }
         if (name === "worker-secrets") return workerSecrets(id);

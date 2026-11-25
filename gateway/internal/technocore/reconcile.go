@@ -99,6 +99,9 @@ func (r *Reconciler) once() error {
 	if id.Status != tc.StatusActive || id.ServerURL == "" {
 		return nil
 	}
+	if err := r.st.ConfigureSecretSharing(id.PrincipalID, id.Name, nil); err != nil {
+		return err
+	}
 	// Enrollment must retry even when unrelated secret/provider sync fails.
 	localErr := syncLocalWorkers(r.st, id)
 	healGitBundles(r.st)
@@ -108,6 +111,7 @@ func (r *Reconciler) once() error {
 	if err := syncAssignedWorkers(r.st, id); err != nil {
 		return err
 	}
+	if _, err := SecretGroups(r.st, r.dataDir, nil); err != nil { return err }
 	if err := publishAllSecrets(r.st, r.dataDir); err != nil {
 		return err
 	}

@@ -31,7 +31,7 @@ func (h *Handler) toolUserRepositories(caller store.WorkerRec, args json.RawMess
 	out := gitaccess.EmptyListing()
 	seen := map[string]bool{}
 	for _, rec := range h.Store.Secrets() {
-		if rec.Kind != gitaccess.Kind || rec.Git == nil || !store.SecretVisibleToWorker(rec, caller.Slug) {
+		if rec.Kind != gitaccess.Kind || rec.Git == nil || !h.Store.SecretVisibleToWorker(rec, caller.Slug) {
 			continue
 		}
 		listing := gitaccess.List(ctx, h.GitHTTPClient, *rec.Git, rec.Value, rec.ID)

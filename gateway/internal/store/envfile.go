@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"piso/gateway/internal/gitaccess"
+	"piso/gateway/internal/model"
 	"sort"
 	"strings"
 	"unicode"
@@ -62,28 +63,63 @@ func ValidEnvKey(key string) bool {
 	return true
 }
 
-// SecretVisibleToWorker reports whether rec should appear in slug's env file.
-// Empty Workers or a "*" entry means all workers (the default).
-func SecretVisibleToWorker(rec SecretRec, slug string) bool {
-	if rec.GatewayOnly || rec.Revoked || rec.EnvKey == "" || rec.Placeholder == "" {
+// SecretVisibleToWorker reports whether rec should appear in slug's env file
+// and be substitutable for that worker. Empty Workers or a "*" entry means
+// all workers (the default). A gateway-qualified entry
+// "label@gateway:<id>" grants access only through a user-confirmed secret
+// link whose source matches that identity; the linked set includes future
+// additions to the source side.
+func (s *Store) SecretVisibleToWorker(rec SecretRec, slug string) bool {
+	if s == nil {
+		return secretMatchesWorker(rec, slug, nil, "")
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.secretVisibleLocked(rec, slug)
+}
+
+// secretVisibleToWorker is the pure matching core; link is the caller's
+// pre-resolved confirmed share for slug (nil = none). It never touches the
+// store, so it is safe under the store lock.
+func secretMatchesWorker(rec SecretRec, slug string, refs []model.WorkerRef, groupID string) bool {
+	if rec.ScopeUnresolved || rec.GatewayOnly || rec.Revoked || rec.EnvKey == "" || rec.Placeholder == "" {
 		return false
 	}
-	if len(rec.Workers) == 0 {
-		return true
-	}
+	if rec.GroupID != "" && rec.GroupID == groupID { return true }
+ if len(rec.Workers) == 0 { return rec.GroupID == "" }
 	for _, w := range rec.Workers {
 		if w == "" || w == "*" || strings.EqualFold(w, slug) {
 			return true
+		}
+		ref, ok := model.ParseWorkerRef(w)
+		if !ok {
+			continue
+		}
+		for _, allowed := range refs {
+			if ref.WorkerLabel == allowed.WorkerLabel && ref.GatewayID == allowed.GatewayID {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 // RenderPlaceholdersEnvForWorker writes KEY=piso_… lines visible to slug.
-func RenderPlaceholdersEnvForWorker(secrets []SecretRec, slug string) string {
+// st may be nil (standalone/test use); nil disables gateway-qualified entries.
+func RenderPlaceholdersEnvForWorker(st *Store, secrets []SecretRec, slug string) string {
+	var refs []model.WorkerRef
+	if st != nil {
+		refs = st.SecretAccessRefs(slug)
+	}
+	groupID := ""
+ if st != nil { groupID = st.WorkerSecretGroup(slug) }
+ return renderForWorker(secrets, slug, refs, groupID)
+}
+
+func renderForWorker(secrets []SecretRec, slug string, refs []model.WorkerRef, groupID string) string {
 	var filtered []SecretRec
 	for _, rec := range secrets {
-		if SecretVisibleToWorker(rec, slug) {
+		if secretMatchesWorker(rec, slug, refs, groupID) {
 			filtered = append(filtered, rec)
 		}
 	}
@@ -136,9 +172,11 @@ func ListWorkerSlugs(statePath string) ([]string, error) {
 }
 
 // WriteWorkerPlaceholdersEnv writes one slug's env file (placeholders only).
+// It cannot resolve secret links; the store method writeWorkerEnvsLocked is
+// the authoritative writer.
 func WriteWorkerPlaceholdersEnv(statePath, slug string, secrets []SecretRec) error {
 	path := WorkerPlaceholdersEnvPath(statePath, slug)
-	body := RenderPlaceholdersEnvForWorker(secrets, slug)
+	body := renderForWorker(secrets, slug, nil, "")
 	if strings.Contains(body, "\x00") {
 		return fmt.Errorf("placeholders env: invalid content")
 	}
@@ -152,14 +190,17 @@ func WriteWorkerPlaceholdersEnv(statePath, slug string, secrets []SecretRec) err
 	return os.Rename(tmp, path)
 }
 
-// WriteAllWorkerEnvs rewrites every workers/<slug>/placeholders.env.
+// WriteAllWorkerEnvs rewrites every workers/<slug>/placeholders.env without
+// secret-link resolution. The store method writeWorkerEnvsLocked is the
+// authoritative writer; this remains for callers outside a store.
 func WriteAllWorkerEnvs(statePath string, secrets []SecretRec) error {
 	slugs, err := ListWorkerSlugs(statePath)
 	if err != nil {
 		return err
 	}
 	for _, slug := range slugs {
-		if err := WriteWorkerPlaceholdersEnv(statePath, slug, secrets); err != nil {
+		body := renderForWorker(secrets, slug, nil, "")
+		if err := writeEnvFile(WorkerPlaceholdersEnvPath(statePath, slug), body); err != nil {
 			return err
 		}
 	}
@@ -167,6 +208,37 @@ func WriteAllWorkerEnvs(statePath string, secrets []SecretRec) error {
 		return err
 	}
 	return nil
+}
+
+// writeWorkerEnvsLocked is the authoritative env rewrite: it resolves
+// gateway-qualified entries against this store's confirmed secret links.
+func (s *Store) writeWorkerEnvsLocked() error {
+	slugs, err := ListWorkerSlugs(s.path)
+	if err != nil {
+		return err
+	}
+	for _, slug := range slugs {
+		body := renderForWorker(s.state.Secrets, slug, s.secretAccessRefsLocked(slug), s.workerGroupLocked(slug))
+		if err := writeEnvFile(WorkerPlaceholdersEnvPath(s.path, slug), body); err != nil {
+			return err
+		}
+	}
+	return republishGatewayPin(s.path)
+}
+
+// writeEnvFile atomically writes one placeholders env file.
+func writeEnvFile(path, body string) error {
+	if strings.Contains(body, "\x00") {
+		return fmt.Errorf("placeholders env: invalid content")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(body), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // republishGatewayPin rewrites gateway.json next to each placeholders.env
@@ -231,5 +303,5 @@ func WritePlaceholdersEnv(statePath string, secrets []SecretRec) error {
 }
 
 func (s *Store) writePlaceholdersEnvLocked() error {
-	return WriteAllWorkerEnvs(s.path, s.state.Secrets)
+	return s.writeWorkerEnvsLocked()
 }

@@ -47,7 +47,7 @@ func TestScopeOnlyAPI(t *testing.T) {
 	if after.Value != before.Value || after.EnvKey != before.EnvKey || after.Placeholder != before.Placeholder || strings.Join(after.AllowedHosts, ",") != "api.test" {
 		t.Fatal("scope edit modified credential configuration")
 	}
-	if !store.SecretVisibleToWorker(after, "offline") || !store.SecretVisibleToWorker(after, "beta") || store.SecretVisibleToWorker(after, "alpha") {
+	if !s.Store.SecretVisibleToWorker(after, "offline") || !s.Store.SecretVisibleToWorker(after, "beta") || s.Store.SecretVisibleToWorker(after, "alpha") {
 		t.Fatal("wrong scope")
 	}
 	if w := doJSON(t, h, "PATCH", path, map[string]any{"mode": "all", "expectedRevision": out.Secret.ScopeRevision}); w.Code != 409 {
@@ -59,7 +59,7 @@ func TestScopeOnlyAPI(t *testing.T) {
 			t.Fatal(w.Code, w.Body.String())
 		}
 		after, _ = s.Store.SecretByID(before.ID)
-		if store.SecretVisibleToWorker(after, "future") != (mode == "all") {
+		if s.Store.SecretVisibleToWorker(after, "future") != (mode == "all") {
 			t.Fatal("wrong future worker scope")
 		}
 	}

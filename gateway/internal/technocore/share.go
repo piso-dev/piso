@@ -55,9 +55,10 @@ type ShareInput struct {
 	Plaintext    string
 	Recipients   []string // principal ids or fingerprints; empty = all
 	GatewayOnly  bool     // never substituted into worker traffic
-	// BaseVersion is the coordinator version this write is based on. It is
-	// omitted (0) when the writer has never published the secret, so a stale
-	// writer can be told to re-sync instead of overwriting newer state.
+	// Workers is the secret's worker scope. Entries are local slugs, "*", or
+	// gateway-qualified "label@gateway:<gatewayID>" references; the scope
+	// travels in envelope metadata so a peer grants the same workers.
+	Workers     []string
 	BaseVersion int
 	Operation   string
 	LeaseEpoch  uint64
@@ -79,6 +80,10 @@ func Share(st *store.Store, dataDir string, in ShareInput) (map[string]any, erro
 	if err != nil {
 		return nil, err
 	}
+	if err := configureSharing(st, id, gateways); err != nil {
+		return nil, err
+	}
+	in.Workers = st.QualifyWorkers(in.Workers)
 	out, recipients, err := shareWith(id, gateways, in, http.MethodPost, strings.TrimRight(id.ServerURL, "/")+"/api/v1/secrets")
 	if err != nil {
 		return nil, err
@@ -221,7 +226,7 @@ func sharePlaintext(st *store.Store, rec store.SecretRec) (string, bool) {
 	if store.RetiredGitCredentialKind(rec.Kind) {
 		return "", false
 	}
-	if rec.Revoked {
+	if rec.Revoked || rec.ScopeUnresolved {
 		// A tombstone stays a tombstone: republishing it would resurrect
 		// something a gateway deleted.
 		return "", false
@@ -267,6 +272,9 @@ func publishAllSecrets(st *store.Store, dataDir string) error {
 	if err != nil {
 		return err
 	}
+	if err := configureSharing(st, id, gateways); err != nil {
+		return err
+	}
 	recipients := wrapRecipientIDs(gateways, nil)
 	var first error
 	for _, rec := range st.Secrets() {
@@ -281,14 +289,18 @@ func publishAllSecrets(st *store.Store, dataDir string) error {
 		// PublishedEnvKey is empty only for rows that predate it; the first pull
 		// fills it, so an upgrade does not republish the whole vault.
 		renamed := rec.PublishedEnvKey != "" && rec.EnvKey != rec.PublishedEnvKey
-		if rec.TechnocoreID != "" && rec.PublishedHash == hash && sameRecipients(rec.PublishedRecipients, recipients) && !renamed {
+		// Scope-only changes (worker grants, hosts, gateway-only) change
+		// neither plaintext nor env key: without a revision stamp they would
+		// never republish and peers would keep stale restrictions.
+		scopeRev := store.SecretScopeRevision(store.SecretRec{Workers: rec.Workers, GatewayOnly: rec.GatewayOnly, AllowedHosts: rec.AllowedHosts, EnvKey: rec.EnvKey})
+		if rec.TechnocoreID != "" && rec.PublishedHash == hash && sameRecipients(rec.PublishedRecipients, recipients) && !renamed && rec.PublishedScopeRev == scopeRev {
 			continue
 		}
 		method := http.MethodPost
 		url := strings.TrimRight(id.ServerURL, "/") + "/api/v1/secrets"
 		// A stamped row whose plaintext or env_key changed must update that
 		// resource. POST would 409 on the same placeholder and stall reconcile.
-		if rec.TechnocoreID != "" && rec.PublishedHash != "" && (rec.PublishedHash != hash || renamed) {
+		if rec.TechnocoreID != "" && rec.PublishedHash != "" && (rec.PublishedHash != hash || renamed || rec.PublishedScopeRev != scopeRev) {
 			method = http.MethodPut
 			url += "/" + rec.TechnocoreID
 		}
@@ -300,6 +312,7 @@ func publishAllSecrets(st *store.Store, dataDir string) error {
 			AllowedHosts: rec.AllowedHosts,
 			Plaintext:    plain,
 			GatewayOnly:  rec.GatewayOnly,
+			Workers:      rec.Workers,
 			BaseVersion:  rec.ContentVersion,
 		}
 		out, wrapped, err := shareWith(id, gateways, in, method, url)
@@ -335,6 +348,7 @@ func PublishPlaceholder(st *store.Store, dataDir, placeholder string, recipients
 		Plaintext:    plain,
 		Recipients:   recipients,
 		GatewayOnly:  rec.GatewayOnly,
+		Workers:      rec.Workers,
 		BaseVersion:  rec.ContentVersion,
 	})
 }
@@ -403,6 +417,12 @@ func baseShareBody(in ShareInput, hash, nonce, ct []byte, wraps []map[string]str
 			// gatewayOnly travels with the ciphertext so the receiving
 			// gateway also refuses to substitute it into worker traffic.
 			"gatewayOnly": in.GatewayOnly,
+			// worker scope travels with the ciphertext so a peer grants the
+			// same workers: local slugs or gateway-qualified references. An
+			// absent key (older writer) means "no scope information"; a peer
+			// must not erase a restriction it already holds.
+			"workers": in.Workers,
+ "scopeVersion": 1,
 		},
 		"wraps": wraps,
 	}
@@ -414,6 +434,14 @@ func baseShareBody(in ShareInput, hash, nonce, ct []byte, wraps []map[string]str
 		body["lease_epoch"] = in.LeaseEpoch
 	}
 	return body
+}
+
+func configureSharing(st *store.Store, id tc.Identity, gateways []remoteGateway) error {
+	names := map[string]string{}
+	for _, g := range gateways {
+		names[g.PrincipalID] = g.Name
+	}
+	return st.ConfigureSecretSharing(id.PrincipalID, id.Name, names)
 }
 
 func plaintextHash(s string) string {
@@ -484,6 +512,10 @@ func stampAfterShare(st *store.Store, in ShareInput, out map[string]any, recipie
 	// The coordinator has now accepted this env name, which is what stops
 	// publishAllSecrets from sending the same rename on every pass.
 	rec.PublishedEnvKey = in.EnvKey
+	// Same idea for public scope: the accepted revision stops a scope-only
+	// change from republishing forever, and makes a later local scope edit
+	// look stale so the next pass pushes it.
+	rec.PublishedScopeRev = store.SecretScopeRevision(store.SecretRec{Workers: in.Workers, GatewayOnly: in.GatewayOnly, AllowedHosts: in.AllowedHosts, EnvKey: in.EnvKey})
 	rec.Revoked = false
 	if v, ok := out["content_version"].(float64); ok {
 		rec.ContentVersion = int(v)

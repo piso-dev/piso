@@ -49,19 +49,23 @@ func TestWritePlaceholdersEnv(t *testing.T) {
 }
 
 func TestSecretVisibleToWorker(t *testing.T) {
+	st, err := New(filepath.Join(t.TempDir(), "state.json"), "", "", "", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
 	all := SecretRec{EnvKey: "A_KEY", Placeholder: "piso_a"}
-	if !SecretVisibleToWorker(all, "proj-a") || !SecretVisibleToWorker(all, "proj-b") {
+	if !st.SecretVisibleToWorker(all, "proj-a") || !st.SecretVisibleToWorker(all, "proj-b") {
 		t.Fatal("empty workers should be visible to all")
 	}
 	star := SecretRec{EnvKey: "A_KEY", Placeholder: "piso_a", Workers: []string{"*"}}
-	if !SecretVisibleToWorker(star, "proj-b") {
+	if !st.SecretVisibleToWorker(star, "proj-b") {
 		t.Fatal("* should be visible to all")
 	}
 	scoped := SecretRec{EnvKey: "A_KEY", Placeholder: "piso_a", Workers: []string{"proj-a"}}
-	if !SecretVisibleToWorker(scoped, "proj-a") || SecretVisibleToWorker(scoped, "proj-b") {
+	if !st.SecretVisibleToWorker(scoped, "proj-a") || st.SecretVisibleToWorker(scoped, "proj-b") {
 		t.Fatal("scoped visibility")
 	}
-	if SecretVisibleToWorker(SecretRec{Placeholder: "piso_a"}, "proj-a") {
+	if st.SecretVisibleToWorker(SecretRec{Placeholder: "piso_a"}, "proj-a") {
 		t.Fatal("missing env key should be hidden")
 	}
 }

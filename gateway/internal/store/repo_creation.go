@@ -79,7 +79,7 @@ func (s *Store) ProposeRepoCreation(caller WorkerRec, requestID, connectionID st
 			break
 		}
 	}
-	if !found || secret.Kind != gitaccess.Kind || secret.Git == nil || !SecretVisibleToWorker(secret, caller.Slug) {
+	if !found || secret.Kind != gitaccess.Kind || secret.Git == nil || !s.secretVisibleLocked(secret, caller.Slug) {
 		return RepoCreationRec{}, false, fmt.Errorf("Git connection is unavailable to this worker")
 	}
 	now := time.Now().UTC()
@@ -131,7 +131,7 @@ func (s *Store) ExecuteRepoCreation(ctx context.Context, client *http.Client, id
 			break
 		}
 	}
-	valid := secret.Kind == gitaccess.Kind && secret.Git != nil && SecretVisibleToWorker(secret, r.Slug)
+	valid := secret.Kind == gitaccess.Kind && secret.Git != nil && s.secretVisibleLocked(secret, r.Slug)
 	if valid {
 		valid = secret.Git.Provider == r.Provider && secret.Git.BaseURL == r.BaseURL && secret.Git.TokenType == r.TokenType
 	}

@@ -320,6 +320,8 @@ func (h *Handler) decide(req *http.Request, scheme string, body []byte) model.De
 		Domains:             recDomains(h.Store),
 		Exceptions:          recExceptions(h.Store),
 		Worker:              h.workerID(req),
+		SecretGroupID: h.Store.WorkerSecretGroup(h.workerID(req)),
+ SecretAccessRefs: h.Store.SecretAccessRefs(h.workerID(req)),
 	})
 }
 
@@ -849,7 +851,7 @@ func placeholderMap(st *store.Store) map[string]model.Secret {
 		if r.Placeholder != "" {
 			out[r.Placeholder] = model.Secret{
 				ID: r.ID, Name: r.Name, Placeholder: r.Placeholder, Value: r.Value, Kind: r.Kind,
-				Workers: r.Workers, AllowedHosts: r.AllowedHosts, GatewayOnly: r.GatewayOnly,
+				Workers: r.Workers, AllowedHosts: r.AllowedHosts, GatewayOnly: r.GatewayOnly, GroupID:r.GroupID, ScopeUnresolved:r.ScopeUnresolved,
 			}
 		}
 	}

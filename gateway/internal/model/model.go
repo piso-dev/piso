@@ -21,6 +21,8 @@ const (
 // the gateway (memory + host-mounted file). The worker only ever sees the
 // placeholder.
 type Secret struct {
+ ScopeUnresolved bool `json:"scopeUnresolved,omitempty"`
+ GroupID string `json:"groupId,omitempty"`
 	GatewayOnly  bool      `json:"gatewayOnly,omitempty"`  // never usable by workers
 	ID           string    `json:"id"`                     // stable id
 	Name         string    `json:"name"`                   // human name, e.g. "anthropic"
@@ -30,6 +32,46 @@ type Secret struct {
 	AllowedHosts []string  `json:"allowedHosts,omitempty"` // hosts where substitution is allowed
 	Workers      []string  `json:"workers,omitempty"`      // empty or "*" = all workers
 	CreatedAt    time.Time `json:"createdAt"`
+}
+
+// WorkerRef is a gateway-qualified worker identity: a worker label on one
+// specific gateway. Secret worker entries of the form
+// "label@gateway:<gatewayID>" bind a secret to that identity instead of a
+// local slug; a confirmed secret link on the destination gateway makes the
+// secret visible to the local worker with the same label.
+type WorkerRef struct {
+	GatewayID   string `json:"gatewayId"`
+	GatewayName string `json:"gatewayName,omitempty"` // display name at sync time
+	WorkerLabel string `json:"workerLabel"`
+}
+
+const workerRefSep = "@gateway:"
+
+// ParseWorkerRef decodes a stored worker-scope entry. Plain slugs and "*"
+// return ok=false. The label itself may not contain the separator.
+func ParseWorkerRef(entry string) (WorkerRef, bool) {
+	label, rest, found := strings.Cut(entry, workerRefSep)
+	if !found || label == "" || rest == "" || strings.Contains(rest, workerRefSep) {
+		return WorkerRef{}, false
+	}
+	return WorkerRef{GatewayID: rest, WorkerLabel: label}, true
+}
+
+// Encode renders the stored form of the reference.
+func (r WorkerRef) Encode() string { return r.WorkerLabel + workerRefSep + r.GatewayID }
+
+type SecretGroupMember struct {
+ WorkerID string `json:"workerId"`
+ GatewayID string `json:"gatewayId"`
+ WorkerLabel string `json:"workerLabel"`
+ GatewayName string `json:"gatewayName"`
+}
+
+type SecretGroup struct {
+ ID string `json:"id"`
+ Name string `json:"name"`
+ Members []SecretGroupMember `json:"members"`
+ SecretIDs []string `json:"secretIds"`
 }
 
 // Rule is a substitution rule: substitute placeholder P for real value on
@@ -285,6 +327,8 @@ type CapturedRequest struct {
 
 // SecretSummary is the log-safe view of a secret (never Value).
 type SecretSummary struct {
+ ScopeUnresolved bool `json:"scopeUnresolved,omitempty"`
+ GroupID string `json:"groupId,omitempty"`
 	ScopeRevision string    `json:"scopeRevision,omitempty"`
 	GatewayOnly   bool      `json:"gatewayOnly,omitempty"`
 	ID            string    `json:"id"`
