@@ -560,6 +560,9 @@
       #secretWorkerFilter { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
       #secretWorkerFilter .worker-combobox { position: relative; }
       #secretWorkerFilter input { width: 250px; max-width: 100%; }
+      #secretWorkerFilter input,
+      #secretWorkerFilter button,
+      #secretWorkerFilter ~ .search input { height: 42px; }
       #secretWorkerOptions { position: absolute; top: 100%; left: 0; right: 0; z-index: 10; }
       .toolbar .count {
         margin-left: auto;
@@ -5897,7 +5900,8 @@ function gitBindInputs() {
         let rows = list(sub);
         const actions = [
           add ? button(add, worker ? "worker-secret-add" : act, worker, "primary") : "",
-          ...(worker ? [button("Use existing secret", "worker-secret-grant", worker), button("Secret group", "secret-groups", worker), button("Copy placeholder env", "worker-env-copy", worker)] : []),
+          ...(sub === "secrets" ? [button("Secret group", "secret-groups", worker)] : []),
+          ...(worker ? [button("Use existing secret", "worker-secret-grant", worker), button("Copy placeholder env", "worker-env-copy", worker)] : []),
         ].filter(Boolean);
         const intro = `<div class="section-intro"><div><h2>${title}</h2><p>${description}</p></div>${actions.length ? `<div class="intro-actions">${actions.join("")}</div>` : ""}</div>`;
         if (sub === "git") return renderGit(intro);
@@ -6286,6 +6290,12 @@ function gitBindInputs() {
           throw new Error("Choose a different environment key or resolve the existing grant.");
       }
       async function secretGroupForm(slug) {
+        if (!slug) {
+          const workers = secretWorkerChoices();
+          if (!workers.length) return mountDialog("Select a worker", `<p>No workers are available yet. Start a worker before changing secret-group membership.</p><div class="actions">${button("Close", "close")}</div>`);
+          mountDialog("Select a worker", `<p>Choose the worker whose secret-group membership you want to manage.</p><div class="actions">${workers.map(w => button(w.name === w.slug ? w.slug : w.name + " (" + w.slug + ")", "secret-groups", w.slug)).join("")}${button("Close", "close", "", "quiet")}</div>`);
+          return;
+        }
         const state = await api("secret-groups?worker=" + enc(slug));
         const current = (state.groups || []).find(g => g.id === state.groupId);
         if (current) return confirmAction("Leave secret group?",
@@ -6315,7 +6325,7 @@ function gitBindInputs() {
           ${rows.map(s => record(`worker-secret-${s.id}`, s.envKey, s.name,
             badge(globalSecret(s) ? "All current and future workers" : "This worker"),
             facts([["Destination", s.allowedHosts || []], ["Placeholder", s.placeholder]]) + `<div class="actions">${globalSecret(s) ? button("Manage global access", "secret-scope", s.id) : button("Remove access", "worker-secret-remove", JSON.stringify([slug, s.id]), "danger")}</div>`)).join("") || "<p>No configured variables. Add a secret or grant access to an existing credential.</p>"}
-          <div class="actions">${button("Manage secrets", "worker-secrets-manage", slug)}${button("Add secret", "worker-secret-add", slug)}${button("Use existing secret", "worker-secret-grant", slug)}${button("Copy placeholder env", "worker-env-copy", slug)}${button("Close", "close")}</div>`);
+          <div class="actions">${button("Manage secrets", "worker-secrets-manage", slug)}${button("Add secret", "worker-secret-add", slug)}${button("Use existing secret", "worker-secret-grant", slug)}${button("Secret group", "secret-groups", slug)}${button("Copy placeholder env", "worker-env-copy", slug)}${button("Close", "close")}</div>`);
       }
       async function copyWorkerEnv(slug) {
         if (environmentCollisions(slug).length) throw new Error("Resolve environment-key collisions before copying.");
