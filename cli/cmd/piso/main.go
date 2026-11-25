@@ -311,7 +311,7 @@ func cmdUp(args []string) error {
 	}
 	// The gateway must be available to compare workspace bytes with its vault.
 	// Gateway-only startup above has no project mount and is exempt.
-	if err := checkWorkspaceSecrets(os.Stderr, proj.Dir); err != nil {
+	if err := checkWorkspacePreflight(os.Stderr, os.Stdin, proj.Dir); err != nil {
 		return err
 	}
 	// 2. worker (per-project). The image is already built (step 0); just render

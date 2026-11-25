@@ -79,6 +79,25 @@ func Scan(root string, values []string) ([]string, error) {
 	if len(values) == 0 {
 		return nil, nil
 	}
+	maxLen := 0
+	for _, v := range values {
+		maxLen = max(maxLen, len(v))
+	}
+	if maxLen > chunkBytes {
+		return nil, errors.New("vault value exceeds the workspace check window; refusing to scan")
+	}
+	return scanTree(root, func(path, rel string) (bool, error) {
+		return scanFile(path, maxLen-1, values)
+	})
+}
+
+// scanTree shares the same traversal and fail-closed policy between detectors.
+func scanTree(root string, check func(string, string) (bool, error)) ([]string, error) {
+	return scanSelectedTree(root, nil, check)
+}
+
+// A nil selection checks every file (the known-secret policy).
+func scanSelectedTree(root string, selected func(string) bool, check func(string, string) (bool, error)) ([]string, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return nil, errors.New("cannot resolve workspace")
@@ -91,16 +110,6 @@ func Scan(root string, values []string) ([]string, error) {
 	if err != nil || !info.IsDir() {
 		return nil, errors.New("workspace is not a readable directory")
 	}
-	maxLen := 0
-	for _, v := range values {
-		maxLen = max(maxLen, len(v))
-	}
-	// A value larger than the scan window cannot be found whole by the
-	// streaming matcher, and pretending it was checked would lie.
-	if maxLen > chunkBytes {
-		return nil, errors.New("vault value exceeds the workspace check window; refusing to scan")
-	}
-	overlap := maxLen - 1
 	var findings []string
 	err = filepath.WalkDir(abs, func(p string, d fs.DirEntry, walkErr error) error {
 		rel, relErr := filepath.Rel(abs, p)
@@ -114,6 +123,9 @@ func Scan(root string, values []string) ([]string, error) {
 			return fmt.Errorf("cannot inspect workspace path %q", rel)
 		}
 		if d.IsDir() {
+			return nil
+		}
+		if selected != nil && !selected(rel) {
 			return nil
 		}
 		if d.Type()&os.ModeSymlink != 0 {
@@ -130,7 +142,7 @@ func Scan(root string, values []string) ([]string, error) {
 				return fmt.Errorf("cannot resolve workspace symlink %q", rel)
 			}
 			r, e := filepath.Rel(abs, target)
-			if e == nil && filepath.IsLocal(r) {
+			if e == nil && filepath.IsLocal(r) && selected == nil {
 				return nil
 			}
 			// Distro-style trees (a sysroot under .local, vendored
@@ -148,7 +160,7 @@ func Scan(root string, values []string) ([]string, error) {
 			if !info.Mode().IsRegular() {
 				return nil
 			}
-			matched, e := scanFile(target, overlap, values)
+			matched, e := check(target, rel)
 			if e != nil {
 				return fmt.Errorf("workspace symlink target %q: %w", rel, e)
 			}
@@ -160,7 +172,7 @@ func Scan(root string, values []string) ([]string, error) {
 		if !d.Type().IsRegular() {
 			return fmt.Errorf("cannot scan non-regular workspace path %q", rel)
 		}
-		matched, e := scanFile(p, overlap, values)
+		matched, e := check(p, rel)
 		if e != nil {
 			return fmt.Errorf("workspace path %q: %w", rel, e)
 		}
