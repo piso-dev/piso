@@ -60,7 +60,7 @@
         cursor: pointer;
       }
       button:disabled {
-        cursor: wait;
+        cursor: not-allowed;
         opacity: 0.55;
       }
       a {
@@ -1132,7 +1132,7 @@
       .task-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 18px 0; border-bottom: 1px solid var(--line); text-decoration: none; }
       .task-row strong { overflow-wrap: anywhere; min-width: 0; }
       .task-pagination { padding-top: 24px; }
-      .task-pagination button:disabled { cursor: default; }
+      .task-pagination button:disabled { cursor: not-allowed; }
       .task-detail { max-width: 76ch; border-left: 3px solid var(--type, var(--line)); padding-left: 20px; }
       .task-detail section, .task-update { margin-top: 24px; }
       /* Updates is a section like any other, but its heading used to sit flush
@@ -5914,7 +5914,7 @@ function gitBindInputs() {
           tabs.id = "secretViews";
           tabs.className = "subnav";
           tabs.setAttribute("aria-label", "Secret view");
-          tabs.innerHTML = [["all", "All secrets"], ["worker", "By worker"], ["group", "By group"]].map(([id,label]) => `<button type="button" data-action="secret-view" data-id="${id}">${label}</button>`).join("");
+          tabs.innerHTML = [["all", "All secrets"], ["group", "By group"]].map(([id,label]) => `<button type="button" data-action="secret-view" data-id="${id}">${label}</button>`).join("");
           toolbar.before(tabs);
         }
         $("#secretViews").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.id === state.mode)));
@@ -6242,7 +6242,8 @@ function gitBindInputs() {
       }
       function secretForm(id, workerSlug = "", groupId = "") {
         const fixedWorker = !id && workerSlug;
-        const groupScope = !id && !fixedWorker;
+        const fixedGroup = !id && !fixedWorker && groupId;
+        const groupScope = !id && !fixedWorker && !fixedGroup;
         // Retain completed stages across retries; never recreate a credential
         // after an assignment failure or an uncertain POST response.
         let createdGroup = "", stagedSecret = "", stagedPlaceholder = "", stagedGroup = "";
@@ -6277,7 +6278,7 @@ function gitBindInputs() {
                 full: true,
               },
             ) +
-            (fixedWorker ? `<p class="field full">Access is scoped to worker <strong>${esc(workerSlug)}</strong>.</p>` : id && s.groupId ? `<p class="field full">Group access is preserved when editing this credential.</p>` : groupScope ? groupScopeField(groupId) : workerScopeField(s)),
+            (fixedWorker ? `<p class="field full">Access is scoped to worker <strong>${esc(workerSlug)}</strong>.</p>` : id && s.groupId ? `<p class="field full">Group access is preserved when editing this credential.</p>` : fixedGroup ? "" : groupScope ? groupScopeField("") : workerScopeField(s)),
           "Save secret",
           async (f) => {
             const body = {
@@ -6290,7 +6291,7 @@ function gitBindInputs() {
             if (!id && !body.placeholder.startsWith("piso_"))
               throw new Error("The placeholder must begin with piso_.");
             const scope =
-              fixedWorker ? "some" : id && s.groupId ? "preserve" : $(groupScope ? "#groupScope .scope-option.active" : "#workerScope .scope-option.active")?.dataset.scope;
+              fixedWorker ? "some" : fixedGroup ? "group" : id && s.groupId ? "preserve" : $(groupScope ? "#groupScope .scope-option.active" : "#workerScope .scope-option.active")?.dataset.scope;
             if (!scope) throw new Error("Choose worker access explicitly.");
             body.gatewayOnly = scope === "none" || scope === "group";
             const selected = [
@@ -6301,8 +6302,10 @@ function gitBindInputs() {
             body.workers = fixedWorker ? [fixedWorker] : scope === "some" ? selected : [];
             if (scope === "group") {
               if (!body.allowedHosts.length) throw new Error("List at least one allowed host for group access.");
-              const create = $("#groupCreate").hidden === false;
-              if (create) {
+              const create = $("#groupCreate")?.hidden === false;
+              if (fixedGroup) {
+                createdGroup = fixedGroup;
+              } else if (create) {
                 const name = $("#newGroupName").value.trim();
                 if (!name) throw new Error("Enter a name for the new group.");
                 if (!createdGroup) {
@@ -6361,7 +6364,7 @@ function gitBindInputs() {
           };
         }
         if (groupScope) groupScopeInit();
-        else if (!fixedWorker) workerScopeInit();
+        else if (!fixedWorker && !fixedGroup) workerScopeInit();
       }
       function groupScopeField(groupId) {
         return `<div class="field full worker-scope" id="groupScope"><span>Worker access</span><div class="scope-group" role="group" aria-label="Worker access">${[["none","Gateway only"],["all","All current and future workers"],["group","Select group"]].map(([value,label]) => `<button type="button" class="scope-option${groupId && value === "group" ? " active" : ""}" data-scope="${value}" aria-pressed="${!!groupId && value === "group"}">${label}</button>`).join("")}</div>

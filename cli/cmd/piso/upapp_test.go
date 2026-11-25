@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -86,7 +87,7 @@ func TestAppEnvConfigured(t *testing.T) {
 	caFile := filepath.Join(data, "ca.crt")
 	envFile := filepath.Join(data, "workers", "demo-app", "placeholders.env")
 	tokenFile := filepath.Join(data, "applications", "demo-app", "token")
-	if appEnvConfigured(project, caFile, envFile, tokenFile) {
+	if appEnvConfigured(io.Discard, project, "", caFile, envFile, tokenFile) {
 		t.Fatal("empty project must not count as configured")
 	}
 	write := func(name, body string) {
@@ -96,22 +97,22 @@ func TestAppEnvConfigured(t *testing.T) {
 		}
 	}
 	write(".env", "OTHER=1\nPISO_CA_FILE="+caFile+"\n")
-	if appEnvConfigured(project, caFile, envFile, tokenFile) {
+	if appEnvConfigured(io.Discard, project, "", caFile, envFile, tokenFile) {
 		t.Fatal("partial configuration must not count")
 	}
 	write(".env", "PISO_CA_FILE='"+caFile+"'\nPISO_APP_ENV=\""+envFile+"\"\nPISO_EGRESS_TOKEN_FILE="+tokenFile+"\n")
-	if !appEnvConfigured(project, caFile, envFile, tokenFile) {
+	if !appEnvConfigured(io.Discard, project, "", caFile, envFile, tokenFile) {
 		t.Fatal("quoted values across .env should match")
 	}
 	// A stale token path (old slug) must not silence the section.
 	write(".env", "PISO_CA_FILE="+caFile+"\nPISO_APP_ENV="+envFile+"\nPISO_EGRESS_TOKEN_FILE="+filepath.Join(data, "applications", "other-app", "token")+"\n")
-	if appEnvConfigured(project, caFile, envFile, tokenFile) {
+	if appEnvConfigured(io.Discard, project, "", caFile, envFile, tokenFile) {
 		t.Fatal("stale token path must not count as configured")
 	}
 	// A second env file in the list can supply the remaining value.
 	write(".env", "PISO_CA_FILE="+caFile+"\nPISO_APP_ENV="+envFile+"\n")
 	write("compose.override.env", "PISO_EGRESS_TOKEN_FILE="+tokenFile+"\n")
-	if !appEnvConfigured(project, caFile, envFile, tokenFile) {
+	if !appEnvConfigured(io.Discard, project, "", caFile, envFile, tokenFile) {
 		t.Fatal("values split across env files should match")
 	}
 }

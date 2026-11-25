@@ -91,12 +91,15 @@ func usage() {
 
 Usage:
   piso up [dir] [--name n] [--proxy-port N] [--ctrl-port N] [--ingress-port N]
-                         [--reset-worker-key]
+                         [--reset-worker-key] [--app-env-file path]
                          ensure gateway + worker for [dir] (default: cwd).
                          Name defaults to the git origin repo, else the folder.
                          Confirms the name when that worker does not exist (--name skips).
                          --reset-worker-key deletes the channel key on the agent
                          volume before recreate; the next boot generates a new one.
+                         --app-env-file selects the sidecar env file to inspect
+                         (relative to the project root); otherwise searches nested env files.
+                         Reports found locations without stopping or changing files.
                          Refuses worker startup if workspace files contain exact
                          vault values, or the vault check cannot complete.
   piso down              stop this project's worker (gateway stays up)
@@ -354,7 +357,7 @@ func cmdUp(args []string) error {
 	if err != nil {
 		return fmt.Errorf("application environment: %w", err)
 	}
-	if appEnvConfigured(proj.Dir, caFile, envFile, tokenFile) {
+	if appEnvConfigured(os.Stdout, proj.Dir, opts.AppEnvFile, caFile, envFile, tokenFile) {
 		return nil
 	}
 	return printAppEnv(os.Stdout, appSlug)
@@ -373,6 +376,7 @@ type upOpts struct {
 	Name           string
 	Ports          pisoconfig.HostPorts
 	ResetWorkerKey bool
+	AppEnvFile     string
  SecretGroup string
  ChooseSecretGroup bool
 }
@@ -390,6 +394,7 @@ func parseUpArgs(args []string) (upOpts, error) {
 	fs.IntVar(&opts.Ports.Control, "ctrl-port", 0, "host port for the dashboard / control API")
 	fs.IntVar(&opts.Ports.Ingress, "ingress-port", 0, "host port for name.piso.local ingress")
 	fs.BoolVar(&opts.ResetWorkerKey, "reset-worker-key", false, "delete the worker channel key before recreate")
+	fs.StringVar(&opts.AppEnvFile, "app-env-file", "", "sidecar env file to inspect, relative to the project root (default: discover nested env files)")
 	if err := fs.Parse(args); err != nil {
 		return upOpts{}, err
 	}

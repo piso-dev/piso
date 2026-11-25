@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,39 +79,89 @@ using the “Piso egress: integrate a development Docker Compose project”
 booster. Ask me which services to route and which local connections to allow.
 Keep application code and production configuration unchanged.`
 
-// appEnvConfigured reports whether the project's Compose .env files already
-// carry every value printed below. `piso up` stays quiet in that case: paste
-// the section once, never again. Silent matching (no notice) is deliberate:
-// the config is present, so printing would be noise on every run.
-func appEnvConfigured(dir, caFile, envFile, tokenFile string) bool {
+// appEnvConfigured detects saved paths, not whether Compose actually uses them.
+// Report every file containing sidecar variables, without printing values or
+// prompting. Keep looking after a complete match so duplicate locations show up.
+// An explicit file replaces discovery; relative paths use the project root.
+func appEnvConfigured(w io.Writer, dir, explicit, caFile, envFile, tokenFile string) bool {
+	keys := []string{"PISO_CA_FILE", "PISO_APP_ENV", "PISO_EGRESS_TOKEN_FILE"}
+	expected := []string{caFile, envFile, tokenFile}
 	found := 0
-	for _, name := range []string{".env", "compose.env", "compose.override.env"} {
-		raw, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
-			continue
+	inspect := func(path string) {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+			return
 		}
+		f, err := os.Open(path)
+		if err != nil {
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
+		f.Close()
+		if err != nil || len(raw) > 1<<20 {
+			return
+		}
+		values := map[string]string{}
 		for _, line := range strings.Split(string(raw), "\n") {
 			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
+			if line == "" || strings.HasPrefix(line, "#") {
 				continue
 			}
-			key, value, _ := strings.Cut(line, "=")
-			value = strings.Trim(strings.TrimSpace(value), "'\"")
-			switch strings.TrimSpace(key) {
-			case "PISO_CA_FILE":
-				if value == caFile {
-					found |= 1
-				}
-			case "PISO_APP_ENV":
-				if value == envFile {
-					found |= 2
-				}
-			case "PISO_EGRESS_TOKEN_FILE":
-				if value == tokenFile {
-					found |= 4
+			line = strings.TrimPrefix(line, "export ")
+			key, value, ok := strings.Cut(line, "=")
+			if ok {
+				values[strings.TrimSpace(key)] = strings.Trim(strings.TrimSpace(value), "'\"")
+			}
+		}
+		var present []string
+		for i, key := range keys {
+			if value, ok := values[key]; ok {
+				present = append(present, key)
+				if value == expected[i] {
+					found |= 1 << i
 				}
 			}
 		}
+		if len(present) > 0 {
+			display, err := filepath.Rel(dir, path)
+			if err != nil {
+				display = path
+			}
+			fmt.Fprintf(w, "piso: sidecar variables found in %q (%s). Review this file if you want to change them; continuing.\n", display, strings.Join(present, ", "))
+		}
+	}
+	if explicit != "" {
+		if !filepath.IsAbs(explicit) {
+			explicit = filepath.Join(dir, explicit)
+		}
+		inspect(explicit)
+	} else {
+		// WalkDir does not follow symlinks. Four directory levels cover common
+		// .docker/development layouts without scanning dependency/build trees.
+		_ = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return nil // discovery is advisory, never a startup blocker
+			}
+			if entry.IsDir() {
+				if path == dir {
+					return nil
+				}
+				switch entry.Name() {
+				case ".git", "node_modules", ".piso", "vendor", ".tmp", ".tools", ".venv", "venv", "dist", "build":
+					return filepath.SkipDir
+				}
+				rel, err := filepath.Rel(dir, path)
+				if err != nil || strings.Count(rel, string(filepath.Separator)) >= 4 {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			name := entry.Name()
+			if name == ".env" || strings.HasPrefix(name, ".env.") || strings.HasSuffix(name, ".env") {
+				inspect(path)
+			}
+			return nil
+		})
 	}
 	return found == 7
 }
