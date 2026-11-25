@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"piso/gateway/internal/store"
 	"piso/gateway/internal/technocore"
 )
 
@@ -24,6 +25,8 @@ func (s *Server) secretSharingRoutes(mux *http.ServeMux) {
 			Worker    string   `json:"worker"`
 			WorkerIDs []string `json:"workerIds"`
 			SecretIDs []string `json:"secretIds"`
+			Workers   []string `json:"workers"`
+			Activate  bool     `json:"activate"`
 		}
 		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536))
 		d.DisallowUnknownFields()
@@ -53,8 +56,46 @@ func (s *Server) secretSharingRoutes(mux *http.ServeMux) {
 			worker, _ = s.Store.WorkerBySlug(in.Worker)
 			body["workerId"] = worker.PrincipalID
 		}
+		if in.Operation == "create" {
+			ids := []string{}
+			for _, slug := range in.Workers {
+				worker, ok := s.Store.WorkerBySlug(slug)
+				if !ok {
+					writeJSON(w, 404, map[string]string{"error": "register each selected worker before creating a group"})
+					return
+				}
+				if err := technocore.EnrollLocalWorker(s.Store, s.dataDir(), worker); err != nil {
+					writeJSON(w, 503, map[string]string{"error": err.Error()})
+					return
+				}
+				worker, _ = s.Store.WorkerBySlug(slug)
+				ids = append(ids, worker.PrincipalID)
+			}
+			body["workerIds"] = ids
+		}
 		if in.Operation == "convert" {
 			body["workerIds"] = in.WorkerIDs
+		}
+		// New group credentials are staged gateway-only. Publish while blocked,
+		// then assign authoritatively before permitting any worker access.
+		if in.Activate {
+			if in.Operation != "assign" || in.GroupID == "" || len(in.SecretIDs) != 1 {
+				writeJSON(w, 400, map[string]string{"error": "activation requires one secret and a group"})
+				return
+			}
+			rec, ok := s.Store.SecretByID(in.SecretIDs[0])
+			if !ok || (!rec.GatewayOnly && rec.GroupID != in.GroupID) {
+				writeJSON(w, 409, map[string]string{"error": "only a staged group credential can be activated"})
+				return
+			}
+			if len(store.CanonicalRuleHosts(rec.AllowedHosts)) == 0 {
+				writeJSON(w, 400, map[string]string{"error": "allowed hosts required for group access"})
+				return
+			}
+			if _, err := technocore.PublishPlaceholder(s.Store, s.dataDir(), rec.Placeholder, nil); err != nil {
+				writeJSON(w, 502, map[string]string{"error": err.Error()})
+				return
+			}
 		}
 		if in.Operation == "assign" || in.Operation == "convert" {
 			ids := []string{}
@@ -72,6 +113,28 @@ func (s *Server) secretSharingRoutes(mux *http.ServeMux) {
 		if err != nil {
 			writeJSON(w, 502, map[string]string{"error": err.Error()})
 			return
+		}
+		if in.Activate {
+			rec, _ := s.Store.SecretByID(in.SecretIDs[0])
+			if rec.GroupID != in.GroupID {
+				writeJSON(w, 409, map[string]string{"error": "group assignment was not confirmed; credential remains blocked"})
+				return
+			}
+			next := rec
+			next.GatewayOnly = false
+			next.Workers = nil
+			if err := s.Store.ReplaceSecretIfUnchanged(rec, next); err != nil {
+				writeJSON(w, 409, map[string]string{"error": err.Error()})
+				return
+			}
+			if _, err := technocore.PublishPlaceholder(s.Store, s.dataDir(), next.Placeholder, nil); err != nil {
+				writeJSON(w, 502, map[string]string{"error": err.Error()})
+				return
+			}
+			if _, err := s.seedSecretRules(r.Context(), next); err != nil {
+				writeJSON(w, 500, map[string]string{"error": err.Error()})
+				return
+			}
 		}
 		if in.Operation == "convert" {
 			if err := s.Store.CompleteGroupConversion(in.Worker); err != nil {

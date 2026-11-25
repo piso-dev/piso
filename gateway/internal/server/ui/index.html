@@ -562,7 +562,18 @@
       #secretWorkerFilter input { width: 250px; max-width: 100%; }
       #secretWorkerFilter input,
       #secretWorkerFilter button,
-      #secretWorkerFilter ~ .search input { height: 42px; }
+      body:has(#secretViews) .toolbar .search input { height: 42px; }
+      .secret-selection-empty { min-height: 320px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 32px; border: 1px dashed var(--line); }
+      .secret-selection-empty p { max-width: 52ch; }
+      #groupPick .subnav { margin: 14px 0; }
+      #groupList { max-height: 220px; overflow-y: auto; }
+      #groupList label { display: flex; flex-direction: row; align-items: center; gap: 10px; padding: 10px 0; }
+      #groupList input { width: auto; }
+      #groupPick input[type="search"] { margin-bottom: 12px; }
+      #groupCreate > label { display: block; margin-bottom: 12px; }
+      #groupCreate input[type="text"] { width: 100%; box-sizing: border-box; }
+      #groupCreate #workerSearch { margin-top: 12px; }
+      #groupCreate #workerList { margin-bottom: 14px; }
       #secretWorkerOptions { position: absolute; top: 100%; left: 0; right: 0; z-index: 10; }
       .toolbar .count {
         margin-left: auto;
@@ -1795,6 +1806,26 @@
         border-color: var(--blue);
         background: var(--blue);
         color: #fff;
+      }
+      /* Create-group picker: a fat radio per worker. Fills green when the
+         worker is selected; the legacy scope dialog keeps labelled buttons. */
+      #groupScope .worker-toggle {
+        width: 22px;
+        height: 22px;
+        min-width: 22px;
+        padding: 0;
+        box-sizing: border-box;
+        flex: none;
+        background: var(--inset);
+        font-size: 0;
+      }
+      #groupScope .worker-toggle.on {
+        background: var(--green);
+        color: transparent;
+      }
+      #groupScope .worker-toggle:focus-visible {
+        outline: 2px solid var(--blue);
+        outline-offset: 1px;
       }
       .suggestions {
         list-style: none;
@@ -5848,11 +5879,23 @@ function gitBindInputs() {
           await changed(["whitenoise"]);
         });
       }
-      function focusedSecretWorker() {
-        return new URLSearchParams(window.location.hash.split("?")[1] || "").get("worker") || "";
+      function secretView() {
+        const p = new URLSearchParams(window.location.hash.split("?")[1] || "");
+        const mode = p.get("mode") || (p.has("worker") ? "worker" : p.has("group") ? "group" : "all");
+        return {mode: ["worker", "group"].includes(mode) ? mode : "all", worker: p.get("worker") || "", group: p.get("group") || ""};
       }
-      function focusSecretWorker(slug) {
-        window.location.hash = "#/access/secrets" + (slug ? "?worker=" + encodeURIComponent(slug) : "");
+      function focusedSecretWorker() { return secretView().mode === "worker" ? secretView().worker : ""; }
+      function focusSecretScope(mode, id = "") {
+        const p = new URLSearchParams();
+        if (mode !== "all") p.set("mode", mode);
+        if (id && mode !== "all") p.set(mode, id);
+        window.location.hash = "#/access/secrets" + (p.size ? "?" + p : "");
+      }
+      function focusSecretWorker(slug) { focusSecretScope("worker", slug); }
+      function secretGroups() { return data.secretGroups?.groups || []; }
+      function workerSecretGroup(slug) {
+        const worker = list("workers").find(w => w.slug === slug);
+        return secretGroups().find(g => (g.members || []).some(m => worker?.principalId ? m.workerId === worker.principalId : false));
       }
       function secretWorkerChoices() {
         const workers = new Map();
@@ -5862,48 +5905,66 @@ function gitBindInputs() {
         }));
         return [...workers.values()].sort((a,b) => a.slug.localeCompare(b.slug));
       }
-      function mountSecretWorkerFilter(slug) {
+      function mountSecretFilters() {
         const toolbar = $("#search")?.closest(".toolbar");
         if (!toolbar) return;
-        if (!$("#secretWorkerFilter")) {
-          const box = document.createElement("div");
+        const state = secretView();
+        if (!$("#secretViews")) {
+          const tabs = document.createElement("div");
+          tabs.id = "secretViews";
+          tabs.className = "subnav";
+          tabs.setAttribute("aria-label", "Secret view");
+          tabs.innerHTML = [["all", "All secrets"], ["worker", "By worker"], ["group", "By group"]].map(([id,label]) => `<button type="button" data-action="secret-view" data-id="${id}">${label}</button>`).join("");
+          toolbar.before(tabs);
+        }
+        $("#secretViews").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.id === state.mode)));
+        let box = $("#secretWorkerFilter");
+        if (box?.dataset.mode !== state.mode) { box?.remove(); box = null; }
+        if (state.mode === "all") return;
+        const groupMode = state.mode === "group";
+        const choices = () => groupMode ? secretGroups().map(g => ({id:g.id, label:g.name + " (" + g.id + ")"})) : secretWorkerChoices().map(w => ({id:w.slug, label:w.slug}));
+        const selected = groupMode ? state.group : state.worker;
+        if (!box) {
+          box = document.createElement("div");
           box.id = "secretWorkerFilter";
-          box.innerHTML = `<div class="worker-combobox"><input id="secretWorkerInput" type="text" role="combobox" aria-label="Select worker" aria-autocomplete="list" aria-expanded="false" aria-controls="secretWorkerOptions" placeholder="Select worker…" autocomplete="off"><ul id="secretWorkerOptions" class="suggestions" role="listbox" hidden></ul></div>${button("Clear worker", "secret-worker-clear", "", "quiet")}`;
-          toolbar.insertBefore(box, toolbar.firstChild);
+          box.dataset.mode = state.mode;
+          box.innerHTML = `<div class="worker-combobox"><input id="secretWorkerInput" type="text" role="combobox" aria-label="Select ${state.mode}" aria-autocomplete="list" aria-expanded="false" aria-controls="secretWorkerOptions" placeholder="Select ${state.mode}…" autocomplete="off"><ul id="secretWorkerOptions" class="suggestions" role="listbox" hidden></ul></div>${button("Clear " + state.mode, "secret-scope-clear", "", "quiet")}`;
+          $("#search").closest("label").after(box);
           const input = $("#secretWorkerInput");
-          input.value = slug;
+          const pick = label => { const item = choices().find(c => c.label === label); if (item) focusSecretScope(state.mode, item.id); };
           const choose = () => {
             const value = input.value.trim();
-            const match = secretWorkerChoices().find(w => w.slug.toLowerCase() === value.toLowerCase());
-            input.setCustomValidity(value && !match && value !== focusedSecretWorker() ? "Select a worker from the suggestions." : "");
-            if (input.checkValidity()) focusSecretWorker(match?.slug || value);
-            else input.reportValidity();
+            const item = choices().find(c => c.label.toLowerCase() === value.toLowerCase());
+            input.setCustomValidity(value && !item ? "Select a " + state.mode + " from the suggestions." : "");
+            if (input.checkValidity()) focusSecretScope(state.mode, item?.id || ""); else input.reportValidity();
           };
-          attachSuggest(input, $("#secretWorkerOptions"), {
-            getItems: () => secretWorkerChoices().map(w => w.slug),
-            onPick: focusSecretWorker,
-          });
+          attachSuggest(input, $("#secretWorkerOptions"), {getItems: () => choices().map(c => c.label), onPick: pick});
           input.onfocus = () => input.dispatchEvent(new Event("input"));
-          input.oninput = () => { input.setCustomValidity(""); };
+          input.addEventListener("input", () => input.setCustomValidity(""));
           input.onchange = choose;
-          input.addEventListener("keydown", e => {
-            if (e.key === "Enter" && !e.defaultPrevented) { e.preventDefault(); choose(); }
-          });
+          input.addEventListener("keydown", e => { if (e.key === "Enter" && !e.defaultPrevented) { e.preventDefault(); choose(); } });
         }
-        if (document.activeElement !== $("#secretWorkerInput")) $("#secretWorkerInput").value = slug;
-        $("#secretWorkerFilter [data-action]").hidden = !slug;
+        if (document.activeElement !== $("#secretWorkerInput")) $("#secretWorkerInput").value = choices().find(c => c.id === selected)?.label || "";
+        $("#secretWorkerFilter [data-action]").disabled = !selected;
       }
       function renderSettings() {
         const [title, description, add, act] = intros[sub];
         const worker = sub === "secrets" ? focusedSecretWorker() : "";
-        if (sub === "secrets") mountSecretWorkerFilter(worker);
+        const scope = sub === "secrets" ? secretView() : {mode:"all"};
+        const group = scope.mode === "group" ? secretGroups().find(g => g.id === scope.group) : null;
+        const needsSelection = sub === "secrets" && ((scope.mode === "worker" && !worker) || (scope.mode === "group" && !group));
+        if (sub === "secrets") mountSecretFilters();
         let rows = list(sub);
         const actions = [
-          add ? button(add, worker ? "worker-secret-add" : act, worker, "primary") : "",
-          ...(sub === "secrets" ? [button("Secret group", "secret-groups", worker)] : []),
+          add ? `<button type="button" class="primary" data-action="${worker ? "worker-secret-add" : act}" data-id="${esc(worker)}" ${needsSelection ? "disabled" : ""}>${esc(add)}</button>` : "",
           ...(worker ? [button("Use existing secret", "worker-secret-grant", worker), button("Copy placeholder env", "worker-env-copy", worker)] : []),
         ].filter(Boolean);
         const intro = `<div class="section-intro"><div><h2>${title}</h2><p>${description}</p></div>${actions.length ? `<div class="intro-actions">${actions.join("")}</div>` : ""}</div>`;
+        if (needsSelection) {
+          count(0);
+          return replaceContent(intro + `<section class="secret-selection-empty"><h3>Select a ${scope.mode} to view secrets</h3><p>Choose a ${scope.mode} above to see its secrets and add a scoped credential.</p></section>`);
+        }
+        if (group) rows = rows.filter(r => r.groupId === group.id || (group.secretIds || []).includes(r.technocoreId));
         if (sub === "git") return renderGit(intro);
         if (sub === "aiBoost") return renderBoostReview(intro);
         if (sub === "telegram") return renderTelegram(intro);
@@ -5942,8 +6003,8 @@ function gitBindInputs() {
           const all = rows.filter(globalSecret).length;
           workerSummary = `<div class="notice" role="status"><strong>Configured environment for ${esc(worker)}</strong><p>Showing ${rows.length} secrets: ${rows.length - all} granted to this worker, ${all} available to all workers. Running processes are unchanged; reload the environment or recreate application containers.</p></div>` +
             environmentCollisions(worker).map(([key, secrets]) => `<p class="notice error" role="alert">Collision: ${esc(key)} belongs to ${esc(secrets.map(s => s.name).join(", "))}. Resolve it before relying on this environment.</p>`).join("");
-          if (data.secretGroups?.groupId) {
-            const group = (data.secretGroups.groups || []).find(g => g.id === data.secretGroups.groupId);
+          if (workerSecretGroup(worker)) {
+            const group = workerSecretGroup(worker);
             if (group) workerSummary += `<p class="notice">Secret group: ${esc(group.name)} — ${group.secretIds?.length || 0} shared secrets, ${group.members.length} members. ${button("Manage group", "secret-groups", worker, "small")}</p>`;
           }
         }
@@ -6179,8 +6240,13 @@ function gitBindInputs() {
       async function changed(keys) {
         await refresh([...new Set([...keys, ...(keys.includes("telegram") ? ["secrets"] : [])])]);
       }
-      function secretForm(id, workerSlug = "") {
+      function secretForm(id, workerSlug = "", groupId = "") {
         const fixedWorker = !id && workerSlug;
+        const groupScope = !id && !fixedWorker;
+        // Retain completed stages across retries; never recreate a credential
+        // after an assignment failure or an uncertain POST response.
+        let createdGroup = "", stagedSecret = "", stagedPlaceholder = "", stagedGroup = "";
+        const groupRequestId = taskUUID();
         const s = list("secrets").find((s) => s.id === id) || (workerSlug ? { workers: [workerSlug] } : { requireScope: true });
         formDialog(
           id ? "Edit secret" : "Add secret",
@@ -6211,11 +6277,11 @@ function gitBindInputs() {
                 full: true,
               },
             ) +
-            (fixedWorker ? "" : workerScopeField(s)),
+            (fixedWorker ? `<p class="field full">Access is scoped to worker <strong>${esc(workerSlug)}</strong>.</p>` : id && s.groupId ? `<p class="field full">Group access is preserved when editing this credential.</p>` : groupScope ? groupScopeField(groupId) : workerScopeField(s)),
           "Save secret",
           async (f) => {
             const body = {
-              ...f,
+              name: f.name, envKey: f.envKey, placeholder: f.placeholder, value: f.value,
               allowedHosts: f.allowedHosts
                 .split(",")
                 .map((h) => h.trim())
@@ -6224,15 +6290,31 @@ function gitBindInputs() {
             if (!id && !body.placeholder.startsWith("piso_"))
               throw new Error("The placeholder must begin with piso_.");
             const scope =
-              fixedWorker ? "some" : $("#workerScope .scope-option.active")?.dataset.scope;
+              fixedWorker ? "some" : id && s.groupId ? "preserve" : $(groupScope ? "#groupScope .scope-option.active" : "#workerScope .scope-option.active")?.dataset.scope;
             if (!scope) throw new Error("Choose worker access explicitly.");
-            body.gatewayOnly = scope === "none";
+            body.gatewayOnly = scope === "none" || scope === "group";
             const selected = [
               ...($("#workerList")?.querySelectorAll("button") || []),
             ]
               .filter((b) => b.dataset.on === "1")
               .map((b) => b.dataset.slug);
             body.workers = fixedWorker ? [fixedWorker] : scope === "some" ? selected : [];
+            if (scope === "group") {
+              if (!body.allowedHosts.length) throw new Error("List at least one allowed host for group access.");
+              const create = $("#groupCreate").hidden === false;
+              if (create) {
+                const name = $("#newGroupName").value.trim();
+                if (!name) throw new Error("Enter a name for the new group.");
+                if (!createdGroup) {
+                  const result = await api("secret-groups", "POST", {operation:"create", name, groupId:groupRequestId, workers:selected});
+                  createdGroup = result.createdGroupId;
+                  if (!createdGroup) throw new Error("Group creation was not confirmed. Retry to check the result.");
+                }
+              } else {
+                createdGroup = $("#groupList input:checked")?.value || "";
+                if (!createdGroup) throw new Error("Select a group before saving.");
+              }
+            }
             if (scope === "some" && body.workers.length === 0)
               throw new Error(
                 "Select at least one worker, or choose Gateway only.",
@@ -6241,13 +6323,26 @@ function gitBindInputs() {
               throw new Error(
                 "List at least one allowed host. An unbound secret can never be substituted; use * only for intentional global access.",
               );
+            if (scope === "preserve") { delete body.workers; delete body.gatewayOnly; }
             warnSecretCollisions({ ...s, ...body }, id);
             if (id) body.expectedRevision = s.scopeRevision;
-            await api(
-              "secrets" + (id ? "/" + enc(id) : ""),
-              id ? "PUT" : "POST",
-              body,
-            );
+            if (scope === "group") { body.workers = []; warnSecretCollisions({...body, gatewayOnly:false, groupId:createdGroup}, ""); }
+            if (stagedPlaceholder && scope !== "group") throw new Error("A group credential was already staged. Finish assigning it, or close this dialog and manage it from All secrets.");
+            if (!stagedSecret && stagedPlaceholder) {
+              // Recover a POST whose response was lost by its unique placeholder.
+              await refresh(["secrets"]);
+              stagedSecret = list("secrets").find(s => s.placeholder === stagedPlaceholder)?.id || "";
+              if (!stagedSecret) throw new Error("Could not confirm the staged credential. Check All secrets before trying again.");
+            }
+            if (!stagedSecret) {
+              if (scope === "group") { stagedPlaceholder = body.placeholder; stagedGroup = createdGroup; }
+              const result = await api("secrets" + (id ? "/" + enc(id) : ""), id ? "PUT" : "POST", body);
+              if (scope === "group") stagedSecret = result.secret.id;
+            }
+            if (scope === "group") {
+              if (stagedGroup !== createdGroup) throw new Error("This credential was staged for another group. Restore that group selection to retry.");
+              await api("secret-groups", "POST", {operation:"assign", groupId:createdGroup, secretIds:[stagedSecret], activate:true});
+            }
             await changed(["secrets", "rules", "requests", "provider"]);
             return "Secret saved. Running process environments are unchanged; reload the placeholder environment or recreate containers.";
           },
@@ -6265,7 +6360,37 @@ function gitBindInputs() {
                   .replace(/^_+|_+$/g, "");
           };
         }
-        if (!fixedWorker) workerScopeInit();
+        if (groupScope) groupScopeInit();
+        else if (!fixedWorker) workerScopeInit();
+      }
+      function groupScopeField(groupId) {
+        return `<div class="field full worker-scope" id="groupScope"><span>Worker access</span><div class="scope-group" role="group" aria-label="Worker access">${[["none","Gateway only"],["all","All current and future workers"],["group","Select group"]].map(([value,label]) => `<button type="button" class="scope-option${groupId && value === "group" ? " active" : ""}" data-scope="${value}" aria-pressed="${!!groupId && value === "group"}">${label}</button>`).join("")}</div>
+          <div id="groupPick" ${groupId ? "" : "hidden"}>
+            <div class="subnav" role="tablist" aria-label="Choose a secret group"><button type="button" id="groupSearchTab" role="tab" aria-selected="true" aria-pressed="true" aria-controls="groupSearch">Search for group</button><button type="button" id="groupCreateTab" role="tab" aria-selected="false" aria-pressed="false" aria-controls="groupCreate" tabindex="-1">Create group</button></div>
+            <div id="groupSearch" role="tabpanel" aria-labelledby="groupSearchTab"><input id="groupSearchInput" type="search" placeholder="Filter groups…" aria-label="Filter groups"><div id="groupList">${secretGroups().map(g => `<label><input type="radio" name="selectedGroup" value="${esc(g.id)}" ${g.id === groupId ? "checked" : ""}><span>${esc(g.name)}<small> ${g.members?.length || 0} workers</small></span></label>`).join("") || '<p class="muted">No groups yet. Use Create group to add one.</p>'}</div></div>
+            <div id="groupCreate" role="tabpanel" aria-labelledby="groupCreateTab" hidden><input id="newGroupName" type="text" maxlength="200" placeholder="Group name…" aria-label="Group name"><input id="workerSearch" type="search" placeholder="Filter workers…" aria-label="Filter workers"><div id="workerList">${list("workers").filter(w => w.slug).map(w => `<div class="worker-row"><span class="worker-name">${esc(w.name || w.slug)} <small>${esc(w.slug)}</small></span><button type="button" class="worker-toggle" data-slug="${esc(w.slug)}" data-on="0" aria-pressed="false" aria-label="Add ${esc(w.slug)} to group"></button></div>`).join("") || '<p class="muted">No registered workers yet. You can create an empty group.</p>'}</div><p class="muted">Selected workers join this group and leave any previous group. They receive access to its current and future secrets.</p></div>
+          </div><small id="groupScopeHint">${groupId ? "Group members receive this placeholder." : "Choose access explicitly before saving."}</small></div>`;
+      }
+      function groupScopeInit() {
+        const root = $("#groupScope");
+        root.querySelectorAll(".scope-option").forEach(b => b.onclick = () => {
+          root.querySelectorAll(".scope-option").forEach(option => { const on = option === b; option.classList.toggle("active", on); option.setAttribute("aria-pressed", String(on)); });
+          $("#groupPick").hidden = b.dataset.scope !== "group";
+          $("#groupScopeHint").textContent = {none:"Gateway only: workers cannot receive or use this secret.",all:"All current and future workers are granted access.",group:"Group members receive this placeholder."}[b.dataset.scope];
+        });
+        const tabs = [$("#groupSearchTab"), $("#groupCreateTab")];
+        const selectTab = tab => {
+          tabs.forEach(t => { const on = t === tab; t.setAttribute("aria-selected", String(on)); t.setAttribute("aria-pressed", String(on)); t.tabIndex = on ? 0 : -1; });
+          $("#groupSearch").hidden = tab === tabs[1];
+          $("#groupCreate").hidden = tab === tabs[0];
+        };
+        tabs.forEach(tab => {
+          tab.onclick = () => selectTab(tab);
+          tab.onkeydown = e => { if (["ArrowLeft","ArrowRight","Home","End"].includes(e.key)) { e.preventDefault(); const next = e.key === "Home" ? tabs[0] : e.key === "End" ? tabs[1] : tabs.find(t => t !== tab); selectTab(next); next.focus(); } };
+        });
+        $("#groupSearchInput").oninput = e => root.querySelectorAll("#groupList label").forEach(row => row.hidden = !row.textContent.toLowerCase().includes(e.target.value.trim().toLowerCase()));
+        $("#workerSearch").oninput = e => root.querySelectorAll(".worker-row").forEach(row => row.hidden = !row.textContent.toLowerCase().includes(e.target.value.trim().toLowerCase()));
+        root.querySelectorAll(".worker-toggle").forEach(b => b.onclick = () => { const on = b.dataset.on !== "1"; b.dataset.on = on ? "1" : "0"; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); b.textContent = ""; });
       }
       // Worker scope: three-way choice. "none" maps to the gateway-only
       // secret mode (env export AND proxy substitution are both denied);
@@ -6273,7 +6398,7 @@ function gitBindInputs() {
       const globalSecret = (s) => (!s.groupId && !s.workers?.length) || (s.workers || []).includes("*") || (s.workers || []).includes("");
       const secretVisible = (s, slug) => !s.scopeUnresolved && !s.gatewayOnly && !s.revoked && !!s.envKey && !!s.placeholder && /^[\p{L}_][\p{L}\p{N}_]*$/u.test(s.envKey) &&
         (globalSecret(s) || (s.workers || []).some(w => w.toLowerCase() === slug.toLowerCase()) ||
-          (data.secretGroups?.groups || []).some(g => g.id === data.secretGroups?.groupId && (g.secretIds || []).includes(s.technocoreId)));
+          (workerSecretGroup(slug)?.secretIds || []).includes(s.technocoreId));
       function environmentCollisions(slug, secrets = list("secrets")) {
         const keys = new Map();
         secrets.filter(s => secretVisible(s, slug)).forEach(s => {
@@ -6285,7 +6410,7 @@ function gitBindInputs() {
         if (candidate.gatewayOnly) return;
         const envKey = candidate.envKey || (candidate.name || "").toUpperCase().replace(/[^A-Z0-9_]/gu, "_").replace(/^_+|_+$/g, "").replace(/^(?=[0-9])/, "_");
         const clashes = list("secrets").filter(s => s.id !== excluding && !s.gatewayOnly && s.envKey === envKey &&
-          (globalSecret(s) || globalSecret(candidate) || s.workers.some(w => candidate.workers.some(c => c.toLowerCase() === w.toLowerCase()))));
+          (globalSecret(s) || globalSecret(candidate) || (candidate.groupId && s.groupId === candidate.groupId) || (s.workers || []).some(w => (candidate.workers || []).some(c => c.toLowerCase() === w.toLowerCase()))));
         if (clashes.length && !window.confirm(`Environment key ${envKey} also belongs to ${clashes.map(s => s.name).join(", ")} in an overlapping worker scope. The generated environment is ambiguous. Continue?`))
           throw new Error("Choose a different environment key or resolve the existing grant.");
       }
@@ -8062,7 +8187,8 @@ function gitBindInputs() {
           return;
         }
         if (name === "secret-groups") return secretGroupForm(id);
-        if (name === "secret-worker-clear") return focusSecretWorker("");
+        if (name === "secret-view") return focusSecretScope(id);
+        if (name === "secret-scope-clear") return focusSecretScope(secretView().mode);
         if (name === "worker-secrets-manage") { closeDialog(); return focusSecretWorker(id); }
         if (name === "worker-secrets") return workerSecrets(id);
         if (name === "worker-secret-add") return secretForm("", id);
@@ -8074,7 +8200,7 @@ function gitBindInputs() {
         }
         if (name === "secret-scope") return secretScopeForm(id);
         if (name === "secret-add" || name === "secret-edit")
-          return secretForm(id);
+          return secretForm(id, "", name === "secret-add" ? secretView().group : "");
         if (name === "boost-review-refresh") return loadBoostDrafts("");
         if (name === "boost-review-page") return loadBoostDrafts(id);
         if (name === "boost-preview") return boostPreview(id);
