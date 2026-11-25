@@ -23,30 +23,30 @@ import (
 
 // CurrentStateVersion is written into state.json. Bump when adding a
 // migration in applyMigrations.
-const CurrentStateVersion = 13
+const CurrentStateVersion = 14
 
 // State is the persisted configuration.
 type State struct {
-	GatewayID string `json:"gatewayId,omitempty"`
-	GatewayName string `json:"gatewayName,omitempty"`
-	GatewayNames map[string]string `json:"gatewayNames,omitempty"`
-	SecretGroups []model.SecretGroup `json:"secretGroups,omitempty"`
-	SecretGroupSkips map[string]bool `json:"secretGroupSkips,omitempty"`
-	Version         int                  `json:"version"`
-	Secrets         []SecretRec          `json:"secrets"`
-	Rules           []RuleRec            `json:"rules"`
-	Domains         []DomainRec          `json:"domains"`
-	Exceptions      []ExceptionRec       `json:"exceptions"`
-	Routes          []RouteRec           `json:"routes"`
-	RepoCreations   []RepoCreationRec    `json:"repoCreations,omitempty"`
-	IngressRequests []IngressRequestRec  `json:"ingressRequests,omitempty"`
-	Workers         []WorkerRec          `json:"workers,omitempty"`
+	GatewayID        string              `json:"gatewayId,omitempty"`
+	GatewayName      string              `json:"gatewayName,omitempty"`
+	GatewayNames     map[string]string   `json:"gatewayNames,omitempty"`
+	SecretGroups     []model.SecretGroup `json:"secretGroups,omitempty"`
+	SecretGroupSkips map[string]bool     `json:"secretGroupSkips,omitempty"`
+	Version          int                 `json:"version"`
+	Secrets          []SecretRec         `json:"secrets"`
+	Rules            []RuleRec           `json:"rules"`
+	Domains          []DomainRec         `json:"domains"`
+	Exceptions       []ExceptionRec      `json:"exceptions"`
+	Routes           []RouteRec          `json:"routes"`
+	RepoCreations    []RepoCreationRec   `json:"repoCreations,omitempty"`
+	IngressRequests  []IngressRequestRec `json:"ingressRequests,omitempty"`
+	Workers          []WorkerRec         `json:"workers,omitempty"`
 	// SecretLinks holds user-confirmed cross-gateway secret shares; see
 	// SecretLink. Synced copies never carry links: they are confirmed locally.
-	SecretLinks []SecretLink `json:"secretLinks,omitempty"`
-	Contexts    []WorkerCtx  `json:"contexts,omitempty"`
-	ModelCatalogs   []WorkerModelCatalog `json:"workerModelCatalogs,omitempty"`
-	McpServers      []McpServerRec       `json:"mcpServers,omitempty"`
+	SecretLinks   []SecretLink         `json:"secretLinks,omitempty"`
+	Contexts      []WorkerCtx          `json:"contexts,omitempty"`
+	ModelCatalogs []WorkerModelCatalog `json:"workerModelCatalogs,omitempty"`
+	McpServers    []McpServerRec       `json:"mcpServers,omitempty"`
 	// Telegram is the gateway's Telegram front door: which bot the allow-list
 	// belongs to, the update cursor, and the accounts allowed to talk to it.
 	Telegram   TelegramLink   `json:"telegram,omitempty"`
@@ -188,20 +188,23 @@ func (p *PiProviderRec) AllowedModelIDs() []string {
 
 // JSON-friendly records (this package owns persistence shape).
 type SecretRec struct {
- ScopeVersion int `json:"scopeVersion,omitempty"`
- ScopeUnresolved bool `json:"scopeUnresolved,omitempty"`
- GroupID string `json:"groupId,omitempty"`
-	Git          *gitaccess.Config `json:"git,omitempty"`
-	GatewayOnly  bool              `json:"gatewayOnly,omitempty"` // never substituted into worker traffic; still replicated to every enrolled gateway
-	ID           string            `json:"id"`
-	Name         string            `json:"name"`
-	Placeholder  string            `json:"placeholder"`
-	Value        string            `json:"value"`
-	Kind         string            `json:"kind,omitempty"` // opaque or provider-specific token
-	EnvKey       string            `json:"envKey,omitempty"`
-	AllowedHosts []string          `json:"allowedHosts,omitempty"`
-	Workers      []string          `json:"workers,omitempty"` // empty or "*" = all workers
-	CreatedAt    time.Time         `json:"createdAt"`
+	// ScopePending records an explicit local authorization awaiting publication.
+	// It is persisted independently of old publication stamps.
+	ScopePending    bool              `json:"scopePending,omitempty"`
+	ScopeVersion    int               `json:"scopeVersion,omitempty"`
+	ScopeUnresolved bool              `json:"scopeUnresolved,omitempty"`
+	GroupID         string            `json:"groupId,omitempty"`
+	Git             *gitaccess.Config `json:"git,omitempty"`
+	GatewayOnly     bool              `json:"gatewayOnly,omitempty"` // never substituted into worker traffic; still replicated to every enrolled gateway
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	Placeholder     string            `json:"placeholder"`
+	Value           string            `json:"value"`
+	Kind            string            `json:"kind,omitempty"` // opaque or provider-specific token
+	EnvKey          string            `json:"envKey,omitempty"`
+	AllowedHosts    []string          `json:"allowedHosts,omitempty"`
+	Workers         []string          `json:"workers,omitempty"` // empty or "*" = all workers
+	CreatedAt       time.Time         `json:"createdAt"`
 	// ContentVersion is the coordinator version this copy was synced at. 0
 	// means the secret has never been published, so it has no base to be
 	// stale against.
@@ -648,8 +651,10 @@ func (s *Store) AddSecret(rec SecretRec) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec.Workers = s.qualifyWorkersLocked(rec.Workers)
- if rec.ScopeVersion == 0 { rec.ScopeVersion = 1 }
- rec.GroupID = s.secretGroupForResourceLocked(rec.TechnocoreID)
+	if rec.ScopeVersion == 0 {
+		rec.ScopeVersion = 1
+	}
+	rec.GroupID = s.secretGroupForResourceLocked(rec.TechnocoreID)
 	s.state.Secrets = append(s.state.Secrets, rec)
 	if err := s.save(); err != nil {
 		return err
@@ -1017,7 +1022,7 @@ func (s *Store) ReplaceSecret(rec SecretRec) error {
 			continue
 		}
 		rec.Workers = s.qualifyWorkersLocked(rec.Workers)
- rec.GroupID = s.secretGroupForResourceLocked(rec.TechnocoreID)
+		rec.GroupID = s.secretGroupForResourceLocked(rec.TechnocoreID)
 		s.state.Secrets[i] = rec
 		if err := s.save(); err != nil {
 			return err

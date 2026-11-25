@@ -18,7 +18,7 @@ var ErrSecretNotFound = errors.New("secret not found")
 func SecretScopeRevision(rec SecretRec) string {
 	b, _ := json.Marshal(struct {
 		Workers     []string
-  Unresolved bool
+		Unresolved  bool
 		GatewayOnly bool
 		Hosts       []string
 		EnvKey      string
@@ -67,7 +67,8 @@ func (s *Store) UpdateSecretScope(id, expected, mode string, workers []string) (
 		}
 		rec := current
 		rec.GatewayOnly = mode == "gateway"
- rec.ScopeVersion, rec.ScopeUnresolved = 1, false
+		rec.ScopeVersion, rec.ScopeUnresolved = 1, false
+		rec.ScopePending = true
 		rec.Workers = s.qualifyWorkersLocked(normalized)
 		oldRules := append([]RuleRec(nil), s.state.Rules...)
 		s.state.Secrets[i] = rec
@@ -112,7 +113,7 @@ func (s *Store) ReplaceSecretIfUnchanged(before, rec SecretRec) error {
 			return ErrSecretConflict
 		}
 		rec.Workers = s.qualifyWorkersLocked(rec.Workers)
- rec.GroupID = s.secretGroupForResourceLocked(rec.TechnocoreID)
+		rec.GroupID = s.secretGroupForResourceLocked(rec.TechnocoreID)
 		oldRules := append([]RuleRec(nil), s.state.Rules...)
 		s.state.Secrets[i] = rec
 		s.syncRulesForSecretLocked(rec)

@@ -170,16 +170,31 @@ func applyMigrations(st *State) bool {
 		changed = true
 	}
 	if st.Version < 13 {
-  for i := range st.Secrets {
-   rec := &st.Secrets[i]
-   rec.ScopeVersion = 1
-   // Old replicated scopes may have lost restrictions. Never infer their
-   // ownership or global intent from labels or envelope recipients.
-   if rec.TechnocoreID != "" { rec.ScopeUnresolved = true }
-  }
-  st.Version = 13
-  changed = true
- }
+		for i := range st.Secrets {
+			rec := &st.Secrets[i]
+			rec.ScopeVersion = 1
+			// Old replicated scopes may have lost restrictions. Never infer their
+			// ownership or global intent from labels or envelope recipients.
+			if rec.TechnocoreID != "" {
+				rec.ScopeUnresolved = true
+			}
+		}
+		st.Version = 13
+		changed = true
+	}
+	// v13→v14: retain confirmed scope edits even when older publication stamps
+	// are absent. Never resolve quarantined credentials or infer ownership.
+	if st.Version < 14 {
+		for i := range st.Secrets {
+			rec := &st.Secrets[i]
+			if !rec.Revoked && !rec.ScopeUnresolved && rec.ScopeVersion == 1 && rec.TechnocoreID != "" &&
+				(rec.PublishedScopeRev == "" || rec.PublishedScopeRev != SecretScopeRevision(*rec)) {
+				rec.ScopePending = true
+			}
+		}
+		st.Version = 14
+		changed = true
+	}
 	return changed
 }
 

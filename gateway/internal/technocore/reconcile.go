@@ -1,6 +1,7 @@
 package technocore
 
 import (
+	"errors"
 	"log"
 	"math/rand"
 	"os"
@@ -111,14 +112,17 @@ func (r *Reconciler) once() error {
 	if err := syncAssignedWorkers(r.st, id); err != nil {
 		return err
 	}
-	if _, err := SecretGroups(r.st, r.dataDir, nil); err != nil { return err }
+	// Group snapshot failure must not prevent independent private grants or
+	// provider configuration from recovering. Retain the cached snapshot and
+	// report the failure after attempting the remaining reconciliation steps.
+	_, groupErr := SecretGroups(r.st, r.dataDir, nil)
 	if err := publishAllSecrets(r.st, r.dataDir); err != nil {
 		return err
 	}
 	if err := syncPiProvider(r.st, r.dataDir, id); err != nil {
 		return err
 	}
-	return localErr
+	return errors.Join(localErr, groupErr)
 }
 
 func growBackoff(current time.Duration) time.Duration {

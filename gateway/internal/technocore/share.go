@@ -293,14 +293,14 @@ func publishAllSecrets(st *store.Store, dataDir string) error {
 		// neither plaintext nor env key: without a revision stamp they would
 		// never republish and peers would keep stale restrictions.
 		scopeRev := store.SecretScopeRevision(store.SecretRec{Workers: rec.Workers, GatewayOnly: rec.GatewayOnly, AllowedHosts: rec.AllowedHosts, EnvKey: rec.EnvKey})
-		if rec.TechnocoreID != "" && rec.PublishedHash == hash && sameRecipients(rec.PublishedRecipients, recipients) && !renamed && rec.PublishedScopeRev == scopeRev {
+		if rec.TechnocoreID != "" && rec.PublishedHash == hash && sameRecipients(rec.PublishedRecipients, recipients) && !renamed && rec.PublishedScopeRev == scopeRev && !rec.ScopePending {
 			continue
 		}
 		method := http.MethodPost
 		url := strings.TrimRight(id.ServerURL, "/") + "/api/v1/secrets"
 		// A stamped row whose plaintext or env_key changed must update that
 		// resource. POST would 409 on the same placeholder and stall reconcile.
-		if rec.TechnocoreID != "" && rec.PublishedHash != "" && (rec.PublishedHash != hash || renamed || rec.PublishedScopeRev != scopeRev) {
+		if rec.TechnocoreID != "" && (rec.ScopePending || (rec.PublishedHash != "" && (rec.PublishedHash != hash || renamed || rec.PublishedScopeRev != scopeRev))) {
 			method = http.MethodPut
 			url += "/" + rec.TechnocoreID
 		}
@@ -421,8 +421,8 @@ func baseShareBody(in ShareInput, hash, nonce, ct []byte, wraps []map[string]str
 			// same workers: local slugs or gateway-qualified references. An
 			// absent key (older writer) means "no scope information"; a peer
 			// must not erase a restriction it already holds.
-			"workers": in.Workers,
- "scopeVersion": 1,
+			"workers":      in.Workers,
+			"scopeVersion": 1,
 		},
 		"wraps": wraps,
 	}
@@ -516,6 +516,10 @@ func stampAfterShare(st *store.Store, in ShareInput, out map[string]any, recipie
 	// change from republishing forever, and makes a later local scope edit
 	// look stale so the next pass pushes it.
 	rec.PublishedScopeRev = store.SecretScopeRevision(store.SecretRec{Workers: in.Workers, GatewayOnly: in.GatewayOnly, AllowedHosts: in.AllowedHosts, EnvKey: in.EnvKey})
+	// Do not acknowledge an access edit made while publication was in flight.
+	if store.SecretScopeRevision(rec) == rec.PublishedScopeRev {
+		rec.ScopePending = false
+	}
 	rec.Revoked = false
 	if v, ok := out["content_version"].(float64); ok {
 		rec.ContentVersion = int(v)

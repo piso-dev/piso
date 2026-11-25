@@ -5967,7 +5967,7 @@ function gitBindInputs() {
             if (sub === "secrets") {
               title = worker ? r.envKey : r.name;
               description = worker ? r.name : r.envKey;
-              status = badge(worker ? (globalSecret(r) ? "All current and future workers" : "This worker") : "Vault");
+              status = r.scopeUnresolved ? badge("Legacy scope needs confirmation", "warn") : badge(worker ? (globalSecret(r) ? "All current and future workers" : "This worker") : "Vault");
               body = facts([
                 ["ID", r.id],
                 ["Environment key", r.envKey],
@@ -5978,7 +5978,7 @@ function gitBindInputs() {
                     ? r.allowedHosts
                     : "No host rules listed",
                 ],
-                ["Granted to", r.gatewayOnly ? "Gateway only" : globalSecret(r) ? "All current and future workers" : r.workers],
+                ["Granted to", r.scopeUnresolved ? "Blocked until scope is confirmed" : r.gatewayOnly ? "Gateway only" : globalSecret(r) ? "All current and future workers" : r.workers],
               ]);
               actions =
                 button("Edit credential", "secret-edit", r.id, "small") +
@@ -5986,7 +5986,7 @@ function gitBindInputs() {
                   ? globalSecret(r)
                     ? button("Manage global access", "secret-scope", r.id, "small")
                     : button("Remove access", "worker-secret-remove", JSON.stringify([worker, r.id]), "small danger")
-                  : button("Manage access", "secret-scope", r.id, "small") +
+                  : button(r.scopeUnresolved ? "Confirm legacy scope" : "Manage access", "secret-scope", r.id, "small") +
                     button("Delete credential", "delete-secrets", r.id, "small danger"));
             }
             if (sub === "mcp") {
@@ -6270,10 +6270,10 @@ function gitBindInputs() {
       // Worker scope: three-way choice. "none" maps to the gateway-only
       // secret mode (env export AND proxy substitution are both denied);
       // "all" is the legacy empty-list; "some" shows the worker picker.
-      const globalSecret = (s) => !s.workers?.length || s.workers.includes("*") || s.workers.includes("");
-      const secretVisible = (s, slug) => !s.gatewayOnly && !s.revoked && !!s.envKey && !!s.placeholder && /^[\p{L}_][\p{L}\p{N}_]*$/u.test(s.envKey) &&
-        (globalSecret(s) || s.workers.some(w => w.toLowerCase() === slug.toLowerCase()) ||
-          (data.secretGroups?.groups || []).some(g => g.id === data.secretGroups?.groupId && (g.secretIds || []).includes(s.id)));
+      const globalSecret = (s) => (!s.groupId && !s.workers?.length) || (s.workers || []).includes("*") || (s.workers || []).includes("");
+      const secretVisible = (s, slug) => !s.scopeUnresolved && !s.gatewayOnly && !s.revoked && !!s.envKey && !!s.placeholder && /^[\p{L}_][\p{L}\p{N}_]*$/u.test(s.envKey) &&
+        (globalSecret(s) || (s.workers || []).some(w => w.toLowerCase() === slug.toLowerCase()) ||
+          (data.secretGroups?.groups || []).some(g => g.id === data.secretGroups?.groupId && (g.secretIds || []).includes(s.technocoreId)));
       function environmentCollisions(slug, secrets = list("secrets")) {
         const keys = new Map();
         secrets.filter(s => secretVisible(s, slug)).forEach(s => {
@@ -6368,13 +6368,13 @@ function gitBindInputs() {
       function secretScopeForm(id) {
         const s = list("secrets").find(s => s.id === id);
         if (!s) throw new Error("Refresh the vault and try again.");
-        formDialog("Manage access", "Changes grants only. Credential, variable, placeholder and destinations stay unchanged. Saved offline-worker grants are retained.", workerScopeField(s), "Save access", async () => {
+        formDialog(s.scopeUnresolved ? "Confirm legacy scope" : "Manage access", s.scopeUnresolved ? "This credential was blocked during the secret-sharing upgrade because its old scope could not be trusted. Choose access explicitly. Confirmation is saved durably; credential values and destinations stay unchanged." : "Changes grants only. Credential, variable, placeholder and destinations stay unchanged. Saved offline-worker grants are retained.", workerScopeField({...s, requireScope: s.scopeUnresolved}), "Save access", async () => {
           const choice = $("#workerScope .active")?.dataset.scope;
           const workers = [...$("#workerList")?.querySelectorAll('[data-on="1"]') || []].map(b => b.dataset.slug);
           if (choice === "some" && !workers.length) throw new Error("Select at least one worker or choose Gateway only.");
           const mode = {none:"gateway", some:"selected", all:"all"}[choice];
           if (!mode) throw new Error("Choose access explicitly.");
-          const candidate = {...s, gatewayOnly: mode === "gateway", workers: mode === "selected" ? workers : []};
+          const candidate = {...s, scopeUnresolved: false, gatewayOnly: mode === "gateway", workers: mode === "selected" ? workers : []};
           if (mode === "gateway" && !s.gatewayOnly && !window.confirm("Switch to Gateway only? Every worker grant will be removed; the credential is retained.")) throw new Error("Access unchanged.");
           warnSecretCollisions(candidate, s.id);
           await updateSecretScope(s, mode, candidate.workers);
@@ -6383,8 +6383,8 @@ function gitBindInputs() {
         workerScopeInit();
       }
       function grantSecretForm(slug) {
-        const available = list("secrets").filter(s => !secretVisible(s, slug) && s.allowedHosts?.length && s.envKey && s.placeholder);
-        if (!available.length) return mountDialog("Use existing secret", "<p>No eligible credentials to grant. Configure a credential with allowed destinations in the vault first.</p>" + button("Close", "close"));
+        const available = list("secrets").filter(s => !s.scopeUnresolved && !secretVisible(s, slug) && s.allowedHosts?.length && s.envKey && s.placeholder);
+        if (!available.length) return mountDialog("Use existing secret", "<p>No eligible credentials to grant. Configure allowed destinations or use Confirm legacy scope in Access → Secrets first.</p>" + button("Close", "close"));
         formDialog("Use existing secret", `Grant ${slug} access without changing the credential or destinations.`,
           `<label class="field full"><span>Credential</span><select name="secretID" required>${available.map(s => `<option value="${esc(s.id)}">${esc(s.name)} (${esc(s.envKey)})</option>`).join("")}</select></label>`, "Grant access", async f => {
             const s = available.find(s => s.id === f.secretID);
