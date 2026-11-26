@@ -45,11 +45,11 @@ func LocalRules(destinations, inbound, gateway string, lookup func(string) ([]ne
 		}
 		ips, err := lookup(host)
 		if err != nil || len(ips) == 0 {
-			return nil, fmt.Errorf("cannot resolve local destination")
+			return nil, fmt.Errorf("cannot resolve local destination %q", host)
 		}
 		for _, ip := range ips {
 			if ip.To4() == nil || !ip.IsPrivate() {
-				return nil, fmt.Errorf("local destination must resolve only to private IPv4 addresses")
+				return nil, fmt.Errorf("local destination %q must resolve only to private IPv4 addresses, got %s", host, ip)
 			}
 			for _, g := range gatewayIPs {
 				if ip.Equal(g) {
