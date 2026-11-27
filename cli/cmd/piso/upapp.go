@@ -61,7 +61,8 @@ func printAppEnv(w io.Writer, slug string) error {
 		fmt.Fprintf(w, "%s='%s'\n", v[0], strings.ReplaceAll(v[1], "'", "\\'"))
 	}
 	fmt.Fprint(w, "\n")
-	fmt.Fprintln(w, "Use image: piso-egress:dev in Compose. Grant credentials to this application in Access > Secrets.")
+	fmt.Fprintln(w, "Use image: git.armortron9000.com/piso-dev/piso-egress:master in Compose")
+	fmt.Fprintln(w, "(override PISO_EGRESS_IMAGE to pin a sha or use a local build). Grant credentials to this application in Access > Secrets.")
 	fmt.Fprintln(w, "Set `dns: [172.30.98.10]` and `PISO_EGRESS_DNS: 172.30.98.10` on the egress service (the gateway's pinned piso_dns address) so external names resolve through the gateway.")
 	fmt.Fprintln(w, "\nNext, configure your development Compose services to use piso egress.")
 	fmt.Fprintln(w, "Sample prompt for your coding agent:")

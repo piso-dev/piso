@@ -1,8 +1,10 @@
 # Development only. Requires existing piso_vpc + piso_dns and a running piso gateway.
 # No application proxy variables; only HTTPS port 443 is supported by this PoC.
 #
-# The piso-egress image must already exist locally (tag: piso-egress:dev);
-# Compose uses it with pull_policy: never and neither builds nor pulls it.
+# The piso-egress image comes from the built-in registry, published on every
+# push to master as git.armortron9000.com/piso-dev/piso-egress:master. Pulling
+# it needs `docker login git.armortron9000.com` (private registry); override
+# PISO_EGRESS_IMAGE to pin a sha or to use a local build.
 # Set PISO_CA_FILE to the absolute path of the gateway's public CA certificate.
 #
 # Local network access uses explicit, validated allowances:
@@ -13,8 +15,7 @@
 # `piso up` wrote under $PISO_DATA/applications/<slug>/token (0600, host-only).
 services:
   egress:
-    image: piso-egress:dev
-    pull_policy: never
+    image: ${PISO_EGRESS_IMAGE:-git.armortron9000.com/piso-dev/piso-egress:master}
     cap_drop: [ALL]
     cap_add: [NET_ADMIN, SETUID, SETGID, SETPCAP, CHOWN]
     security_opt: ["no-new-privileges:true"]
