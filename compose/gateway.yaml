@@ -91,6 +91,18 @@ services:
       # you publish the control port directly instead of through a proxy).
       PISO_DASHBOARD_AUTH: ${PISO_DASHBOARD_AUTH:-}
       PISO_DASHBOARD_HOST: ${PISO_DASHBOARD_HOST:-}
+    # Upstream resolvers for the gateway's own lookups. The gateway resolves
+    # every origin it proxies — workers hand it hostnames instead of resolving
+    # them — so it needs a working resolver. Docker's embedded resolver
+    # otherwise forwards to the host's DNS, which on some hosts (notably
+    # Docker Desktop) is wrong or split-horizon and answers NXDOMAIN for
+    # public names, breaking all egress. Override these for a site resolver.
+    # Docker still keeps 127.0.0.11 in the container, so compose-name
+    # resolution is unaffected — only external forwarding changes. Recreate
+    # the gateway after changing them.
+    dns:
+      - ${PISO_GATEWAY_DNS:-1.1.1.1}
+      - ${PISO_GATEWAY_DNS_ALT:-8.8.8.8}
     networks:
       vpc:
       # DNS hop for egress sidecars. Its own network, never piso_vpc: an
@@ -100,7 +112,7 @@ services:
       # `up` and cannot while workers and application containers hold it.
       # Changing this address means updating every application Compose's
       # `dns:` list (see compose/examples/transparent-egress.yaml).
-      dns:
+      piso_dns:
         ipv4_address: ${PISO_DNS_IP:-172.30.98.10}
       egress:
       # Optional: shared bridge with the coordinator's Caddy. Created by
@@ -217,7 +229,7 @@ networks:
   # definition to drift from, so a first `up` cannot force a recreate of a
   # network that workers hold). internal: true so an egress sidecar that
   # joins it gains no NAT path — it reaches only the gateway on this bridge.
-  dns:
+  piso_dns:
     name: piso_dns
     driver: bridge
     internal: true
