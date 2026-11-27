@@ -92,12 +92,16 @@ services:
       PISO_DASHBOARD_AUTH: ${PISO_DASHBOARD_AUTH:-}
       PISO_DASHBOARD_HOST: ${PISO_DASHBOARD_HOST:-}
     networks:
-      # Pinned so an egress service's `dns:` (which takes an IP, not a
-      # hostname) survives gateway restarts and `piso up` recreating a
-      # leaky piso_vpc. Requires the vpc subnet pin below; changing either
-      # means updating every application Compose's `dns:` list.
       vpc:
-        ipv4_address: 172.30.0.10
+      # DNS hop for egress sidecars. Its own network, never piso_vpc: an
+      # egress service's `dns:` takes an IP, not a hostname, so the gateway
+      # needs a pinned address — and pinning it on the shared piso_vpc would
+      # change that network's definition, which Compose recreates on the next
+      # `up` and cannot while workers and application containers hold it.
+      # Changing this address means updating every application Compose's
+      # `dns:` list (see compose/examples/transparent-egress.yaml).
+      dns:
+        ipv4_address: ${PISO_DNS_IP:-172.30.98.10}
       egress:
       # Optional: shared bridge with the coordinator's Caddy. Created by
       # `docker network create piso_public`; only its Caddy and this gateway
@@ -209,13 +213,18 @@ networks:
     enable_ipv6: false
     driver_opts:
       com.docker.network.bridge.enable_ip_masquerade: "false"
-    # Subnet pinned so the gateway's static address (172.30.0.10) and the
-    # application `dns:` entries that target it cannot drift. `piso up`
-    # tears down and recreates a leaky piso_vpc; with the pin here the
-    # recreation is identical.
+  # Dedicated DNS hop, created fresh (unlike piso_vpc it has no prior
+  # definition to drift from, so a first `up` cannot force a recreate of a
+  # network that workers hold). internal: true so an egress sidecar that
+  # joins it gains no NAT path — it reaches only the gateway on this bridge.
+  dns:
+    name: piso_dns
+    driver: bridge
+    internal: true
+    enable_ipv6: false
     ipam:
       config:
-        - subnet: 172.30.0.0/24
+        - subnet: ${PISO_DNS_SUBNET:-172.30.98.0/24}
   whitenoise-egress:
     # Connector relay access is separate from worker, gateway and public bridges.
     name: piso_whitenoise_egress

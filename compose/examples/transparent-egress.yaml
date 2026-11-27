@@ -1,4 +1,4 @@
-# Development only. Requires existing piso_vpc and a running piso gateway.
+# Development only. Requires existing piso_vpc + piso_dns and a running piso gateway.
 # No application proxy variables; only HTTPS port 443 is supported by this PoC.
 #
 # The piso-egress image must already exist locally (tag: piso-egress:dev);
@@ -25,10 +25,12 @@ services:
     # everything else to the gateway, which answers allowed names with a
     # placeholder this namespace redirects back into the adapter (the adapter
     # CONNECTs by SNI, so the gateway resolves the real destination). The
-    # address is pinned in compose/gateway.yaml (piso_vpc subnet).
-    dns: [172.30.0.10]
+    # address is the gateway's pinned piso_dns address (compose/gateway.yaml);
+    # it must match PISO_EGRESS_DNS below, which opens the firewall for it.
+    dns: ["${PISO_DNS_IP:-172.30.98.10}"]
     environment:
       PISO_EGRESS_GATEWAY: ${PISO_EGRESS_GATEWAY:-gateway:8080}
+      PISO_EGRESS_DNS: ${PISO_DNS_IP:-172.30.98.10}
       PISO_EGRESS_LOCAL_TCP: ${PISO_EGRESS_LOCAL_TCP:-}
       PISO_EGRESS_INBOUND_TCP: ${PISO_EGRESS_INBOUND_TCP:-}
       PISO_EGRESS_TOKEN_FILE: ${PISO_EGRESS_TOKEN_FILE:?application token from piso up}
@@ -36,7 +38,9 @@ services:
     read_only: true
     volumes:
       - ${PISO_EGRESS_TOKEN_FILE:?application token from piso up}:/run/host-token:ro
-    networks: [piso]
+    # piso_dns carries only the DNS hop; the proxy and local allowances stay
+    # on piso_vpc. A second network, never the shared piso_vpc itself.
+    networks: [piso, piso_dns]
     healthcheck:
       test: [CMD-SHELL, "test -f /run/piso-egress/ready"]
       interval: 1s
@@ -63,3 +67,6 @@ networks:
   piso:
     external: true
     name: piso_vpc
+  piso_dns:
+    external: true
+    name: piso_dns

@@ -17,6 +17,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"strings"
 	"time"
@@ -56,6 +57,7 @@ func (s *Server) Serve(addr string) error {
 		return fmt.Errorf("listen tcp: %w", err)
 	}
 	defer tcp.Close()
+	log.Printf("dns listening on %s (udp+tcp)", addr)
 	errc := make(chan error, 2)
 	go func() { errc <- s.serveUDP(udp) }()
 	go func() { errc <- s.serveTCP(tcp) }()

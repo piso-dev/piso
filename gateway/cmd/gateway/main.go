@@ -85,7 +85,7 @@ func main() {
 		workerAddr     = flag.String("worker-listen", envOr("PISO_WORKER_LISTEN", ":8083"), "worker API listen addr (vpc only)")
 		publicAddr     = flag.String("public-listen", envOr("PISO_PUBLIC_LISTEN", ":8443"), "TLS mux for remote workers (CONNECT + worker API)")
 		ingressAddr    = flag.String("ingress-listen", envOr("PISO_INGRESS_LISTEN", ":8082"), "ingress reverse proxy listen addr")
-		dnsAddr        = flag.String("dns-listen", envOr("PISO_DNS_LISTEN", ":53"), "application DNS resolver listen addr (vpc only)")
+		dnsAddr        = flag.String("dns-listen", envOr("PISO_DNS_LISTEN", ":53"), "application DNS resolver listen addr (piso_dns / internal networks only)")
 		maxLog         = flag.Int("max-log", 5000, "max in-memory log records")
 	)
 	flag.Parse()
@@ -166,11 +166,16 @@ func main() {
 		}
 		return false
 	}
-	log.Printf("dns listening on %s", *dnsAddr)
 	go func() {
 		if err := (&dnsserver.Server{Blocked: dnsBlocked}).Serve(*dnsAddr); err != nil {
-			log.Fatalf("dns server: %v", err)
+			// Degrade, never exit: a DNS bind failure must not take the control
+			// plane and egress proxy down with it. Applications then fall back
+			// to losing external lookups, which is visible on the dashboard,
+			// instead of the whole gateway dying on the other listeners' behalf.
+			log.Printf("dns server unavailable (%s): %v", *dnsAddr, err)
+			return
 		}
+		log.Printf("dns server stopped on %s", *dnsAddr)
 	}()
 	id, _ := tc.Load(tc.Path(srv.DataDir))
 	if id.PlacementOrLocal() == tc.PlacementStandalone {
