@@ -59,6 +59,12 @@ services:
       PISO_WORKER_LISTEN: :8083
       PISO_PUBLIC_LISTEN: :8443
       PISO_INGRESS_LISTEN: :8082
+      # Application DNS for egress sidecars: an egress service's `dns:`
+      # points here (see compose/examples/transparent-egress.yaml) because
+      # the sidecar namespace allows no other upstream. Allowed names answer
+      # with a redirect placeholder; refusals are fail-fast UX, not
+      # enforcement — the CONNECT path still decides every request.
+      PISO_DNS_LISTEN: :53
       # The public WEB port (same listener as the control plane — WebHandler
       # dispatches dashboard vs ingress by Host on one port), advertised on
       # /api/v1/health so URL generators are portless. Defaults to the control
@@ -86,12 +92,17 @@ services:
       PISO_DASHBOARD_AUTH: ${PISO_DASHBOARD_AUTH:-}
       PISO_DASHBOARD_HOST: ${PISO_DASHBOARD_HOST:-}
     networks:
-      - vpc
-      - egress
+      # Pinned so an egress service's `dns:` (which takes an IP, not a
+      # hostname) survives gateway restarts and `piso up` recreating a
+      # leaky piso_vpc. Requires the vpc subnet pin below; changing either
+      # means updating every application Compose's `dns:` list.
+      vpc:
+        ipv4_address: 172.30.0.10
+      egress:
       # Optional: shared bridge with the coordinator's Caddy. Created by
       # `docker network create piso_public`; only its Caddy and this gateway
       # join it, so the gateway stays unreachable from the worker bridge.
-      - public
+      public:
 
   # Trusted companion, never a worker. All gateway placements declare it, but
   # `piso up` does not start it: White Noise is not used on a local machine, and
@@ -198,6 +209,13 @@ networks:
     enable_ipv6: false
     driver_opts:
       com.docker.network.bridge.enable_ip_masquerade: "false"
+    # Subnet pinned so the gateway's static address (172.30.0.10) and the
+    # application `dns:` entries that target it cannot drift. `piso up`
+    # tears down and recreates a leaky piso_vpc; with the pin here the
+    # recreation is identical.
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
   whitenoise-egress:
     # Connector relay access is separate from worker, gateway and public bridges.
     name: piso_whitenoise_egress

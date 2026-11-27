@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"piso/gateway/internal/model"
@@ -88,6 +89,19 @@ func (s *Store) secretGroupForResourceLocked(resource string) string {
 	}
 	return ""
 }
+
+// applyGroupMembershipLocked derives a secret's group from the synced snapshot.
+// A credential that belongs to a group is shared with that group's members, so
+// a stale gateway-only flag or private worker list left by an interrupted
+// stage-then-activate must not keep it hidden from the members the coordinator
+// already granted. The invariant is enforced everywhere GroupID is derived.
+func (s *Store) applyGroupMembershipLocked(rec *SecretRec) {
+	rec.GroupID = s.secretGroupForResourceLocked(rec.TechnocoreID)
+	if rec.GroupID != "" {
+		rec.GatewayOnly = false
+		rec.Workers = nil
+	}
+}
 func (s *Store) secretAccessRefsLocked(slug string) []model.WorkerRef {
 	refs := []model.WorkerRef{}
 	if s.state.GatewayID != "" {
@@ -101,7 +115,71 @@ func (s *Store) SecretAccessRefs(slug string) []model.WorkerRef {
 	return s.secretAccessRefsLocked(slug)
 }
 func (s *Store) secretVisibleLocked(rec SecretRec, slug string) bool {
-	return secretMatchesWorker(rec, slug, s.secretAccessRefsLocked(slug), s.workerGroupLocked(slug))
+	return secretWorkerRank(rec, s.accessLocked(slug)) != secretRankInvisible
+}
+
+// Access is the identity set a caller's grants resolve against. A local worker
+// is a single identity; an application sidecar unions its project worker's, so
+// the app has the same access as the worker it belongs to. It is the one
+// source used by the env renderer, capabilities and proxy substitution.
+type Access struct {
+	Workers []string
+	Groups  []string
+	Refs    []model.WorkerRef
+}
+
+// AccessFor resolves slug's access identities.
+func (s *Store) AccessFor(slug string) Access {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.accessLocked(slug)
+}
+
+func (s *Store) accessLocked(slug string) Access {
+	acc := Access{
+		Workers: []string{slug},
+		Refs:    append([]model.WorkerRef(nil), s.secretAccessRefsLocked(slug)...),
+	}
+	if g := s.workerGroupLocked(slug); g != "" {
+		acc.Groups = append(acc.Groups, g)
+	}
+	// An application sidecar shares the project worker's grants: same direct
+	// grants, same group, same confirmed refs.
+	if owner := s.appOwnerLocked(slug); owner != "" && owner != slug {
+		acc.Workers = append(acc.Workers, owner)
+		if g := s.workerGroupLocked(owner); g != "" && !slices.Contains(acc.Groups, g) {
+			acc.Groups = append(acc.Groups, g)
+		}
+		acc.Refs = append(acc.Refs, s.secretAccessRefsLocked(owner)...)
+	}
+	return acc
+}
+
+// appOwnerLocked returns the project worker an application sidecar belongs to,
+// or "" when slug is not an application. The app slug is derived from the
+// worker slug ("<project>-app"), so the owner is the matching non-application
+// worker.
+func (s *Store) appOwnerLocked(slug string) string {
+	isApp := false
+	for _, w := range s.state.Workers {
+		if w.Slug == slug && w.Application {
+			isApp = true
+			break
+		}
+	}
+	if !isApp {
+		return ""
+	}
+	owner := strings.TrimSuffix(slug, "-app")
+	if owner == "" || owner == slug {
+		return ""
+	}
+	for _, w := range s.state.Workers {
+		if w.Slug == owner && !w.Application {
+			return owner
+		}
+	}
+	return ""
 }
 
 func (s *Store) SecretVisibleOnGateway(rec SecretRec) bool {
@@ -171,7 +249,7 @@ func (s *Store) ApplySecretGroups(groups []model.SecretGroup) error {
 	s.state.SecretGroups = groups
 	s.state.Secrets = copyRecs(oldSecrets)
 	for i := range s.state.Secrets {
-		s.state.Secrets[i].GroupID = s.secretGroupForResourceLocked(s.state.Secrets[i].TechnocoreID)
+		s.applyGroupMembershipLocked(&s.state.Secrets[i])
 	}
 	if err := s.save(); err != nil {
 		s.state.SecretGroups, s.state.Secrets = oldGroups, oldSecrets

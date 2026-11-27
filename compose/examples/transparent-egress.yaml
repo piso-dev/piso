@@ -21,6 +21,12 @@ services:
     sysctls:
       net.ipv6.conf.all.disable_ipv6: "1"
       net.ipv6.conf.default.disable_ipv6: "1"
+    # External DNS: Docker keeps 127.0.0.11 for compose names and forwards
+    # everything else to the gateway, which answers allowed names with a
+    # placeholder this namespace redirects back into the adapter (the adapter
+    # CONNECTs by SNI, so the gateway resolves the real destination). The
+    # address is pinned in compose/gateway.yaml (piso_vpc subnet).
+    dns: [172.30.0.10]
     environment:
       PISO_EGRESS_GATEWAY: ${PISO_EGRESS_GATEWAY:-gateway:8080}
       PISO_EGRESS_LOCAL_TCP: ${PISO_EGRESS_LOCAL_TCP:-}

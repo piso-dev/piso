@@ -22,10 +22,10 @@ import (
 
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/model"
-	"piso/internal/patterns"
 	"piso/gateway/internal/policy"
 	"piso/gateway/internal/scanner"
 	"piso/gateway/internal/store"
+	"piso/internal/patterns"
 )
 
 // headerTimeout is how long the forwarding client waits for origin response
@@ -309,8 +309,10 @@ func (h *Handler) Replay(ctx context.Context, rec store.Record) (*http.Response,
 
 // decide is the scan + policy step shared by process and Replay.
 func (h *Handler) decide(req *http.Request, scheme string, body []byte) model.Decision {
+	wid := h.workerID(req)
+	acc := h.Store.AccessFor(wid)
 	scan := scanner.ScanRequest(req, scanner.Options{
-		Worker: h.workerID(req), Secrets: h.scanSecrets(), Patterns: h.Patterns,
+		Worker: wid, Secrets: h.scanSecrets(), Patterns: h.Patterns,
 	})
 	return policy.Decide(policy.Input{
 		Method: req.Method, Schema: scheme, Host: req.URL.Hostname(), Path: req.URL.Path,
@@ -319,9 +321,10 @@ func (h *Handler) decide(req *http.Request, scheme string, body []byte) model.De
 		Rules:               recRules(h.Store),
 		Domains:             recDomains(h.Store),
 		Exceptions:          recExceptions(h.Store),
-		Worker:              h.workerID(req),
-		SecretGroupID: h.Store.WorkerSecretGroup(h.workerID(req)),
- SecretAccessRefs: h.Store.SecretAccessRefs(h.workerID(req)),
+		Worker:              wid,
+		Workers:             acc.Workers,
+		SecretGroupIDs:      acc.Groups,
+		SecretAccessRefs:    acc.Refs,
 	})
 }
 
@@ -851,7 +854,7 @@ func placeholderMap(st *store.Store) map[string]model.Secret {
 		if r.Placeholder != "" {
 			out[r.Placeholder] = model.Secret{
 				ID: r.ID, Name: r.Name, Placeholder: r.Placeholder, Value: r.Value, Kind: r.Kind,
-				Workers: r.Workers, AllowedHosts: r.AllowedHosts, GatewayOnly: r.GatewayOnly, GroupID:r.GroupID, ScopeUnresolved:r.ScopeUnresolved,
+				Workers: r.Workers, AllowedHosts: r.AllowedHosts, GatewayOnly: r.GatewayOnly, GroupID: r.GroupID, ScopeUnresolved: r.ScopeUnresolved,
 			}
 		}
 	}

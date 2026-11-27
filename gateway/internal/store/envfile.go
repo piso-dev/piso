@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/model"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -78,50 +79,139 @@ func (s *Store) SecretVisibleToWorker(rec SecretRec, slug string) bool {
 	return s.secretVisibleLocked(rec, slug)
 }
 
-// secretVisibleToWorker is the pure matching core; link is the caller's
-// pre-resolved confirmed share for slug (nil = none). It never touches the
-// store, so it is safe under the store lock.
-func secretMatchesWorker(rec SecretRec, slug string, refs []model.WorkerRef, groupID string) bool {
+// Secret-scope precedence for one worker. A direct worker grant outranks group
+// membership, which outranks a global grant, so the most specific grant wins
+// when a worker receives the same environment key more than once.
+const (
+	secretRankInvisible = -1
+	secretRankGlobal    = 0
+	secretRankGroup     = 1
+	secretRankWorker    = 2
+)
+
+// secretWorkerRank is the pure matching and precedence core; acc is the
+// caller's resolved identities (Access). It never touches the store, so it is
+// safe under the store lock. The result is secretRankInvisible when the secret
+// is not visible to the caller.
+func secretWorkerRank(rec SecretRec, acc Access) int {
 	if rec.ScopeUnresolved || rec.GatewayOnly || rec.Revoked || rec.EnvKey == "" || rec.Placeholder == "" {
-		return false
+		return secretRankInvisible
 	}
-	if rec.GroupID != "" && rec.GroupID == groupID { return true }
- if len(rec.Workers) == 0 { return rec.GroupID == "" }
+	rank := secretRankInvisible
+	if rec.GroupID != "" && slices.Contains(acc.Groups, rec.GroupID) {
+		rank = secretRankGroup
+	}
+	if len(rec.Workers) == 0 {
+		// An empty scope means every worker, unless the row is scoped to a
+		// group this caller is not in.
+		if rec.GroupID == "" {
+			return secretRankGlobal
+		}
+		return rank
+	}
 	for _, w := range rec.Workers {
-		if w == "" || w == "*" || strings.EqualFold(w, slug) {
-			return true
+		if w == "" || w == "*" {
+			if rank < secretRankGlobal {
+				rank = secretRankGlobal
+			}
+			continue
+		}
+		for _, slug := range acc.Workers {
+			if strings.EqualFold(w, slug) {
+				rank = secretRankWorker
+			}
 		}
 		ref, ok := model.ParseWorkerRef(w)
 		if !ok {
 			continue
 		}
-		for _, allowed := range refs {
+		for _, allowed := range acc.Refs {
 			if ref.WorkerLabel == allowed.WorkerLabel && ref.GatewayID == allowed.GatewayID {
-				return true
+				rank = secretRankWorker
 			}
 		}
 	}
-	return false
+	return rank
+}
+
+func secretMatchesWorker(rec SecretRec, slug string, refs []model.WorkerRef, groupID string) bool {
+	acc := Access{Workers: []string{slug}, Refs: refs}
+	if groupID != "" {
+		acc.Groups = []string{groupID}
+	}
+	return secretWorkerRank(rec, acc) != secretRankInvisible
 }
 
 // RenderPlaceholdersEnvForWorker writes KEY=piso_… lines visible to slug.
 // st may be nil (standalone/test use); nil disables gateway-qualified entries.
 func RenderPlaceholdersEnvForWorker(st *Store, secrets []SecretRec, slug string) string {
-	var refs []model.WorkerRef
-	if st != nil {
-		refs = st.SecretAccessRefs(slug)
+	if st == nil {
+		return renderForWorker(secrets, slug, nil, "")
 	}
-	groupID := ""
- if st != nil { groupID = st.WorkerSecretGroup(slug) }
- return renderForWorker(secrets, slug, refs, groupID)
+	return renderForWorkerAccess(secrets, st.AccessFor(slug))
+}
+
+// VisiblePlaceholdersForWorker returns the placeholders the worker's
+// environment actually exposes: the highest-precedence secret per env key,
+// matching renderForWorker. An unscoped list here would report a placeholder
+// the worker never receives when a scoped grant overrides a broader one.
+func (s *Store) VisiblePlaceholdersForWorker(slug string) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	acc := s.accessLocked(slug)
+	best := map[string]struct {
+		rank int
+		ph   string
+	}{}
+	for _, rec := range s.state.Secrets {
+		rank := secretWorkerRank(rec, acc)
+		if rank == secretRankInvisible {
+			continue
+		}
+		if cur, ok := best[rec.EnvKey]; !ok || rank > cur.rank {
+			best[rec.EnvKey] = struct {
+				rank int
+				ph   string
+			}{rank, rec.Placeholder}
+		}
+	}
+	out := make([]string, 0, len(best))
+	for _, v := range best {
+		out = append(out, v.ph)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func renderForWorker(secrets []SecretRec, slug string, refs []model.WorkerRef, groupID string) string {
-	var filtered []SecretRec
-	for _, rec := range secrets {
-		if secretMatchesWorker(rec, slug, refs, groupID) {
-			filtered = append(filtered, rec)
+	acc := Access{Workers: []string{slug}, Refs: refs}
+	if groupID != "" {
+		acc.Groups = []string{groupID}
+	}
+	return renderForWorkerAccess(secrets, acc)
+}
+
+func renderForWorkerAccess(secrets []SecretRec, acc Access) string {
+	// A caller can be granted the same environment key directly, through its
+	// group, and globally. Resolve the winner per key by specificity so a
+	// scoped grant overrides a broader one instead of insertion order deciding.
+	ranks := make([]int, len(secrets))
+	best := map[string]int{}
+	for i, rec := range secrets {
+		ranks[i] = secretWorkerRank(rec, acc)
+		if ranks[i] == secretRankInvisible {
+			continue
 		}
+		if cur, ok := best[rec.EnvKey]; !ok || ranks[i] > cur {
+			best[rec.EnvKey] = ranks[i]
+		}
+	}
+	var filtered []SecretRec
+	for i, rec := range secrets {
+		if ranks[i] == secretRankInvisible || ranks[i] < best[rec.EnvKey] {
+			continue
+		}
+		filtered = append(filtered, rec)
 	}
 	body := RenderPlaceholdersEnv(filtered)
 	type connection struct {
@@ -218,7 +308,7 @@ func (s *Store) writeWorkerEnvsLocked() error {
 		return err
 	}
 	for _, slug := range slugs {
-		body := renderForWorker(s.state.Secrets, slug, s.secretAccessRefsLocked(slug), s.workerGroupLocked(slug))
+		body := renderForWorkerAccess(s.state.Secrets, s.accessLocked(slug))
 		if err := writeEnvFile(WorkerPlaceholdersEnvPath(s.path, slug), body); err != nil {
 			return err
 		}

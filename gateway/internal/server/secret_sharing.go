@@ -92,7 +92,7 @@ func (s *Server) secretSharingRoutes(mux *http.ServeMux) {
 				writeJSON(w, 400, map[string]string{"error": "allowed hosts required for group access"})
 				return
 			}
-			if _, err := technocore.PublishPlaceholder(s.Store, s.dataDir(), rec.Placeholder, nil); err != nil {
+			if _, err := technocore.PublishSecret(s.Store, s.dataDir(), rec, nil); err != nil {
 				writeJSON(w, 502, map[string]string{"error": err.Error()})
 				return
 			}
@@ -127,7 +127,7 @@ func (s *Server) secretSharingRoutes(mux *http.ServeMux) {
 				writeJSON(w, 409, map[string]string{"error": err.Error()})
 				return
 			}
-			if _, err := technocore.PublishPlaceholder(s.Store, s.dataDir(), next.Placeholder, nil); err != nil {
+			if _, err := technocore.PublishSecret(s.Store, s.dataDir(), next, nil); err != nil {
 				writeJSON(w, 502, map[string]string{"error": err.Error()})
 				return
 			}

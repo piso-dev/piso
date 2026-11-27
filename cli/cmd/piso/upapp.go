@@ -62,6 +62,7 @@ func printAppEnv(w io.Writer, slug string) error {
 	}
 	fmt.Fprint(w, "\n")
 	fmt.Fprintln(w, "Use image: piso-egress:dev in Compose. Grant credentials to this application in Access > Secrets.")
+	fmt.Fprintln(w, "Set `dns: [172.30.0.10]` on the egress service (the gateway's pinned piso_vpc address) so external names resolve through the gateway.")
 	fmt.Fprintln(w, "\nNext, configure your development Compose services to use piso egress.")
 	fmt.Fprintln(w, "Sample prompt for your coding agent:")
 	fmt.Fprintln(w)

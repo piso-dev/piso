@@ -65,3 +65,28 @@ func TestRevokeSecretKeepsTombstone(t *testing.T) {
 		t.Fatalf("reloaded tombstone %+v ok=%v", back, ok)
 	}
 }
+
+// Substitution is keyed by placeholder, so a placeholder stays reserved even
+// after its secret is revoked: a new row must not take a name peers still hold.
+func TestSecretPlaceholderTakenIncludesTombstone(t *testing.T) {
+	st, err := New(filepath.Join(t.TempDir(), "state.json"), "", "", "", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddSecret(SecretRec{ID: "s1", Name: "Key", Placeholder: "piso_reserved", Value: "v"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, taken := st.SecretPlaceholderTaken("piso_reserved"); !taken {
+		t.Fatal("a live secret should reserve its placeholder")
+	}
+	if err := st.RevokeSecret("s1", 1); err != nil {
+		t.Fatal(err)
+	}
+	rec, taken := st.SecretPlaceholderTaken("piso_reserved")
+	if !taken || !rec.Revoked {
+		t.Fatalf("tombstone should keep the placeholder reserved: %+v taken=%v", rec, taken)
+	}
+	if _, taken := st.SecretPlaceholderTaken("piso_free"); taken {
+		t.Fatal("an unused placeholder reported as taken")
+	}
+}

@@ -271,6 +271,21 @@ func (s *Server) routes(mux *http.ServeMux) {
 			writeJSON(w, 400, map[string]string{"error": "placeholder must start with " + model.PlaceholderPrefix})
 			return
 		}
+		// A placeholder is an identity on every enrolled gateway, so it cannot be
+		// reused. A revoked tombstone keeps the reservation: peers still key the
+		// old name, and letting a new row take it would give one placeholder two
+		// values depending on which gateway answers.
+		if existing, taken := s.Store.SecretPlaceholderTaken(in.Placeholder); taken {
+			who := existing.Name
+			if who == "" {
+				who = existing.ID
+			}
+			if existing.Revoked {
+				who = "a revoked secret (" + who + ")"
+			}
+			writeJSON(w, 409, map[string]string{"error": "placeholder " + in.Placeholder + " is reserved by " + who + "; choose a different placeholder"})
+			return
+		}
 		// Auto-derive the worker env var name from the secret name when the
 		// dashboard/CLI leave it blank; a secret without an envKey is invisible
 		// to workers (SecretVisibleToWorker), which is why a derived default matters.

@@ -78,7 +78,9 @@ func main() {
 				return
 			}
 			if e = adapter.Handle(c, dst); e != nil {
-				log.Print("HTTPS connection refused")
+				// Name the reason and the destination: the generic message hid
+				// which hop failed (dial vs CONNECT vs SNI vs internal target).
+				log.Printf("HTTPS refused dst=%s: %v", dst, e)
 			}
 		}()
 	}

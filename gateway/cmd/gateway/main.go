@@ -20,6 +20,8 @@ import (
 	"strings"
 	"time"
 
+	"piso/gateway/internal/dnsserver"
+	"piso/gateway/internal/policy"
 	"piso/gateway/internal/proxy"
 	"piso/gateway/internal/server"
 	"piso/gateway/internal/store"
@@ -83,6 +85,7 @@ func main() {
 		workerAddr     = flag.String("worker-listen", envOr("PISO_WORKER_LISTEN", ":8083"), "worker API listen addr (vpc only)")
 		publicAddr     = flag.String("public-listen", envOr("PISO_PUBLIC_LISTEN", ":8443"), "TLS mux for remote workers (CONNECT + worker API)")
 		ingressAddr    = flag.String("ingress-listen", envOr("PISO_INGRESS_LISTEN", ":8082"), "ingress reverse proxy listen addr")
+		dnsAddr        = flag.String("dns-listen", envOr("PISO_DNS_LISTEN", ":53"), "application DNS resolver listen addr (vpc only)")
 		maxLog         = flag.Int("max-log", 5000, "max in-memory log records")
 	)
 	flag.Parse()
@@ -133,6 +136,42 @@ func main() {
 	go serve("worker-api", *workerAddr, srv.WorkerHandler())
 	go serve("ingress", *ingressAddr, srv.IngressHandler())
 	go serve("egress-proxy", *proxyAddr, h)
+	// Application DNS: egress sidecars point their Compose `dns:` at the
+	// gateway (see compose/examples/transparent-egress.yaml), because the
+	// sidecar namespace allows no other upstream. An allowed name maps to a
+	// placeholder address the sidecar's nat table redirects back into its
+	// adapter, which CONNECTs by SNI — so real resolution happens here, at
+	// the policy point — and names the proxy hard-blocks fail fast at lookup
+	// instead of at connect. DNS carries no worker token, so lookup answers
+	// are fail-fast UX, not enforcement; the CONNECT path still decides per
+	// request. dnsBlocked mirrors only the name-level verdicts decide()
+	// produces: internal targets and deny-listed domains.
+	dnsBlocked := func(name string) bool {
+		host := strings.ToLower(strings.TrimSuffix(name, "."))
+		if strings.HasSuffix(host, policy.InternalSuffix) {
+			// The gateway's own names are unreachable from an application
+			// namespace anyway (non-443 output is dropped there and the
+			// adapter rejects private original destinations), so answering
+			// would only move the failure from lookup to connect.
+			return true
+		}
+		if ip := net.ParseIP(host); ip != nil &&
+			(ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
+			return true
+		}
+		for _, d := range st.Domains() {
+			if d.Deny && strings.EqualFold(d.Host, host) {
+				return true
+			}
+		}
+		return false
+	}
+	log.Printf("dns listening on %s", *dnsAddr)
+	go func() {
+		if err := (&dnsserver.Server{Blocked: dnsBlocked}).Serve(*dnsAddr); err != nil {
+			log.Fatalf("dns server: %v", err)
+		}
+	}()
 	id, _ := tc.Load(tc.Path(srv.DataDir))
 	if id.PlacementOrLocal() == tc.PlacementStandalone {
 		host := publicHostname(id.PublicURL)

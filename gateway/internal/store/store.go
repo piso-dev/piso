@@ -654,7 +654,7 @@ func (s *Store) AddSecret(rec SecretRec) error {
 	if rec.ScopeVersion == 0 {
 		rec.ScopeVersion = 1
 	}
-	rec.GroupID = s.secretGroupForResourceLocked(rec.TechnocoreID)
+	s.applyGroupMembershipLocked(&rec)
 	s.state.Secrets = append(s.state.Secrets, rec)
 	if err := s.save(); err != nil {
 		return err
@@ -735,6 +735,20 @@ func (s *Store) SecretByEnvKey(envKey string) (SecretRec, bool) {
 
 // SecretByPlaceholder returns the first secret with this placeholder.
 func (s *Store) SecretByPlaceholder(placeholder string) (SecretRec, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, rec := range s.state.Secrets {
+		if rec.Placeholder == placeholder {
+			return rec, true
+		}
+	}
+	return SecretRec{}, false
+}
+
+// SecretPlaceholderTaken reports any row that already owns the placeholder,
+// including a revoked tombstone: substitution is keyed by placeholder on every
+// enrolled gateway, so the name stays reserved for the life of the vault.
+func (s *Store) SecretPlaceholderTaken(placeholder string) (SecretRec, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, rec := range s.state.Secrets {
@@ -1022,7 +1036,7 @@ func (s *Store) ReplaceSecret(rec SecretRec) error {
 			continue
 		}
 		rec.Workers = s.qualifyWorkersLocked(rec.Workers)
-		rec.GroupID = s.secretGroupForResourceLocked(rec.TechnocoreID)
+		s.applyGroupMembershipLocked(&rec)
 		s.state.Secrets[i] = rec
 		if err := s.save(); err != nil {
 			return err

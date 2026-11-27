@@ -475,13 +475,9 @@ func (s *Server) handleWorkerCapabilities(w http.ResponseWriter, r *http.Request
 		internet = !reg.InternetDisabled
 	}
 	// Which placeholders does this worker's model actually see? Same rule as
-	// the env-file renderer (SecretVisibleToWorker): empty/* Workers = all.
-	var scoped []string
-	for _, sec := range s.Store.Secrets() {
-		if s.Store.SecretVisibleToWorker(sec, slug) {
-			scoped = append(scoped, sec.Placeholder)
-		}
-	}
+	// the env-file renderer, including scope precedence, so an overridden secret
+	// is not reported here after the winner already replaced it.
+	scoped := s.Store.VisiblePlaceholdersForWorker(slug)
 	writeJSON(w, 200, map[string]any{
 		"worker":             worker,
 		"slug":               slug,

@@ -6002,7 +6002,8 @@ function gitBindInputs() {
           rows = rows.filter(r => secretVisible(r, worker));
           const all = rows.filter(globalSecret).length;
           workerSummary = `<div class="notice" role="status"><strong>Configured environment for ${esc(worker)}</strong><p>Showing ${rows.length} secrets: ${rows.length - all} granted to this worker, ${all} available to all workers. Running processes are unchanged; reload the environment or recreate application containers.</p></div>` +
-            environmentCollisions(worker).map(([key, secrets]) => `<p class="notice error" role="alert">Collision: ${esc(key)} belongs to ${esc(secrets.map(s => s.name).join(", "))}. Resolve it before relying on this environment.</p>`).join("");
+            environmentCollisions(worker).map(([key, secrets]) => `<p class="notice error" role="alert">Collision: ${esc(key)} belongs to ${esc(secrets.map(s => s.name).join(", "))} at the same scope. Resolve it before relying on this environment.</p>`).join("") +
+            environmentOverrides(worker).map(([key, winners, losers]) => `<p class="notice">${esc(key)}: ${esc(winners.map(s => s.name).join(", "))} overrides ${esc(losers.map(s => s.name).join(", "))} for this worker.</p>`).join("");
           if (workerSecretGroup(worker)) {
             const group = workerSecretGroup(worker);
             if (group) workerSummary += `<p class="notice">Secret group: ${esc(group.name)} — ${group.secretIds?.length || 0} shared secrets, ${group.members.length} members. ${button("Manage group", "secret-groups", worker, "small")}</p>`;
@@ -6327,9 +6328,9 @@ function gitBindInputs() {
                 "List at least one allowed host. An unbound secret can never be substituted; use * only for intentional global access.",
               );
             if (scope === "preserve") { delete body.workers; delete body.gatewayOnly; }
-            warnSecretCollisions({ ...s, ...body }, id);
+            let overrideNote = warnSecretCollisions({ ...s, ...body }, id);
             if (id) body.expectedRevision = s.scopeRevision;
-            if (scope === "group") { body.workers = []; warnSecretCollisions({...body, gatewayOnly:false, groupId:createdGroup}, ""); }
+            if (scope === "group") { body.workers = []; overrideNote = overrideNote || warnSecretCollisions({...body, gatewayOnly:false, groupId:createdGroup}, ""); }
             if (stagedPlaceholder && scope !== "group") throw new Error("A group credential was already staged. Finish assigning it, or close this dialog and manage it from All secrets.");
             if (!stagedSecret && stagedPlaceholder) {
               // Recover a POST whose response was lost by its unique placeholder.
@@ -6347,20 +6348,14 @@ function gitBindInputs() {
               await api("secret-groups", "POST", {operation:"assign", groupId:createdGroup, secretIds:[stagedSecret], activate:true});
             }
             await changed(["secrets", "rules", "requests", "provider"]);
-            return "Secret saved. Running process environments are unchanged; reload the placeholder environment or recreate containers.";
+            return "Secret saved. Running process environments are unchanged; reload the placeholder environment or recreate containers." + (overrideNote ? " " + overrideNote : "");
           },
         );
         if (!id) {
           let touched = false;
           $("#f-placeholder").oninput = () => (touched = true);
           $("#f-name").oninput = (e) => {
-            if (!touched)
-              $("#f-placeholder").value =
-                "piso_" +
-                e.target.value
-                  .toLowerCase()
-                  .replace(/[^a-z0-9]+/g, "_")
-                  .replace(/^_+|_+$/g, "");
+            if (!touched) $("#f-placeholder").value = uniquePlaceholder(e.target.value);
           };
         }
         if (groupScope) groupScopeInit();
@@ -6373,6 +6368,17 @@ function gitBindInputs() {
             <div id="groupSearch" role="tabpanel" aria-labelledby="groupSearchTab"><input id="groupSearchInput" type="search" placeholder="Filter groups…" aria-label="Filter groups"><div id="groupList">${secretGroups().map(g => `<label><input type="radio" name="selectedGroup" value="${esc(g.id)}" ${g.id === groupId ? "checked" : ""}><span>${esc(g.name)}<small> ${g.members?.length || 0} workers</small></span></label>`).join("") || '<p class="muted">No groups yet. Use Create group to add one.</p>'}</div></div>
             <div id="groupCreate" role="tabpanel" aria-labelledby="groupCreateTab" hidden><input id="newGroupName" type="text" maxlength="200" placeholder="Group name…" aria-label="Group name"><input id="workerSearch" type="search" placeholder="Filter workers…" aria-label="Filter workers"><div id="workerList">${list("workers").filter(w => w.slug).map(w => `<div class="worker-row"><span class="worker-name">${esc(w.name || w.slug)} <small>${esc(w.slug)}</small></span><button type="button" class="worker-toggle" data-slug="${esc(w.slug)}" data-on="0" aria-pressed="false" aria-label="Add ${esc(w.slug)} to group"></button></div>`).join("") || '<p class="muted">No registered workers yet. You can create an empty group.</p>'}</div><p class="muted">Selected workers join this group and leave any previous group. They receive access to its current and future secrets.</p></div>
           </div><small id="groupScopeHint">${groupId ? "Group members receive this placeholder." : "Choose access explicitly before saving."}</small></div>`;
+      }
+      // Editing access for a credential that already lives in a group: its access
+      // is the group's membership, so the only change is which group it belongs
+      // to. A worker list here would misrepresent the grant.
+      function groupMemberField(groupId) {
+        return `<div class="field full worker-scope" id="groupScope"><span>Secret group</span>
+          <div id="groupPick">
+            <div class="subnav" role="tablist" aria-label="Choose a secret group"><button type="button" id="groupSearchTab" role="tab" aria-selected="true" aria-pressed="true" aria-controls="groupSearch">Search for group</button><button type="button" id="groupCreateTab" role="tab" aria-selected="false" aria-pressed="false" aria-controls="groupCreate" tabindex="-1">Create group</button></div>
+            <div id="groupSearch" role="tabpanel" aria-labelledby="groupSearchTab"><input id="groupSearchInput" type="search" placeholder="Filter groups…" aria-label="Filter groups"><div id="groupList">${secretGroups().map(g => `<label><input type="radio" name="selectedGroup" value="${esc(g.id)}" ${g.id === groupId ? "checked" : ""}><span>${esc(g.name)}<small> ${g.members?.length || 0} workers, ${g.secretIds?.length || 0} secrets</small></span></label>`).join("") || '<p class="muted">No groups yet. Use Create group to add one.</p>'}</div></div>
+            <div id="groupCreate" role="tabpanel" aria-labelledby="groupCreateTab" hidden><input id="newGroupName" type="text" maxlength="200" placeholder="Group name…" aria-label="Group name"><input id="workerSearch" type="search" placeholder="Filter workers…" aria-label="Filter workers"><div id="workerList">${list("workers").filter(w => w.slug).map(w => `<div class="worker-row"><span class="worker-name">${esc(w.name || w.slug)} <small>${esc(w.slug)}</small></span><button type="button" class="worker-toggle" data-slug="${esc(w.slug)}" data-on="0" aria-pressed="false" aria-label="Add ${esc(w.slug)} to group"></button></div>`).join("") || '<p class="muted">No registered workers yet. You can create an empty group.</p>'}</div><p class="muted">Selected workers join this group and leave any previous group. They receive access to its current and future secrets.</p></div>
+          </div><small id="groupScopeHint">Members of this group receive the placeholder.</small></div>`;
       }
       function groupScopeInit() {
         const root = $("#groupScope");
@@ -6402,20 +6408,55 @@ function gitBindInputs() {
       const secretVisible = (s, slug) => !s.scopeUnresolved && !s.gatewayOnly && !s.revoked && !!s.envKey && !!s.placeholder && /^[\p{L}_][\p{L}\p{N}_]*$/u.test(s.envKey) &&
         (globalSecret(s) || (s.workers || []).some(w => w.toLowerCase() === slug.toLowerCase()) ||
           (workerSecretGroup(slug)?.secretIds || []).includes(s.technocoreId));
-      function environmentCollisions(slug, secrets = list("secrets")) {
+      // Scope precedence for one worker, mirroring the gateway's secretWorkerRank:
+      // a direct worker grant (2) beats group membership (1), which beats a global
+      // grant (0). -1 means the worker cannot see it.
+      function secretRank(s, slug) {
+        if (s.scopeUnresolved || s.gatewayOnly || s.revoked || !s.envKey || !s.placeholder) return -1;
+        const group = workerSecretGroup(slug);
+        const inGroup = !!s.groupId && !!group && s.groupId === group.id;
+        const byGroup = (group?.secretIds || []).includes(s.technocoreId);
+        const direct = (s.workers || []).some(w => w && w.toLowerCase() === slug.toLowerCase());
+        if (!(globalSecret(s) || direct || inGroup || byGroup)) return -1;
+        if (direct) return 2;
+        if (inGroup || byGroup) return 1;
+        return 0;
+      }
+      const scopeRank = (s) => s.groupId ? 1 : (s.workers || []).some(w => w && w !== "*") ? 2 : 0;
+      function secretRowsByKey(slug, secrets = list("secrets")) {
         const keys = new Map();
         secrets.filter(s => secretVisible(s, slug)).forEach(s => {
           const rows = keys.get(s.envKey) || []; rows.push(s); keys.set(s.envKey, rows);
         });
-        return [...keys].filter(([, rows]) => rows.length > 1);
+        return keys;
       }
+      // Only a same-rank clash is ambiguous. A lower-ranked secret that loses is
+      // an override, which is expected and shown as information, not an error.
+      function environmentCollisions(slug, secrets = list("secrets")) {
+        return [...secretRowsByKey(slug, secrets)].map(([key, rows]) => {
+          const top = Math.max(...rows.map(s => secretRank(s, slug)));
+          return [key, rows.filter(s => secretRank(s, slug) === top)];
+        }).filter(([, rows]) => rows.length > 1);
+      }
+      function environmentOverrides(slug, secrets = list("secrets")) {
+        return [...secretRowsByKey(slug, secrets)].map(([key, rows]) => {
+          const top = Math.max(...rows.map(s => secretRank(s, slug)));
+          return [key, rows.filter(s => secretRank(s, slug) === top), rows.filter(s => secretRank(s, slug) !== top)];
+        }).filter(([, , losers]) => losers.length);
+      }
+      // Overrides are information, not a warning: a strictly more specific grant
+      // wins by design. Only a same-rank clash is ambiguous and asks to continue.
       function warnSecretCollisions(candidate, excluding = "") {
-        if (candidate.gatewayOnly) return;
+        if (candidate.gatewayOnly) return "";
         const envKey = candidate.envKey || (candidate.name || "").toUpperCase().replace(/[^A-Z0-9_]/gu, "_").replace(/^_+|_+$/g, "").replace(/^(?=[0-9])/, "_");
-        const clashes = list("secrets").filter(s => s.id !== excluding && !s.gatewayOnly && s.envKey === envKey &&
+        const clashes = list("secrets").filter(s => s.id !== excluding && !s.gatewayOnly && !s.revoked && s.envKey === envKey &&
           (globalSecret(s) || globalSecret(candidate) || (candidate.groupId && s.groupId === candidate.groupId) || (s.workers || []).some(w => (candidate.workers || []).some(c => c.toLowerCase() === w.toLowerCase()))));
-        if (clashes.length && !window.confirm(`Environment key ${envKey} also belongs to ${clashes.map(s => s.name).join(", ")} in an overlapping worker scope. The generated environment is ambiguous. Continue?`))
+        if (!clashes.length) return "";
+        if (scopeRank(candidate) > Math.max(...clashes.map(scopeRank)))
+          return `Overrides ${clashes.map(s => s.name).join(", ")} for the selected workers (${envKey}).`;
+        if (!window.confirm(`Environment key ${envKey} also belongs to ${clashes.map(s => s.name).join(", ")} at the same scope. The generated environment is ambiguous. Continue?`))
           throw new Error("Choose a different environment key or resolve the existing grant.");
+        return "";
       }
       async function secretGroupForm(slug) {
         if (!slug) {
@@ -6449,7 +6490,8 @@ function gitBindInputs() {
         mountDialog(`${slug} · Secrets & environment`, `<h3>Configured environment</h3>
           <p>Grants are configuration, not the environment of a running process. Reload the placeholder environment in a fresh shell or recreate application containers. Existing processes and old shells keep their environment. Revocation is enforced by gateway policy, even for stale placeholders.</p>
           <p>Gateway substitution supports outbound HTTP(S) credentials, not local signing/encryption keys or native database authentication.</p>
-          ${collisions.map(([key, secrets]) => `<p class="notice error" role="alert">Collision: ${esc(key)} belongs to ${esc(secrets.map(s => s.name).join(", "))}. Resolve it before relying on this environment.</p>`).join("")}
+          ${collisions.map(([key, secrets]) => `<p class="notice error" role="alert">Collision: ${esc(key)} belongs to ${esc(secrets.map(s => s.name).join(", "))} at the same scope. Resolve it before relying on this environment.</p>`).join("")}
+          ${environmentOverrides(worker).map(([key, winners, losers]) => `<p class="notice">${esc(key)}: ${esc(winners.map(s => s.name).join(", "))} overrides ${esc(losers.map(s => s.name).join(", "))} for this worker.</p>`).join("")}
           ${rows.map(s => record(`worker-secret-${s.id}`, s.envKey, s.name,
             badge(globalSecret(s) ? "All current and future workers" : "This worker"),
             facts([["Destination", s.allowedHosts || []], ["Placeholder", s.placeholder]]) + `<div class="actions">${globalSecret(s) ? button("Manage global access", "secret-scope", s.id) : button("Remove access", "worker-secret-remove", JSON.stringify([slug, s.id]), "danger")}</div>`)).join("") || "<p>No configured variables. Add a secret or grant access to an existing credential.</p>"}
@@ -6457,7 +6499,12 @@ function gitBindInputs() {
       }
       async function copyWorkerEnv(slug) {
         if (environmentCollisions(slug).length) throw new Error("Resolve environment-key collisions before copying.");
-        const text = list("secrets").filter(s => secretVisible(s, slug)).sort((a,b) => a.envKey.localeCompare(b.envKey))
+        const winners = new Map();
+        list("secrets").filter(s => secretVisible(s, slug)).forEach(s => {
+          const rank = secretRank(s, slug);
+          if (!winners.has(s.envKey) || rank > secretRank(winners.get(s.envKey), slug)) winners.set(s.envKey, s);
+        });
+        const text = [...winners.values()].sort((a,b) => a.envKey.localeCompare(b.envKey))
           .map(s => `${s.envKey}='${s.placeholder.replaceAll("'", "'\\''")}'`).join("\n") + "\n";
         try {
           if (navigator.clipboard?.writeText) {
@@ -6496,19 +6543,50 @@ function gitBindInputs() {
       function secretScopeForm(id) {
         const s = list("secrets").find(s => s.id === id);
         if (!s) throw new Error("Refresh the vault and try again.");
-        formDialog(s.scopeUnresolved ? "Confirm legacy scope" : "Manage access", s.scopeUnresolved ? "This credential was blocked during the secret-sharing upgrade because its old scope could not be trusted. Choose access explicitly. Confirmation is saved durably; credential values and destinations stay unchanged." : "Changes grants only. Credential, variable, placeholder and destinations stay unchanged. Saved offline-worker grants are retained.", workerScopeField({...s, requireScope: s.scopeUnresolved}), "Save access", async () => {
-          const choice = $("#workerScope .active")?.dataset.scope;
-          const workers = [...$("#workerList")?.querySelectorAll('[data-on="1"]') || []].map(b => b.dataset.slug);
-          if (choice === "some" && !workers.length) throw new Error("Select at least one worker or choose Gateway only.");
-          const mode = {none:"gateway", some:"selected", all:"all"}[choice];
-          if (!mode) throw new Error("Choose access explicitly.");
-          const candidate = {...s, scopeUnresolved: false, gatewayOnly: mode === "gateway", workers: mode === "selected" ? workers : []};
-          if (mode === "gateway" && !s.gatewayOnly && !window.confirm("Switch to Gateway only? Every worker grant will be removed; the credential is retained.")) throw new Error("Access unchanged.");
-          warnSecretCollisions(candidate, s.id);
-          await updateSecretScope(s, mode, candidate.workers);
-          return "Access updated. Running process environments are unchanged.";
-        });
-        workerScopeInit();
+        const inGroup = !!s.groupId && !s.scopeUnresolved;
+        formDialog(
+          s.scopeUnresolved ? "Confirm legacy scope" : "Manage access",
+          s.scopeUnresolved
+            ? "This credential was blocked during the secret-sharing upgrade because its old scope could not be trusted. Choose access explicitly. Confirmation is saved durably; credential values and destinations stay unchanged."
+            : inGroup
+              ? "This credential is shared through a secret group. Access is the group's members. Moving it to another group changes who receives the placeholder; the credential and destinations stay unchanged."
+              : "Changes grants only. Credential, variable, placeholder and destinations stay unchanged. Saved offline-worker grants are retained.",
+          inGroup ? groupMemberField(s.groupId) : workerScopeField({...s, requireScope: s.scopeUnresolved}),
+          "Save access",
+          async () => {
+            if (inGroup) {
+              const create = $("#groupCreate")?.hidden === false;
+              let target = s.groupId;
+              if (create) {
+                const name = $("#newGroupName").value.trim();
+                if (!name) throw new Error("Enter a name for the new group.");
+                const members = [...($("#workerList")?.querySelectorAll("button") || [])].filter(b => b.dataset.on === "1").map(b => b.dataset.slug);
+                const result = await api("secret-groups", "POST", {operation:"create", name, groupId:taskUUID(), workers:members});
+                target = result.createdGroupId;
+                if (!target) throw new Error("Group creation was not confirmed. Retry to check the result.");
+              } else {
+                target = $("#groupList input:checked")?.value || "";
+                if (!target) throw new Error("Select a group before saving.");
+              }
+              if (target === s.groupId) return "Secret group unchanged.";
+              await api("secret-groups", "POST", {operation:"assign", groupId:target, secretIds:[s.id]});
+              await changed(["secrets", "secretGroups"]);
+              return "Secret group updated. Reload the placeholder environment in running sessions.";
+            }
+            const choice = $("#workerScope .active")?.dataset.scope;
+            const workers = [...$("#workerList")?.querySelectorAll('[data-on="1"]') || []].map(b => b.dataset.slug);
+            if (choice === "some" && !workers.length) throw new Error("Select at least one worker or choose Gateway only.");
+            const mode = {none:"gateway", some:"selected", all:"all"}[choice];
+            if (!mode) throw new Error("Choose access explicitly.");
+            const candidate = {...s, scopeUnresolved: false, gatewayOnly: mode === "gateway", workers: mode === "selected" ? workers : []};
+            if (mode === "gateway" && !s.gatewayOnly && !window.confirm("Switch to Gateway only? Every worker grant will be removed; the credential is retained.")) throw new Error("Access unchanged.");
+            const note = warnSecretCollisions(candidate, s.id);
+            await updateSecretScope(s, mode, candidate.workers);
+            return "Access updated. Running process environments are unchanged." + (note ? " " + note : "");
+          },
+        );
+        if (inGroup) groupScopeInit();
+        else workerScopeInit();
       }
       function grantSecretForm(slug) {
         const available = list("secrets").filter(s => !s.scopeUnresolved && !secretVisible(s, slug) && s.allowedHosts?.length && s.envKey && s.placeholder);
@@ -6517,9 +6595,9 @@ function gitBindInputs() {
           `<label class="field full"><span>Credential</span><select name="secretID" required>${available.map(s => `<option value="${esc(s.id)}">${esc(s.name)} (${esc(s.envKey)})</option>`).join("")}</select></label>`, "Grant access", async f => {
             const s = available.find(s => s.id === f.secretID);
             const workers = [...(s.gatewayOnly ? [] : (s.workers || [])), slug];
-            warnSecretCollisions({...s, gatewayOnly: false, workers}, s.id);
+            const note = warnSecretCollisions({...s, gatewayOnly: false, workers}, s.id);
             await updateSecretScope(s, "selected", workers);
-            return "Access granted. Reload the placeholder environment before starting new processes.";
+            return "Access granted. Reload the placeholder environment before starting new processes." + (note ? " " + note : "");
           });
       }
       function removeWorkerSecret(slug, id) {

@@ -211,11 +211,16 @@ test("worker view exposes global management, configured variables and collisions
   ];
   await run('workerSecrets("beta")');
   assert.match(dialog.textContent,/Configured environment/);
-  assert.match(dialog.textContent,/Collision: KEY/);
+  // The scoped grant overrides the global one: information, not an alert.
+  assert.equal(dialog.querySelector('[role="alert"]'),null);
+  assert.match(dialog.textContent,/KEY: Beta overrides Alpha for this worker/);
   assert.match(dialog.textContent,/Manage global access/);
   assert.equal(dialog.querySelectorAll('[data-action="worker-secret-remove"]').length,1);
   assert.equal(dialog.textContent.includes("Hidden"),false);
-  await assert.rejects(run('copyWorkerEnv("beta")'), /collisions/);
+  // Copy resolves the winner instead of refusing on a defined override.
+  let copied="";sandbox.navigator={clipboard:{writeText:async value=>{copied=value}}};
+  await run('copyWorkerEnv("beta")');
+  assert.equal(copied,"KEY='piso_b'\n");
 });
 
 test("copy exports only placeholders and does not change processes", async t => {

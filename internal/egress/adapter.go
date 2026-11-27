@@ -60,7 +60,7 @@ func (a Adapter) Handle(client net.Conn, destination *net.TCPAddr) error {
 	defer cancel()
 	upstream, e := (&net.Dialer{}).DialContext(ctx, "tcp", a.Gateway)
 	if e != nil {
-		return errors.New("gateway unavailable")
+		return fmt.Errorf("gateway unavailable (%s): %w", a.Gateway, e)
 	}
 	defer upstream.Close()
 	_ = upstream.SetDeadline(time.Now().Add(15 * time.Second))
@@ -97,8 +97,11 @@ func (a Adapter) Handle(client net.Conn, destination *net.TCPAddr) error {
 		return errors.New("gateway headers too large")
 	}
 	resp, e := http.ReadResponse(bufio.NewReader(strings.NewReader(headers.String())), req)
-	if e != nil || resp.StatusCode != 200 {
-		return errors.New("gateway refused CONNECT")
+	if e != nil {
+		return fmt.Errorf("invalid gateway response: %w", e)
+	}
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("gateway refused CONNECT: %d", resp.StatusCode)
 	}
 	if _, e = upstream.Write(recorded.captured); e != nil {
 		return e

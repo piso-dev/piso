@@ -159,7 +159,13 @@ test("focused empty view and collisions remain explicit", t => {
   const doc=settingsHarness(t,"secrets",[],"#/access/secrets?worker=alpha");
   assert.match(doc.querySelector("#content").textContent,/No secrets configured for alpha/);
   assert.equal(doc.querySelector("#secretWorkerInput").value,"alpha");
-  const collision=settingsHarness(t,"secrets",[SECRETS[0],{...SECRETS[2],envKey:"ALPHA_KEY"}],"#/access/secrets?worker=alpha");
+  // A worker grant overrides a global one with the same key: precedence is
+  // defined, so this is information, not an alert.
+  const override=settingsHarness(t,"secrets",[SECRETS[0],{...SECRETS[2],name:"Global ALPHA_KEY",envKey:"ALPHA_KEY"}],"#/access/secrets?worker=alpha");
+  assert.equal(override.querySelector('[role="alert"]'),null);
+  assert.match(override.querySelector("#content").textContent,/ALPHA_KEY: Alpha credential overrides Global ALPHA_KEY for this worker/);
+  // Two grants at the same scope stay ambiguous and explicit.
+  const collision=settingsHarness(t,"secrets",[SECRETS[0],{...SECRETS[0],id:"a2",name:"Alpha duplicate",placeholder:"piso_alpha_2"}],"#/access/secrets?worker=alpha");
   assert.match(collision.querySelector('[role="alert"]').textContent,/Collision: ALPHA_KEY/);
 });
 

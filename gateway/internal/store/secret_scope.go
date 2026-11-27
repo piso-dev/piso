@@ -113,7 +113,7 @@ func (s *Store) ReplaceSecretIfUnchanged(before, rec SecretRec) error {
 			return ErrSecretConflict
 		}
 		rec.Workers = s.qualifyWorkersLocked(rec.Workers)
-		rec.GroupID = s.secretGroupForResourceLocked(rec.TechnocoreID)
+		s.applyGroupMembershipLocked(&rec)
 		oldRules := append([]RuleRec(nil), s.state.Rules...)
 		s.state.Secrets[i] = rec
 		s.syncRulesForSecretLocked(rec)

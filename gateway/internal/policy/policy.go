@@ -7,6 +7,7 @@ package policy
 import (
 	"net"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -39,7 +40,12 @@ type Input struct {
 	// entry substitutes for a local worker only when that worker has a
 	// confirmed secret link whose source matches the entry.
 	Worker string
-	SecretGroupID string
+	// Workers and SecretGroupIDs are the caller's full identity set. An
+	// application sidecar includes its project worker, so it shares the
+	// worker's direct grants and group membership instead of standing alone.
+	Workers          []string
+	SecretGroupID    string
+	SecretGroupIDs   []string
 	SecretAccessRefs []model.WorkerRef
 }
 
@@ -185,11 +191,17 @@ func (in Input) secretAllowedForWorker(token string) bool {
 	if ok && (sec.GatewayOnly || sec.ScopeUnresolved) {
 		return false
 	}
-	if !ok { return false }
- if sec.GroupID != "" && sec.GroupID == in.SecretGroupID { return true }
- if len(sec.Workers) == 0 { return sec.GroupID == "" }
+	if !ok {
+		return false
+	}
+	if sec.GroupID != "" && (sec.GroupID == in.SecretGroupID || slices.Contains(in.SecretGroupIDs, sec.GroupID)) {
+		return true
+	}
+	if len(sec.Workers) == 0 {
+		return sec.GroupID == ""
+	}
 	for _, w := range sec.Workers {
-		if w == "*" || w == in.Worker {
+		if w == "*" || w == in.Worker || slices.Contains(in.Workers, w) {
 			return true
 		}
 		ref, isRef := model.ParseWorkerRef(w)

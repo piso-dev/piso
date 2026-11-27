@@ -43,6 +43,10 @@ func Stale(err error) bool {
 
 // ShareInput is a secret to wrap for enrolled gateways.
 type ShareInput struct {
+	// ID is the local vault row being published. The coordinator never sees
+	// it; it lets stampAfterShare update exactly that row instead of
+	// re-resolving one by placeholder, which can match a different row.
+	ID   string
 	Name string
 	// Kind is the secret's subtype ("telegram", "git-token", ...). The
 	// coordinator stores every envelope as a secret resource, so the subtype
@@ -329,17 +333,16 @@ func publishAllSecrets(st *store.Store, dataDir string) error {
 	return first
 }
 
-// PublishPlaceholder wraps an existing local vault secret for other gateways.
-func PublishPlaceholder(st *store.Store, dataDir, placeholder string, recipients []string) (map[string]any, error) {
-	rec, ok := st.SecretByPlaceholder(placeholder)
-	if !ok {
-		return nil, fmt.Errorf("unknown placeholder %s", placeholder)
-	}
+// PublishSecret wraps one local vault row for other gateways. It takes the row
+// itself, so a caller that just created it publishes exactly that row; looking
+// the row up by placeholder can match a different one that shares the name.
+func PublishSecret(st *store.Store, dataDir string, rec store.SecretRec, recipients []string) (map[string]any, error) {
 	plain, ok := sharePlaintext(st, rec)
 	if !ok {
-		return nil, fmt.Errorf("secret has no local value")
+		return nil, errNoLocalValue(rec)
 	}
 	return Share(st, dataDir, ShareInput{
+		ID:           rec.ID,
 		Name:         rec.Name,
 		Kind:         rec.Kind,
 		Placeholder:  rec.Placeholder,
@@ -351,6 +354,32 @@ func PublishPlaceholder(st *store.Store, dataDir, placeholder string, recipients
 		Workers:      rec.Workers,
 		BaseVersion:  rec.ContentVersion,
 	})
+}
+
+// errNoLocalValue explains why a row cannot be wrapped for other gateways:
+// publication needs the plaintext, and these states no longer have one.
+func errNoLocalValue(rec store.SecretRec) error {
+	switch {
+	case store.RetiredGitCredentialKind(rec.Kind):
+		return fmt.Errorf("secret %q (%s) uses a retired credential format and has no local value to publish", rec.Name, rec.Placeholder)
+	case rec.Revoked:
+		return fmt.Errorf("secret %q (%s) is revoked and has no local value to publish", rec.Name, rec.Placeholder)
+	case rec.ScopeUnresolved:
+		return fmt.Errorf("secret %q (%s) has an unresolved legacy scope; confirm its access before publishing", rec.Name, rec.Placeholder)
+	case rec.Value == "":
+		return fmt.Errorf("secret %q (%s) has no local value to publish", rec.Name, rec.Placeholder)
+	}
+	return fmt.Errorf("secret %q (%s) cannot be published", rec.Name, rec.Placeholder)
+}
+
+// PublishPlaceholder wraps an existing local vault secret for other gateways,
+// resolving it by placeholder. Prefer PublishSecret when the row is in hand.
+func PublishPlaceholder(st *store.Store, dataDir, placeholder string, recipients []string) (map[string]any, error) {
+	rec, ok := st.SecretByPlaceholder(placeholder)
+	if !ok {
+		return nil, fmt.Errorf("unknown placeholder %s", placeholder)
+	}
+	return PublishSecret(st, dataDir, rec, recipients)
 }
 
 // Revoke tombstones a secret on the coordinator and returns the tombstone's
@@ -490,7 +519,10 @@ func stampAfterShare(st *store.Store, in ShareInput, out map[string]any, recipie
 	}
 	var rec store.SecretRec
 	var ok bool
-	if in.Placeholder != "" {
+	if in.ID != "" {
+		rec, ok = st.SecretByID(in.ID)
+	}
+	if !ok && in.Placeholder != "" {
 		rec, ok = st.SecretByPlaceholder(in.Placeholder)
 	}
 	if !ok {
