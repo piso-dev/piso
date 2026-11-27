@@ -19,11 +19,11 @@ import (
 
 	"piso/gateway/internal/aiboost"
 	"piso/gateway/internal/model"
-	"piso/gateway/internal/patterns"
 	"piso/gateway/internal/proxy"
 	"piso/gateway/internal/store"
 	"piso/gateway/internal/technocore"
 	"piso/gateway/internal/telegram"
+	"piso/internal/patterns"
 )
 
 //go:embed ui/index.html ui/favicon.svg
@@ -208,6 +208,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	})
 	s.registerTechnocore(mux)
 	s.registerGit(mux)
+	s.registerRepoCreation(mux)
 	s.registerAIBoost(mux)
 	s.registerTelegram(mux)
 	s.registerWhiteNoise(mux)
@@ -234,11 +235,17 @@ func (s *Server) routes(mux *http.ServeMux) {
 		mux.HandleFunc(method+" /api/v1/pi-provider/pricing", s.handleProviderPricing)
 	}
 
+	s.secretAccessRoutes(mux)
 	mux.HandleFunc("GET /api/v1/secrets", func(w http.ResponseWriter, r *http.Request) {
 		recs := s.Store.Secrets()
 		out := make([]model.SecretSummary, 0, len(recs))
 		for _, rc := range recs {
-			out = append(out, storeRecToSummary(rc))
+			if !s.Store.SecretVisibleOnGateway(rc) {
+				continue
+			}
+			summary := storeRecToSummary(rc)
+			summary.Workers = s.Store.DisplaySecretWorkers(rc.Workers)
+			out = append(out, summary)
 		}
 		writeJSON(w, 200, out)
 	})
@@ -262,6 +269,21 @@ func (s *Server) routes(mux *http.ServeMux) {
 		}
 		if !strings.HasPrefix(in.Placeholder, model.PlaceholderPrefix) {
 			writeJSON(w, 400, map[string]string{"error": "placeholder must start with " + model.PlaceholderPrefix})
+			return
+		}
+		// A placeholder is an identity on every enrolled gateway, so it cannot be
+		// reused. A revoked tombstone keeps the reservation: peers still key the
+		// old name, and letting a new row take it would give one placeholder two
+		// values depending on which gateway answers.
+		if existing, taken := s.Store.SecretPlaceholderTaken(in.Placeholder); taken {
+			who := existing.Name
+			if who == "" {
+				who = existing.ID
+			}
+			if existing.Revoked {
+				who = "a revoked secret (" + who + ")"
+			}
+			writeJSON(w, 409, map[string]string{"error": "placeholder " + in.Placeholder + " is reserved by " + who + "; choose a different placeholder"})
 			return
 		}
 		// Auto-derive the worker env var name from the secret name when the
@@ -309,12 +331,13 @@ func (s *Server) routes(mux *http.ServeMux) {
 	// fields preserve existing access restrictions.
 	mux.HandleFunc("PUT /api/v1/secrets/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			Name         string    `json:"name"`
-			Value        string    `json:"value"` // empty = keep existing
-			EnvKey       string    `json:"envKey"`
-			AllowedHosts []string  `json:"allowedHosts"`
-			Workers      *[]string `json:"workers"`
-			GatewayOnly  *bool     `json:"gatewayOnly"`
+			ExpectedRevision string    `json:"expectedRevision"`
+			Name             string    `json:"name"`
+			Value            string    `json:"value"` // empty = keep existing
+			EnvKey           string    `json:"envKey"`
+			AllowedHosts     []string  `json:"allowedHosts"`
+			Workers          *[]string `json:"workers"`
+			GatewayOnly      *bool     `json:"gatewayOnly"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			writeJSON(w, 400, map[string]string{"error": "bad json"})
@@ -324,6 +347,10 @@ func (s *Server) routes(mux *http.ServeMux) {
 		existing, ok := s.Store.SecretByID(id)
 		if !ok {
 			writeJSON(w, 404, map[string]string{"error": "not found"})
+			return
+		}
+		if in.ExpectedRevision != "" && in.ExpectedRevision != store.SecretScopeRevision(existing) {
+			writeJSON(w, 409, map[string]string{"error": "secret changed; refresh and retry"})
 			return
 		}
 		rec := existing
@@ -364,8 +391,12 @@ func (s *Server) routes(mux *http.ServeMux) {
 			writeJSON(w, 400, map[string]string{"error": "allowedHosts required: list the hosts this secret may be substituted on (use [\"*\"] only if you really want any host)"})
 			return
 		}
-		if err := s.Store.ReplaceSecret(rec); err != nil {
-			writeJSON(w, 500, map[string]string{"error": err.Error()})
+		if err := s.Store.ReplaceSecretIfUnchanged(existing, rec); err != nil {
+			status := 500
+			if errors.Is(err, store.ErrSecretConflict) {
+				status = 409
+			}
+			writeJSON(w, status, map[string]string{"error": err.Error()})
 			return
 		}
 		retried, err := s.seedSecretRules(r.Context(), rec)
@@ -671,6 +702,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 
 	// worker registry (slug↔IP), populated by the host CLI at `piso up`
 	mux.HandleFunc("GET /api/v1/workers", s.handleGetWorkers)
+	mux.HandleFunc("POST /api/v1/applications", s.handleProvisionApplication)
 	mux.HandleFunc("POST /api/v1/workers", s.handlePostWorkers)
 	mux.HandleFunc("DELETE /api/v1/workers/{name}", s.handleDeleteWorker)
 	mux.HandleFunc("POST /api/v1/projects/{slug}/visibility", s.handleProjectVisibility)
@@ -848,9 +880,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func storeRecToSummary(rc store.SecretRec) model.SecretSummary {
 	return model.SecretSummary{
+ GroupID:rc.GroupID, ScopeUnresolved:rc.ScopeUnresolved,
 		ID: rc.ID, Name: rc.Name, Placeholder: rc.Placeholder, Kind: rc.Kind, EnvKey: rc.EnvKey,
 		AllowedHosts: rc.AllowedHosts, Workers: rc.Workers, GatewayOnly: rc.GatewayOnly, CreatedAt: rc.CreatedAt,
-		TechnocoreID: rc.TechnocoreID,
+		TechnocoreID: rc.TechnocoreID, ScopeRevision: store.SecretScopeRevision(rc),
 	}
 }
 

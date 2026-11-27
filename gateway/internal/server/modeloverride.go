@@ -310,7 +310,10 @@ func (s *Server) providerReachableFrom(p *store.PiProviderRec, slug string) (boo
 	if !found {
 		return false, "this provider's secret is not on this gateway yet; save the provider again"
 	}
-	if !store.SecretVisibleToWorker(rec, slug) {
+	if rec.ScopeUnresolved {
+		return false, "this provider's legacy secret scope needs confirmation; open Access → Secrets → Confirm legacy scope before choosing this override"
+	}
+	if !s.Store.SecretVisibleToWorker(rec, slug) {
 		return false, fmt.Sprintf(
 			"the provider's secret is not granted to %s; grant it in Access → Secrets to make this override usable",
 			slug)

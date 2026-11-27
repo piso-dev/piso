@@ -17,27 +17,36 @@ import (
 
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/model"
-	"piso/gateway/internal/patterns"
 	"piso/internal/ownfile"
+	"piso/internal/patterns"
 )
 
 // CurrentStateVersion is written into state.json. Bump when adding a
 // migration in applyMigrations.
-const CurrentStateVersion = 12
+const CurrentStateVersion = 14
 
 // State is the persisted configuration.
 type State struct {
-	Version         int                  `json:"version"`
-	Secrets         []SecretRec          `json:"secrets"`
-	Rules           []RuleRec            `json:"rules"`
-	Domains         []DomainRec          `json:"domains"`
-	Exceptions      []ExceptionRec       `json:"exceptions"`
-	Routes          []RouteRec           `json:"routes"`
-	IngressRequests []IngressRequestRec  `json:"ingressRequests,omitempty"`
-	Workers         []WorkerRec          `json:"workers,omitempty"`
-	Contexts        []WorkerCtx          `json:"contexts,omitempty"`
-	ModelCatalogs   []WorkerModelCatalog `json:"workerModelCatalogs,omitempty"`
-	McpServers      []McpServerRec       `json:"mcpServers,omitempty"`
+	GatewayID        string              `json:"gatewayId,omitempty"`
+	GatewayName      string              `json:"gatewayName,omitempty"`
+	GatewayNames     map[string]string   `json:"gatewayNames,omitempty"`
+	SecretGroups     []model.SecretGroup `json:"secretGroups,omitempty"`
+	SecretGroupSkips map[string]bool     `json:"secretGroupSkips,omitempty"`
+	Version          int                 `json:"version"`
+	Secrets          []SecretRec         `json:"secrets"`
+	Rules            []RuleRec           `json:"rules"`
+	Domains          []DomainRec         `json:"domains"`
+	Exceptions       []ExceptionRec      `json:"exceptions"`
+	Routes           []RouteRec          `json:"routes"`
+	RepoCreations    []RepoCreationRec   `json:"repoCreations,omitempty"`
+	IngressRequests  []IngressRequestRec `json:"ingressRequests,omitempty"`
+	Workers          []WorkerRec         `json:"workers,omitempty"`
+	// SecretLinks holds user-confirmed cross-gateway secret shares; see
+	// SecretLink. Synced copies never carry links: they are confirmed locally.
+	SecretLinks   []SecretLink         `json:"secretLinks,omitempty"`
+	Contexts      []WorkerCtx          `json:"contexts,omitempty"`
+	ModelCatalogs []WorkerModelCatalog `json:"workerModelCatalogs,omitempty"`
+	McpServers    []McpServerRec       `json:"mcpServers,omitempty"`
 	// Telegram is the gateway's Telegram front door: which bot the allow-list
 	// belongs to, the update cursor, and the accounts allowed to talk to it.
 	Telegram   TelegramLink   `json:"telegram,omitempty"`
@@ -179,17 +188,23 @@ func (p *PiProviderRec) AllowedModelIDs() []string {
 
 // JSON-friendly records (this package owns persistence shape).
 type SecretRec struct {
-	Git          *gitaccess.Config `json:"git,omitempty"`
-	GatewayOnly  bool              `json:"gatewayOnly,omitempty"` // never substituted into worker traffic; still replicated to every enrolled gateway
-	ID           string            `json:"id"`
-	Name         string            `json:"name"`
-	Placeholder  string            `json:"placeholder"`
-	Value        string            `json:"value"`
-	Kind         string            `json:"kind,omitempty"` // opaque or provider-specific token
-	EnvKey       string            `json:"envKey,omitempty"`
-	AllowedHosts []string          `json:"allowedHosts,omitempty"`
-	Workers      []string          `json:"workers,omitempty"` // empty or "*" = all workers
-	CreatedAt    time.Time         `json:"createdAt"`
+	// ScopePending records an explicit local authorization awaiting publication.
+	// It is persisted independently of old publication stamps.
+	ScopePending    bool              `json:"scopePending,omitempty"`
+	ScopeVersion    int               `json:"scopeVersion,omitempty"`
+	ScopeUnresolved bool              `json:"scopeUnresolved,omitempty"`
+	GroupID         string            `json:"groupId,omitempty"`
+	Git             *gitaccess.Config `json:"git,omitempty"`
+	GatewayOnly     bool              `json:"gatewayOnly,omitempty"` // never substituted into worker traffic; still replicated to every enrolled gateway
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	Placeholder     string            `json:"placeholder"`
+	Value           string            `json:"value"`
+	Kind            string            `json:"kind,omitempty"` // opaque or provider-specific token
+	EnvKey          string            `json:"envKey,omitempty"`
+	AllowedHosts    []string          `json:"allowedHosts,omitempty"`
+	Workers         []string          `json:"workers,omitempty"` // empty or "*" = all workers
+	CreatedAt       time.Time         `json:"createdAt"`
 	// ContentVersion is the coordinator version this copy was synced at. 0
 	// means the secret has never been published, so it has no base to be
 	// stale against.
@@ -206,6 +221,11 @@ type SecretRec struct {
 	PublishedHash string `json:"publishedHash,omitempty"`
 	// PublishedRecipients are principal IDs wrapped on the last share.
 	PublishedRecipients []string `json:"publishedRecipients,omitempty"`
+	// PublishedScopeRev is the SecretScopeRevision the coordinator last
+	// accepted. Scope-only changes (worker grants, destination hosts) bump
+	// nothing else, so without this stamp a scope edit would never republish
+	// and peers would keep stale restrictions.
+	PublishedScopeRev string `json:"publishedScopeRev,omitempty"`
 	// PublishedEnvKey is the worker env name the coordinator is holding, which
 	// is not necessarily EnvKey: a rename is local metadata, so it neither
 	// changes the plaintext nor bumps ContentVersion. Empty means never
@@ -264,6 +284,7 @@ type RouteRec struct {
 // The proxy resolves a request's origin IP to a worker slug via IPs, so logs
 // are marked with the project slug rather than a generic "worker".
 type WorkerRec struct {
+	Application      bool      `json:"application,omitempty"`      // token-only local application sidecar
 	Name             string    `json:"name"`                       // container name, e.g. "piso-worker-demo"
 	Slug             string    `json:"slug"`                       // project slug, e.g. "demo"
 	Dir              string    `json:"dir,omitempty"`              // host project dir mounted at /workspace
@@ -277,6 +298,16 @@ type WorkerRec struct {
 	ProjectHidden    bool      `json:"projectHidden,omitempty"`    // hidden from the default project stack
 	InternetDisabled bool      `json:"internetDisabled,omitempty"` // true = gateway refuses egress
 	UpdatedAt        time.Time `json:"updatedAt"`
+}
+
+// SecretLink records a user-confirmed cross-gateway share: the local worker
+// DestLabel inherits the secret set of the worker identified by Source on the
+// remote gateway, including future additions, until the link is removed. The
+// link is directional; it never grants the source side anything.
+type SecretLink struct {
+	Source    model.WorkerRef `json:"source"`
+	DestLabel string          `json:"destLabel"`
+	CreatedAt time.Time       `json:"createdAt"`
 }
 
 // WorkerCtx is the worker's live context, reported by piso-context-watch and
@@ -426,6 +457,9 @@ func New(path, logPath, patternsPath, activitiesPath string, maxLog int) (*Store
 		unreachable: map[string][]UnreachablePort{},
 	}
 	if err := s.load(); err != nil {
+		return nil, err
+	}
+	if err := s.recoverRepoCreations(); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
@@ -616,6 +650,11 @@ func (s *Store) IngressRequests() []IngressRequestRec {
 func (s *Store) AddSecret(rec SecretRec) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	rec.Workers = s.qualifyWorkersLocked(rec.Workers)
+	if rec.ScopeVersion == 0 {
+		rec.ScopeVersion = 1
+	}
+	s.applyGroupMembershipLocked(&rec)
 	s.state.Secrets = append(s.state.Secrets, rec)
 	if err := s.save(); err != nil {
 		return err
@@ -696,6 +735,20 @@ func (s *Store) SecretByEnvKey(envKey string) (SecretRec, bool) {
 
 // SecretByPlaceholder returns the first secret with this placeholder.
 func (s *Store) SecretByPlaceholder(placeholder string) (SecretRec, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, rec := range s.state.Secrets {
+		if rec.Placeholder == placeholder {
+			return rec, true
+		}
+	}
+	return SecretRec{}, false
+}
+
+// SecretPlaceholderTaken reports any row that already owns the placeholder,
+// including a revoked tombstone: substitution is keyed by placeholder on every
+// enrolled gateway, so the name stays reserved for the life of the vault.
+func (s *Store) SecretPlaceholderTaken(placeholder string) (SecretRec, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, rec := range s.state.Secrets {
@@ -982,6 +1035,8 @@ func (s *Store) ReplaceSecret(rec SecretRec) error {
 		if existing.ID != rec.ID {
 			continue
 		}
+		rec.Workers = s.qualifyWorkersLocked(rec.Workers)
+		s.applyGroupMembershipLocked(&rec)
 		s.state.Secrets[i] = rec
 		if err := s.save(); err != nil {
 			return err
@@ -1096,6 +1151,11 @@ func HasSuffixWildcard(hosts []string) bool {
 func (s *Store) SyncRulesForSecret(rec SecretRec) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.syncRulesForSecretLocked(rec)
+	return s.save()
+}
+
+func (s *Store) syncRulesForSecretLocked(rec SecretRec) {
 	hosts := CanonicalRuleHosts(rec.AllowedHosts)
 	if rec.GatewayOnly || rec.Revoked {
 		hosts = nil
@@ -1109,7 +1169,6 @@ func (s *Store) SyncRulesForSecret(rec SecretRec) error {
 			SecretID: rec.ID, Host: h, Placeholder: rec.Placeholder,
 		})
 	}
-	return s.save()
 }
 
 func (s *Store) AddRule(rec RuleRec) error {
@@ -1343,6 +1402,11 @@ func (s *Store) Workers() []WorkerRec {
 func (s *Store) UpsertWorker(rec WorkerRec) (WorkerRec, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for _, existing := range s.state.Workers {
+		if existing.Application && (existing.Name == rec.Name || existing.Slug == rec.Slug) {
+			return WorkerRec{}, fmt.Errorf("application identities require their provisioned token")
+		}
+	}
 	rec.UpdatedAt = time.Now().UTC()
 	want := make(map[string]bool, len(rec.IPs))
 	for _, ip := range rec.IPs {

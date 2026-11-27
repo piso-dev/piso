@@ -1,0 +1,72 @@
+# Development only. Requires existing piso_vpc + piso_dns and a running piso gateway.
+# No application proxy variables; only HTTPS port 443 is supported by this PoC.
+#
+# The piso-egress image must already exist locally (tag: piso-egress:dev);
+# Compose uses it with pull_policy: never and neither builds nor pulls it.
+# Set PISO_CA_FILE to the absolute path of the gateway's public CA certificate.
+#
+# Local network access uses explicit, validated allowances:
+#   PISO_EGRESS_LOCAL_TCP   space-separated host:port outbound TCP destinations
+#   PISO_EGRESS_INBOUND_TCP space-separated listening TCP ports
+# Only exact private IPv4 destinations and ports are accepted; there is no
+# subnet bypass. Keep PISO_EGRESS_TOKEN_FILE pointing at the token file that
+# `piso up` wrote under $PISO_DATA/applications/<slug>/token (0600, host-only).
+services:
+  egress:
+    image: piso-egress:dev
+    pull_policy: never
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, SETUID, SETGID, SETPCAP, CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "1"
+      net.ipv6.conf.default.disable_ipv6: "1"
+    # External DNS: Docker keeps 127.0.0.11 for compose names and forwards
+    # everything else to the gateway, which answers allowed names with a
+    # placeholder this namespace redirects back into the adapter (the adapter
+    # CONNECTs by SNI, so the gateway resolves the real destination). The
+    # address is the gateway's pinned piso_dns address (compose/gateway.yaml);
+    # it must match PISO_EGRESS_DNS below, which opens the firewall for it.
+    dns: ["${PISO_DNS_IP:-172.30.98.10}"]
+    environment:
+      PISO_EGRESS_GATEWAY: ${PISO_EGRESS_GATEWAY:-gateway:8080}
+      PISO_EGRESS_DNS: ${PISO_DNS_IP:-172.30.98.10}
+      PISO_EGRESS_LOCAL_TCP: ${PISO_EGRESS_LOCAL_TCP:-}
+      PISO_EGRESS_INBOUND_TCP: ${PISO_EGRESS_INBOUND_TCP:-}
+      PISO_EGRESS_TOKEN_FILE: ${PISO_EGRESS_TOKEN_FILE:?application token from piso up}
+    tmpfs: [/run]
+    read_only: true
+    volumes:
+      - ${PISO_EGRESS_TOKEN_FILE:?application token from piso up}:/run/host-token:ro
+    # piso_dns carries only the DNS hop; the proxy and local allowances stay
+    # on piso_vpc. A second network, never the shared piso_vpc itself.
+    networks: [piso, piso_dns]
+    healthcheck:
+      test: [CMD-SHELL, "test -f /run/piso-egress/ready"]
+      interval: 1s
+      timeout: 1s
+      retries: 30
+  app:
+    image: curlimages/curl:8.14.1
+    user: "10000:10000"
+    entrypoint: [/bin/sh, -c, "sleep 86400"]
+    network_mode: service:egress
+    depends_on:
+      egress:
+        condition: service_healthy
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    environment:
+      CURL_CA_BUNDLE: /piso-ca.pem
+    # For credential-using apps, add an env_file containing only placeholders
+    # for the registered application identity, never real vault values.
+    volumes:
+      - ${PISO_CA_FILE:?Set PISO_CA_FILE to the gateway public CA certificate}:/piso-ca.pem:ro
+networks:
+  piso:
+    external: true
+    name: piso_vpc
+  piso_dns:
+    external: true
+    name: piso_dns

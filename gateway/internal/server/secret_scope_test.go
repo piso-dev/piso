@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"piso/gateway/internal/model"
-	"piso/gateway/internal/store"
 )
 
 func TestSecretWorkerScopeUpdates(t *testing.T) {
@@ -51,7 +50,7 @@ func TestSecretWorkerScopeUpdates(t *testing.T) {
 			if rec.Value != "test-value" {
 				t.Fatal("scope edit changed credential")
 			}
-			if store.SecretVisibleToWorker(rec, "alpha") != tc.alpha || store.SecretVisibleToWorker(rec, "beta") != tc.beta {
+			if s.Store.SecretVisibleToWorker(rec, "alpha") != tc.alpha || s.Store.SecretVisibleToWorker(rec, "beta") != tc.beta {
 				t.Fatal("unexpected worker access")
 			}
 			rules := doJSON(t, h, "GET", "/api/v1/rules", nil)

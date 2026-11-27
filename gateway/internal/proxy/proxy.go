@@ -20,11 +20,12 @@ import (
 	"strings"
 	"time"
 
+	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/model"
-	"piso/gateway/internal/patterns"
 	"piso/gateway/internal/policy"
 	"piso/gateway/internal/scanner"
 	"piso/gateway/internal/store"
+	"piso/internal/patterns"
 )
 
 // headerTimeout is how long the forwarding client waits for origin response
@@ -308,8 +309,10 @@ func (h *Handler) Replay(ctx context.Context, rec store.Record) (*http.Response,
 
 // decide is the scan + policy step shared by process and Replay.
 func (h *Handler) decide(req *http.Request, scheme string, body []byte) model.Decision {
+	wid := h.workerID(req)
+	acc := h.Store.AccessFor(wid)
 	scan := scanner.ScanRequest(req, scanner.Options{
-		Worker: h.workerID(req), Secrets: h.scanSecrets(), Patterns: h.Patterns,
+		Worker: wid, Secrets: h.scanSecrets(), Patterns: h.Patterns,
 	})
 	return policy.Decide(policy.Input{
 		Method: req.Method, Schema: scheme, Host: req.URL.Hostname(), Path: req.URL.Path,
@@ -318,7 +321,10 @@ func (h *Handler) decide(req *http.Request, scheme string, body []byte) model.De
 		Rules:               recRules(h.Store),
 		Domains:             recDomains(h.Store),
 		Exceptions:          recExceptions(h.Store),
-		Worker:              h.workerID(req),
+		Worker:              wid,
+		Workers:             acc.Workers,
+		SecretGroupIDs:      acc.Groups,
+		SecretAccessRefs:    acc.Refs,
 	})
 }
 
@@ -348,6 +354,10 @@ func (h *Handler) process(ctx context.Context, req *http.Request, scheme string)
 		}, false
 	}
 
+	if workerRepoCreationBlocked(req, h.Store) {
+		h.Store.AppendLog(store.Record{ID: recID(), Worker: h.workerID(req), Slug: h.workerID(req), Ts: time.Now().UTC(), Method: req.Method, Scheme: scheme, Host: req.URL.Hostname(), Path: req.URL.RequestURI(), Action: string(model.ActionBlock), Status: http.StatusForbidden, Reasons: []string{"repository-creation-gateway-only"}})
+		return &http.Response{StatusCode: http.StatusForbidden, Status: "403 Forbidden", Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{"X-Piso-Reason": {"repository-creation-gateway-only"}}, Body: io.NopCloser(strings.NewReader("Use propose_git_repo_creation; repository creation is gateway-only")), Request: req, Close: true}, false
+	}
 	dec := h.decide(req, scheme, body)
 	scan := scanner.ScanRequest(req, scanner.Options{
 		Worker: h.workerID(req), Secrets: h.scanSecrets(), Patterns: h.Patterns,
@@ -694,7 +704,20 @@ func isRetryableUpstream(err error) bool {
 // rewritten: a whole-body ReplaceAll would leak the real secret to the model
 // whenever chat text mentioned the same piso_ token (including the provider
 // key sitting in Authorization). Pass the original body bytes from process.
+func workerRepoCreationBlocked(req *http.Request, st *store.Store) bool {
+	for _, rec := range st.Secrets() {
+		if rec.Kind == gitaccess.Kind && rec.Git != nil && gitaccess.IsCreationEndpoint(req.Method, req.URL, *rec.Git) {
+			return true
+		}
+	}
+	return false
+}
+
 func applySubstitution(req *http.Request, origBody []byte, dec model.Decision, st *store.Store, scan scanner.Result) error {
+	// Also protect host-triggered replays of worker traffic.
+	if workerRepoCreationBlocked(req, st) {
+		return fmt.Errorf("repository creation is gateway-only")
+	}
 	pm := placeholderMap(st)
 	if len(dec.Substituted) == 0 {
 		return nil
@@ -831,7 +854,7 @@ func placeholderMap(st *store.Store) map[string]model.Secret {
 		if r.Placeholder != "" {
 			out[r.Placeholder] = model.Secret{
 				ID: r.ID, Name: r.Name, Placeholder: r.Placeholder, Value: r.Value, Kind: r.Kind,
-				Workers: r.Workers, AllowedHosts: r.AllowedHosts, GatewayOnly: r.GatewayOnly,
+				Workers: r.Workers, AllowedHosts: r.AllowedHosts, GatewayOnly: r.GatewayOnly, GroupID: r.GroupID, ScopeUnresolved: r.ScopeUnresolved,
 			}
 		}
 	}

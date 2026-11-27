@@ -49,19 +49,23 @@ func TestWritePlaceholdersEnv(t *testing.T) {
 }
 
 func TestSecretVisibleToWorker(t *testing.T) {
+	st, err := New(filepath.Join(t.TempDir(), "state.json"), "", "", "", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
 	all := SecretRec{EnvKey: "A_KEY", Placeholder: "piso_a"}
-	if !SecretVisibleToWorker(all, "proj-a") || !SecretVisibleToWorker(all, "proj-b") {
+	if !st.SecretVisibleToWorker(all, "proj-a") || !st.SecretVisibleToWorker(all, "proj-b") {
 		t.Fatal("empty workers should be visible to all")
 	}
 	star := SecretRec{EnvKey: "A_KEY", Placeholder: "piso_a", Workers: []string{"*"}}
-	if !SecretVisibleToWorker(star, "proj-b") {
+	if !st.SecretVisibleToWorker(star, "proj-b") {
 		t.Fatal("* should be visible to all")
 	}
 	scoped := SecretRec{EnvKey: "A_KEY", Placeholder: "piso_a", Workers: []string{"proj-a"}}
-	if !SecretVisibleToWorker(scoped, "proj-a") || SecretVisibleToWorker(scoped, "proj-b") {
+	if !st.SecretVisibleToWorker(scoped, "proj-a") || st.SecretVisibleToWorker(scoped, "proj-b") {
 		t.Fatal("scoped visibility")
 	}
-	if SecretVisibleToWorker(SecretRec{Placeholder: "piso_a"}, "proj-a") {
+	if st.SecretVisibleToWorker(SecretRec{Placeholder: "piso_a"}, "proj-a") {
 		t.Fatal("missing env key should be hidden")
 	}
 }
@@ -135,5 +139,37 @@ func TestValidEnvKey(t *testing.T) {
 	}
 	if ValidEnvKey("") || ValidEnvKey("1A") || ValidEnvKey("A-B") || ValidEnvKey("A B") {
 		t.Fatal("expected invalid")
+	}
+}
+
+// A worker can receive the same environment key at several scopes. The most
+// specific grant must win, so a group secret overrides a global one and a
+// direct grant overrides both.
+func TestRenderPlaceholdersEnvPrecedence(t *testing.T) {
+	global := SecretRec{ID: "gl", EnvKey: "API_KEY", Placeholder: "piso_global", Value: "v"}
+	group := SecretRec{ID: "gr", EnvKey: "API_KEY", Placeholder: "piso_group", Value: "v", GroupID: "grp"}
+	direct := SecretRec{ID: "dr", EnvKey: "API_KEY", Placeholder: "piso_direct", Value: "v", Workers: []string{"alpha"}}
+
+	got := renderForWorker([]SecretRec{global, group, direct}, "alpha", nil, "grp")
+	if !strings.Contains(got, "API_KEY=piso_direct") || strings.Contains(got, "piso_group") || strings.Contains(got, "piso_global") {
+		t.Fatalf("direct grant should win:\n%s", got)
+	}
+
+	got = renderForWorker([]SecretRec{global, group}, "beta", nil, "grp")
+	if !strings.Contains(got, "API_KEY=piso_group") || strings.Contains(got, "piso_global") {
+		t.Fatalf("group should override global:\n%s", got)
+	}
+
+	// Shadowing is per worker: a non-member still gets the global grant.
+	got = renderForWorker([]SecretRec{global, group}, "gamma", nil, "")
+	if !strings.Contains(got, "API_KEY=piso_global") {
+		t.Fatalf("non-member should keep the global grant:\n%s", got)
+	}
+
+	// A different key is not shadowed by another key's precedence.
+	other := SecretRec{ID: "ot", EnvKey: "OTHER_KEY", Placeholder: "piso_other", Value: "v"}
+	got = renderForWorker([]SecretRec{global, group, other}, "gamma", nil, "")
+	if !strings.Contains(got, "API_KEY=piso_global") || !strings.Contains(got, "OTHER_KEY=piso_other") {
+		t.Fatalf("distinct keys must both appear:\n%s", got)
 	}
 }

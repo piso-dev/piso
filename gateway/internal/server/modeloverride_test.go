@@ -124,6 +124,28 @@ func TestModelOverrideRejectsUnscopedProvider(t *testing.T) {
 	}
 }
 
+func TestModelOverrideExplainsLegacyScopeConfirmation(t *testing.T) {
+	s := overrideTestServer(t)
+	secret, _ := s.Store.SecretByID("sec_aiml")
+	secret.ScopeUnresolved = true
+	secret.AllowedHosts = []string{"aiml.example.test"}
+	if err := s.Store.ReplaceSecret(secret); err != nil {
+		t.Fatal(err)
+	}
+	rec := putOverride(t, s, "demo", "piso-aiml")
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "legacy secret scope needs confirmation") {
+		t.Fatalf("misleading warning: %d %s", rec.Code, rec.Body.String())
+	}
+	secret, _ = s.Store.SecretByID("sec_aiml")
+	if _, err := s.Store.UpdateSecretScope(secret.ID, store.SecretScopeRevision(secret), "selected", []string{"demo"}); err != nil {
+		t.Fatal(err)
+	}
+	rec = putOverride(t, s, "demo", "piso-aiml")
+	if rec.Code != 200 {
+		t.Fatalf("confirmed provider rejected: %s", rec.Body.String())
+	}
+}
+
 func TestModelOverrideValidation(t *testing.T) {
 	s := overrideTestServer(t)
 	for _, tc := range []struct {

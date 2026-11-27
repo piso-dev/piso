@@ -56,7 +56,7 @@ func TestGitSealedEnvelopeRoundTrip(t *testing.T) {
 	if len(received.AllowedHosts) != 1 || received.AllowedHosts[0] != "git.example.test" {
 		t.Fatalf("public metadata overrode sealed host: %+v", received.AllowedHosts)
 	}
-	if !store.SecretVisibleToWorker(received, "demo") || store.SecretVisibleToWorker(received, "other") {
+	if !peer.SecretVisibleToWorker(received, "demo") || peer.SecretVisibleToWorker(received, "other") {
 		t.Fatal("worker assignment lost in sharing")
 	}
 	roundTrip, ok := sharePlaintext(peer, received)

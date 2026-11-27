@@ -60,7 +60,7 @@
         cursor: pointer;
       }
       button:disabled {
-        cursor: wait;
+        cursor: not-allowed;
         opacity: 0.55;
       }
       a {
@@ -557,6 +557,24 @@
       .toolbar input {
         width: 100%;
       }
+      #secretWorkerFilter { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+      #secretWorkerFilter .worker-combobox { position: relative; }
+      #secretWorkerFilter input { width: 250px; max-width: 100%; }
+      #secretWorkerFilter input,
+      #secretWorkerFilter button,
+      body:has(#secretViews) .toolbar .search input { height: 42px; }
+      .secret-selection-empty { min-height: 320px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 32px; border: 1px dashed var(--line); }
+      .secret-selection-empty p { max-width: 52ch; }
+      #groupPick .subnav { margin: 14px 0; }
+      #groupList { max-height: 220px; overflow-y: auto; }
+      #groupList label { display: flex; flex-direction: row; align-items: center; gap: 10px; padding: 10px 0; }
+      #groupList input { width: auto; }
+      #groupPick input[type="search"] { margin-bottom: 12px; }
+      #groupCreate > label { display: block; margin-bottom: 12px; }
+      #groupCreate input[type="text"] { width: 100%; box-sizing: border-box; }
+      #groupCreate #workerSearch { margin-top: 12px; }
+      #groupCreate #workerList { margin-bottom: 14px; }
+      #secretWorkerOptions { position: absolute; top: 100%; left: 0; right: 0; z-index: 10; }
       .toolbar .count {
         margin-left: auto;
         font-size: 12px;
@@ -1114,7 +1132,7 @@
       .task-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 18px 0; border-bottom: 1px solid var(--line); text-decoration: none; }
       .task-row strong { overflow-wrap: anywhere; min-width: 0; }
       .task-pagination { padding-top: 24px; }
-      .task-pagination button:disabled { cursor: default; }
+      .task-pagination button:disabled { cursor: not-allowed; }
       .task-detail { max-width: 76ch; border-left: 3px solid var(--type, var(--line)); padding-left: 20px; }
       .task-detail section, .task-update { margin-top: 24px; }
       /* Updates is a section like any other, but its heading used to sit flush
@@ -1789,6 +1807,26 @@
         background: var(--blue);
         color: #fff;
       }
+      /* Create-group picker: a fat radio per worker. Fills green when the
+         worker is selected; the legacy scope dialog keeps labelled buttons. */
+      #groupScope .worker-toggle {
+        width: 22px;
+        height: 22px;
+        min-width: 22px;
+        padding: 0;
+        box-sizing: border-box;
+        flex: none;
+        background: var(--inset);
+        font-size: 0;
+      }
+      #groupScope .worker-toggle.on {
+        background: var(--green);
+        color: transparent;
+      }
+      #groupScope .worker-toggle:focus-visible {
+        outline: 2px solid var(--blue);
+        outline-offset: 1px;
+      }
       .suggestions {
         list-style: none;
         margin: 0;
@@ -2356,6 +2394,9 @@
       .git-panel-count { color:var(--muted); font-size:11.5px; margin:0 0 3px; }
       .git-card fieldset { border:0; padding:0; margin:0; min-width:0; }
       .git-card .field { display:flex; flex-direction:column; gap:6px; margin:14px 0; }
+      /* The wizard checkboxes are inline inside their span, so the box and its
+         text share one line; middle-align the 18px box to the 13px label. */
+      .git-card .field span input[type="checkbox"] { vertical-align: middle; margin-right: 2px; }
       .git-card p { max-width:76ch; }
       .git-hints label { display:flex; justify-content:space-between; align-items:center; gap:16px; border-bottom:1px solid var(--line); padding:10px 0; }
       .git-hints select { flex:0 0 130px; }
@@ -2464,12 +2505,14 @@
         mcp: "mcp",
         mcpPending: "mcp/pending",
         git: "git",
+        repoCreations: "git/repo-creations",
         connections: "connections",
         aiBoost: "ai-boost",
         whitenoise: "whitenoise",
         telegram: "telegram",
         telegramAssignments: "telegram/assignments",
         secrets: "secrets",
+        secretGroups: "secret-groups",
         provider: "pi-provider",
         modelOverrides: "model-overrides",
         rules: "rules",
@@ -3239,7 +3282,7 @@
         return job;
       }
       async function refresh(keys = Object.keys(endpoints)) {
-        const wanted = [...new Set([...keys, ...(keys.includes("telegram") ? ["telegramAssignments"] : [])])];
+        const wanted = [...new Set([...keys, ...(keys.includes("telegram") ? ["telegramAssignments"] : []), ...(keys.includes("secrets") ? ["secretGroups"] : [])])];
         const wasReady = coordinatorState().ready;
         // Learn the pairing state first, so an unpaired gateway never sends a
         // request for a coordinator-owned view that can only be refused.
@@ -3296,7 +3339,8 @@
         const n =
           list("asks").length +
           list("plans").length +
-          list("mcpPending").length;
+          list("mcpPending").length +
+          list("repoCreations").filter(r => ["proposed", "failed", "unknown", "creating"].includes(r.status)).length;
         $("#attentionCount").textContent = n || "";
         $("#blockedCount").textContent =
           list("requests").filter((r) => r.action === "block").length || "";
@@ -3380,7 +3424,7 @@
         // page renders: a task must not stay out of the queue because a tab was
         // navigated away from.
         if (!location.hash.startsWith("#/tasks/")) stopViewBeat();
-        const parts = location.hash.replace(/^#\//, "").split("/");
+        const parts = location.hash.replace(/^#\//, "").split("?")[0].split("/");
         if (parts[0] === "access" && parts[1] === "github") { location.replace("#/access/git"); return; }
         if (gitDraft && !(parts[0] === "access" && parts[1] === "git")) gitDraft = null;
         // "Needs you" is the board's first column now. Old links, bookmarks and
@@ -3866,9 +3910,42 @@
           <div class="card-actions">${verbs}</div>
         </article>`;
       }
+      function repoCreationCard(r) {
+        const status = r.status === "failed" ? "Approved · Creation failed" : r.status === "creating" ? "Approved · Creating" : r.status === "unknown" ? "Creation outcome unknown" : r.status;
+        const verbs = r.status === "proposed" ? button("Approve and create", "repo-approve", r.id, "primary") + button("Reject", "repo-reject", r.id) : r.status === "failed" && r.retryable ? button("Retry approved creation", "repo-retry", r.id) : "";
+        return `<article class="card inbox" data-type="proposal" data-key="repo-${esc(r.id)}">
+          <div class="card-top"><span class="card-title">Create repository ${esc(r.owner)}/${esc(r.name)}</span></div>
+          <div class="card-kicker"><span class="type-chip">Repository creation</span>${badge(status, r.error ? "bad" : "info")}<span>${esc(r.visibility)}</span><span>${esc(r.slug)}</span></div>
+          <p class="card-note"><code>${esc(r.baseURL)}</code> · ${esc(r.ownerType)} · revision ${esc(r.revision)}</p>
+          ${r.description ? `<p>${esc(r.description)}</p>` : ""}<p class="card-note">${esc(r.rationale)}</p>
+          ${r.error ? `<p class="notice error" role="alert">${esc(r.error)}</p>` : ""}
+          ${r.status === "creating" ? '<p class="card-note">Execution was started. Do not resubmit; wait for the gateway result.</p>' : ""}
+          ${r.repository ? `<p><code>${esc(r.repository.cloneURL)}</code></p>` : ""}
+          <div class="card-actions">${verbs}</div></article>`;
+      }
+      const repoDecisionBusy = new Set();
+      async function repoDecision(name, id, source) {
+        if (repoDecisionBusy.has(id)) return;
+        const r = list("repoCreations").find(r => r.id === id);
+        if (!r) return;
+        repoDecisionBusy.add(id);
+        if (source) source.disabled = true;
+        try {
+          await api("git/repo-creations/" + enc(id) + "/" + name, "POST", {expectedRevision: r.revision}, 35000);
+          notify(name === "reject" ? "Repository proposal rejected." : "Repository created.");
+        } catch (error) {
+          if (error.body?.request) data.repoCreations = list("repoCreations").map(r => r.id === id ? error.body.request : r);
+          notify(error.message);
+        } finally {
+          repoDecisionBusy.delete(id);
+          await changed(["repoCreations", "activities"]);
+        }
+      }
       function inboxCards() {
         const cards = [];
         const seen = new Set();
+        for (const r of list("repoCreations"))
+          if (["proposed", "failed", "unknown"].includes(r.status)) cards.push(repoCreationCard(r));
         for (const a of list("asks")) {
           const task = a.taskId ? allBoardTasks().find((t) => t.id === a.taskId) : null;
           if (task && !seen.has(task.id)) {
@@ -3908,9 +3985,9 @@
           {def: BOARD[0], cards: inboxCards()},
           {def: BOARD[1], cards: queued.map((t) => taskCard(t))},
           {def: BOARD[2], cards: taskUI.active.filter(paused).map((t) => taskCard(t))},
-          {def: BOARD[3], cards: byStatus("working")},
+          {def: BOARD[3], cards: [...byStatus("working"), ...list("repoCreations").filter(r => r.status === "creating").map(repoCreationCard)]},
           {def: BOARD[4], cards: byStatus("waiting")},
-          {def: BOARD[5], cards: taskUI.finished.map((t) => taskCard(t))},
+          {def: BOARD[5], cards: [...taskUI.finished.map((t) => taskCard(t)), ...list("repoCreations").filter(r => ["created", "rejected"].includes(r.status)).map(repoCreationCard)]},
         ];
       }
       function boardMarkup() {
@@ -3970,7 +4047,7 @@
       }
       function renderTasks() {
         const gate = coordinatorNotice("Tasks");
-        if (gate) return replaceContent(gate);
+        if (gate) return replaceContent(gate + boardMarkup());
         // Before the first pairing snapshot, "no tasks" would be a lie.
         if (!coordinatorState().known)
           return replaceContent('<p role="status">Loading tasks…</p>');
@@ -4867,8 +4944,10 @@
           });
         const fields = task
           ? taskDraftFields(task) + note("Further instructions for the worker (optional)", false)
-          : note(hostAsk && decision === "completed" ? "What did the command print?" : spec.label,
-              !!spec.required || (hostAsk && decision === "completed"));
+          : note(hostAsk && decision === "completed"
+            ? "What did the command print? (optional)"
+            : spec.label,
+            !!spec.required);
         formDialog(
           spec.title,
           proposal
@@ -5377,6 +5456,7 @@ function gitStart(id = '') {
     tokenType: connection?.config.tokenType || 'user',
     baseURL: connection?.config.baseURL || 'https://github.com',
     hints: {...(connection?.config.hints || {})}, confirmHost: false,
+    allowRepoCreationWithoutApproval: !!connection?.config.allowRepoCreationWithoutApproval,
     error: '', busy: false,
   };
   gitRedraw();
@@ -5437,7 +5517,7 @@ function gitWizard() {
   if (d.step === 0) body = `<p>The real token stays in the gateway. Workers receive a placeholder.</p>${gitInput('name', 'Connection name')}${gitInput('token', d.id ? 'Replacement token (leave blank to keep)' : 'Token', 'password')}${gitInput('envKey', 'Worker environment key', 'text', 'Use GH_TOKEN for your default GitHub credential, or a unique key for explicit selection. Use TEA_TOKEN for your default Gitea credential.')}${gitInput('workers', 'Workers', 'text', 'Comma-separated project slugs. Empty means all workers.')}`;
   if (d.step === 1) body = `<p>Select the server and credential type. Token formats are hints, not proof of identity or permissions.</p><label class="field full">Provider<select data-git-field="provider">${[['github','GitHub'],['gitea','Gitea']].map(([v,t])=>`<option value="${v}" ${d.provider === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label><label class="field full">Credential type<select data-git-field="tokenType"><option value="user" ${d.tokenType === 'user' ? 'selected' : ''}>User token (PAT or supplied OAuth token)</option>${d.provider === 'github' ? `<option value="installation" ${d.tokenType === 'installation' ? 'selected' : ''}>GitHub installation token</option>` : ''}</select></label><p>No sign-in, bot provisioning, invitations, or forks are performed by Piso.</p>`;
   if (d.step === 2) body = `${gitInput('baseURL', 'Instance URL', 'url', 'HTTPS is required. Gitea may include a deployment path; GitHub Enterprise uses the instance origin.')}<p>No token has been sent to this host. Saving binds substitution to the confirmed destinations.</p><label class="field full"><span><input type="checkbox" data-git-field="confirmHost" ${d.confirmHost ? 'checked' : ''}> I allow this credential to be sent to <strong id="git-destinations">${esc(gitDestinations(d))}</strong>.</span></label>`;
-  if (d.step === 3) body = `<p class="notice">Operator-provided guidance; not verified or enforced by Piso. The Git server authorizes every operation. Unknown means no guidance was provided.</p><div class="git-hints">${gitCapabilities.map(([key,label])=>`<label>${esc(label)}<select data-git-hint="${key}">${[['unknown','Unknown'],['allowed','Allowed'],['denied','Not allowed']].map(([v,t])=>`<option value="${v}" ${(d.hints[key] || 'unknown') === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>`).join('')}</div>`;
+  if (d.step === 3) body = `<p class="notice">Operator-provided guidance; not verified or enforced by Piso. The Git server authorizes every operation. Unknown means no guidance was provided.</p><label class="field full"><span><input type="checkbox" data-git-field="allowRepoCreationWithoutApproval" ${d.allowRepoCreationWithoutApproval ? 'checked' : ''}> Allow repository creation without approval</span><small>When enabled, gateway creation runs immediately with no proposal card. The token and account must have repository-creation permissions on the Git server. When disabled, a human must approve each proposal.</small></label><div class="git-hints">${gitCapabilities.map(([key,label])=>`<label>${esc(label)}<select data-git-hint="${key}">${[['unknown','Unknown'],['allowed','Allowed'],['denied','Not allowed']].map(([v,t])=>`<option value="${v}" ${(d.hints[key] || 'unknown') === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>`).join('')}</div>`;
   return `<div class="git-flow" id="git-wizard"><nav class="git-spine" aria-label="Git token setup steps"><ol>${spine}</ol></nav><section class="git-card" data-state="${d.error ? 'blocked' : 'active'}" aria-labelledby="git-step-title" aria-busy="${d.busy}"><p class="git-panel-count">Step ${d.step + 1} of 4</p><h3 id="git-step-title" tabindex="-1">${esc(gitStepTitles[d.step])}</h3><fieldset ${d.busy ? 'disabled' : ''}>${body}</fieldset>${d.error ? `<p class="notice error" role="alert">${esc(d.error)}</p>` : ''}<div class="actions">${button('Cancel','git-cancel')}${d.step ? button('Back','git-goto',String(d.step - 1)) : ''}${d.step < 3 ? button('Next','git-goto',String(d.step + 1),'primary') : button(d.busy ? 'Saving…' : 'Save connection','git-save','','primary')}</div></section></div>`;
 }
 async function gitSave() {
@@ -5451,7 +5531,7 @@ async function gitSave() {
     await api('git' + (d.id ? '/' + enc(d.id) : ''), d.id ? 'PUT' : 'POST', {
       name: d.name.trim(), token: d.token, envKey: d.envKey.trim(),
       workers: d.workers.split(',').map(x=>x.trim()).filter(Boolean), confirmHost: d.confirmHost,
-      config: {provider:d.provider,tokenType:d.tokenType,baseURL:d.baseURL.trim(),hints:d.hints},
+      config: {provider:d.provider,tokenType:d.tokenType,baseURL:d.baseURL.trim(),hints:d.hints,allowRepoCreationWithoutApproval:d.allowRepoCreationWithoutApproval},
     });
     if (d.id) gitProbes.delete(d.id);
     gitDraft = null;
@@ -5799,13 +5879,92 @@ function gitBindInputs() {
           await changed(["whitenoise"]);
         });
       }
+      function secretView() {
+        const p = new URLSearchParams(window.location.hash.split("?")[1] || "");
+        const mode = p.get("mode") || (p.has("worker") ? "worker" : p.has("group") ? "group" : "all");
+        return {mode: ["worker", "group"].includes(mode) ? mode : "all", worker: p.get("worker") || "", group: p.get("group") || ""};
+      }
+      function focusedSecretWorker() { return secretView().mode === "worker" ? secretView().worker : ""; }
+      function focusSecretScope(mode, id = "") {
+        const p = new URLSearchParams();
+        if (mode !== "all") p.set("mode", mode);
+        if (id && mode !== "all") p.set(mode, id);
+        window.location.hash = "#/access/secrets" + (p.size ? "?" + p : "");
+      }
+      function focusSecretWorker(slug) { focusSecretScope("worker", slug); }
+      function secretGroups() { return data.secretGroups?.groups || []; }
+      function workerSecretGroup(slug) {
+        const worker = list("workers").find(w => w.slug === slug);
+        return secretGroups().find(g => (g.members || []).some(m => worker?.principalId ? m.workerId === worker.principalId : false));
+      }
+      function secretWorkerChoices() {
+        const workers = new Map();
+        list("workers").filter(w => w.slug).forEach(w => workers.set(w.slug.toLowerCase(), {slug:w.slug, name:w.name || w.slug}));
+        list("secrets").forEach(s => (s.workers || []).filter(w => w && w !== "*" && !w.includes("@gateway:")).forEach(slug => {
+          if (!workers.has(slug.toLowerCase())) workers.set(slug.toLowerCase(), {slug, name:"Saved grant · offline worker"});
+        }));
+        return [...workers.values()].sort((a,b) => a.slug.localeCompare(b.slug));
+      }
+      function mountSecretFilters() {
+        const toolbar = $("#search")?.closest(".toolbar");
+        if (!toolbar) return;
+        const state = secretView();
+        if (!$("#secretViews")) {
+          const tabs = document.createElement("div");
+          tabs.id = "secretViews";
+          tabs.className = "subnav";
+          tabs.setAttribute("aria-label", "Secret view");
+          tabs.innerHTML = [["all", "All secrets"], ["group", "By group"]].map(([id,label]) => `<button type="button" data-action="secret-view" data-id="${id}">${label}</button>`).join("");
+          toolbar.before(tabs);
+        }
+        $("#secretViews").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.id === state.mode)));
+        let box = $("#secretWorkerFilter");
+        if (box?.dataset.mode !== state.mode) { box?.remove(); box = null; }
+        if (state.mode === "all") return;
+        const groupMode = state.mode === "group";
+        const choices = () => groupMode ? secretGroups().map(g => ({id:g.id, label:g.name + " (" + g.id + ")"})) : secretWorkerChoices().map(w => ({id:w.slug, label:w.slug}));
+        const selected = groupMode ? state.group : state.worker;
+        if (!box) {
+          box = document.createElement("div");
+          box.id = "secretWorkerFilter";
+          box.dataset.mode = state.mode;
+          box.innerHTML = `<div class="worker-combobox"><input id="secretWorkerInput" type="text" role="combobox" aria-label="Select ${state.mode}" aria-autocomplete="list" aria-expanded="false" aria-controls="secretWorkerOptions" placeholder="Select ${state.mode}…" autocomplete="off"><ul id="secretWorkerOptions" class="suggestions" role="listbox" hidden></ul></div>${button("Clear " + state.mode, "secret-scope-clear", "", "quiet")}`;
+          $("#search").closest("label").after(box);
+          const input = $("#secretWorkerInput");
+          const pick = label => { const item = choices().find(c => c.label === label); if (item) focusSecretScope(state.mode, item.id); };
+          const choose = () => {
+            const value = input.value.trim();
+            const item = choices().find(c => c.label.toLowerCase() === value.toLowerCase());
+            input.setCustomValidity(value && !item ? "Select a " + state.mode + " from the suggestions." : "");
+            if (input.checkValidity()) focusSecretScope(state.mode, item?.id || ""); else input.reportValidity();
+          };
+          attachSuggest(input, $("#secretWorkerOptions"), {getItems: () => choices().map(c => c.label), onPick: pick});
+          input.onfocus = () => input.dispatchEvent(new Event("input"));
+          input.addEventListener("input", () => input.setCustomValidity(""));
+          input.onchange = choose;
+          input.addEventListener("keydown", e => { if (e.key === "Enter" && !e.defaultPrevented) { e.preventDefault(); choose(); } });
+        }
+        if (document.activeElement !== $("#secretWorkerInput")) $("#secretWorkerInput").value = choices().find(c => c.id === selected)?.label || "";
+        $("#secretWorkerFilter [data-action]").disabled = !selected;
+      }
       function renderSettings() {
         const [title, description, add, act] = intros[sub];
+        const worker = sub === "secrets" ? focusedSecretWorker() : "";
+        const scope = sub === "secrets" ? secretView() : {mode:"all"};
+        const group = scope.mode === "group" ? secretGroups().find(g => g.id === scope.group) : null;
+        const needsSelection = sub === "secrets" && ((scope.mode === "worker" && !worker) || (scope.mode === "group" && !group));
+        if (sub === "secrets") mountSecretFilters();
         let rows = list(sub);
         const actions = [
-          add ? button(add, act, "", "primary") : "",
+          add ? `<button type="button" class="primary" data-action="${worker ? "worker-secret-add" : act}" data-id="${esc(worker)}" ${needsSelection ? "disabled" : ""}>${esc(add)}</button>` : "",
+          ...(worker ? [button("Use existing secret", "worker-secret-grant", worker), button("Copy placeholder env", "worker-env-copy", worker)] : []),
         ].filter(Boolean);
         const intro = `<div class="section-intro"><div><h2>${title}</h2><p>${description}</p></div>${actions.length ? `<div class="intro-actions">${actions.join("")}</div>` : ""}</div>`;
+        if (needsSelection) {
+          count(0);
+          return replaceContent(intro + `<section class="secret-selection-empty"><h3>Select a ${scope.mode} to view secrets</h3><p>Choose a ${scope.mode} above to see its secrets and add a scoped credential.</p></section>`);
+        }
+        if (group) rows = rows.filter(r => r.groupId === group.id || (group.secretIds || []).includes(r.technocoreId));
         if (sub === "git") return renderGit(intro);
         if (sub === "aiBoost") return renderBoostReview(intro);
         if (sub === "telegram") return renderTelegram(intro);
@@ -5838,6 +5997,18 @@ function gitBindInputs() {
               (providers.length ? overrideSection() : ""),
           );
         }
+        let workerSummary = "";
+        if (worker) {
+          rows = rows.filter(r => secretVisible(r, worker));
+          const all = rows.filter(globalSecret).length;
+          workerSummary = `<div class="notice" role="status"><strong>Configured environment for ${esc(worker)}</strong><p>Showing ${rows.length} secrets: ${rows.length - all} granted to this worker, ${all} available to all workers. Running processes are unchanged; reload the environment or recreate application containers.</p></div>` +
+            environmentCollisions(worker).map(([key, secrets]) => `<p class="notice error" role="alert">Collision: ${esc(key)} belongs to ${esc(secrets.map(s => s.name).join(", "))} at the same scope. Resolve it before relying on this environment.</p>`).join("") +
+            environmentOverrides(worker).map(([key, winners, losers]) => `<p class="notice">${esc(key)}: ${esc(winners.map(s => s.name).join(", "))} overrides ${esc(losers.map(s => s.name).join(", "))} for this worker.</p>`).join("");
+          if (workerSecretGroup(worker)) {
+            const group = workerSecretGroup(worker);
+            if (group) workerSummary += `<p class="notice">Secret group: ${esc(group.name)} — ${group.secretIds?.length || 0} shared secrets, ${group.members.length} members. ${button("Manage group", "secret-groups", worker, "small")}</p>`;
+          }
+        }
         rows = rows.filter((r) =>
           matches(
             ...Object.entries(r)
@@ -5856,9 +6027,9 @@ function gitBindInputs() {
             const del = (name, id = r.id) =>
               button("Delete", "delete-" + name, id, "small danger");
             if (sub === "secrets") {
-              title = r.name;
-              description = r.envKey;
-              status = badge("Vault");
+              title = worker ? r.envKey : r.name;
+              description = worker ? r.name : r.envKey;
+              status = r.scopeUnresolved ? badge("Legacy scope needs confirmation", "warn") : badge(worker ? (globalSecret(r) ? "All current and future workers" : "This worker") : "Vault");
               body = facts([
                 ["ID", r.id],
                 ["Environment key", r.envKey],
@@ -5869,11 +6040,16 @@ function gitBindInputs() {
                     ? r.allowedHosts
                     : "No host rules listed",
                 ],
-                ["Workers", r.workers?.length ? r.workers : "All workers"],
+                ["Granted to", r.scopeUnresolved ? "Blocked until scope is confirmed" : r.gatewayOnly ? "Gateway only" : globalSecret(r) ? "All current and future workers" : r.workers],
               ]);
               actions =
-                button("Edit secret", "secret-edit", r.id, "small") +
-                del("secrets");
+                button("Edit credential", "secret-edit", r.id, "small") +
+                (worker
+                  ? globalSecret(r)
+                    ? button("Manage global access", "secret-scope", r.id, "small")
+                    : button("Remove access", "worker-secret-remove", JSON.stringify([worker, r.id]), "small danger")
+                  : button(r.scopeUnresolved ? "Confirm legacy scope" : "Manage access", "secret-scope", r.id, "small") +
+                    button("Delete credential", "delete-secrets", r.id, "small danger"));
             }
             if (sub === "mcp") {
               title = r.name;
@@ -5930,7 +6106,8 @@ function gitBindInputs() {
                   r.name,
                   "small " + (r.internetDisabled ? "" : "danger"),
                 ) +
-                button("Inspect traffic", "project-traffic", r.name, "small");
+                button("Inspect traffic", "project-traffic", r.name, "small") +
+                button("Secrets & environment", "worker-secrets", r.slug, "small");
             }
             if (sub === "routes") {
               title = r.name;
@@ -6043,13 +6220,13 @@ function gitBindInputs() {
           })
           .join("");
         replaceContent(
-          intro +
+          intro + workerSummary +
             (content ||
               empty(
                 query
                   ? "No matches"
                   : loaded.has(sub)
-                    ? "Nothing configured here yet"
+                    ? worker ? "No secrets configured for " + worker : "Nothing configured here yet"
                     : "Data not available yet",
                 query
                   ? "Try another search."
@@ -6064,11 +6241,18 @@ function gitBindInputs() {
       async function changed(keys) {
         await refresh([...new Set([...keys, ...(keys.includes("telegram") ? ["secrets"] : [])])]);
       }
-      function secretForm(id) {
-        const s = list("secrets").find((s) => s.id === id) || {};
+      function secretForm(id, workerSlug = "", groupId = "") {
+        const fixedWorker = !id && workerSlug;
+        const fixedGroup = !id && !fixedWorker && groupId;
+        const groupScope = !id && !fixedWorker && !fixedGroup;
+        // Retain completed stages across retries; never recreate a credential
+        // after an assignment failure or an uncertain POST response.
+        let createdGroup = "", stagedSecret = "", stagedPlaceholder = "", stagedGroup = "";
+        const groupRequestId = taskUUID();
+        const s = list("secrets").find((s) => s.id === id) || (workerSlug ? { workers: [workerSlug] } : { requireScope: true });
         formDialog(
           id ? "Edit secret" : "Add secret",
-          "Real values are stored only at the gateway. They are never returned to this console.",
+          "For supported outbound HTTP(S) credentials only. Local signing/encryption keys and native database authentication need a different mechanism. Values are stored at the gateway and never returned here. Rotation keeps the placeholder stable.",
           field("name", "Name", s.name, { required: true }) +
             field("envKey", "Environment variable", s.envKey, {
               hint: "Derived from the name if left blank.",
@@ -6095,11 +6279,11 @@ function gitBindInputs() {
                 full: true,
               },
             ) +
-            workerScopeField(s),
+            (fixedWorker ? `<p class="field full">Access is scoped to worker <strong>${esc(workerSlug)}</strong>.</p>` : id && s.groupId ? `<p class="field full">Group access is preserved when editing this credential.</p>` : fixedGroup ? "" : groupScope ? groupScopeField("") : workerScopeField(s)),
           "Save secret",
           async (f) => {
             const body = {
-              ...f,
+              name: f.name, envKey: f.envKey, placeholder: f.placeholder, value: f.value,
               allowedHosts: f.allowedHosts
                 .split(",")
                 .map((h) => h.trim())
@@ -6108,49 +6292,328 @@ function gitBindInputs() {
             if (!id && !body.placeholder.startsWith("piso_"))
               throw new Error("The placeholder must begin with piso_.");
             const scope =
-              $("#workerScope .scope-option.active")?.dataset.scope || "all";
-            body.gatewayOnly = scope === "none";
+              fixedWorker ? "some" : fixedGroup ? "group" : id && s.groupId ? "preserve" : $(groupScope ? "#groupScope .scope-option.active" : "#workerScope .scope-option.active")?.dataset.scope;
+            if (!scope) throw new Error("Choose worker access explicitly.");
+            body.gatewayOnly = scope === "none" || scope === "group";
             const selected = [
               ...($("#workerList")?.querySelectorAll("button") || []),
             ]
               .filter((b) => b.dataset.on === "1")
               .map((b) => b.dataset.slug);
-            body.workers = scope === "some" ? selected : [];
+            body.workers = fixedWorker ? [fixedWorker] : scope === "some" ? selected : [];
+            if (scope === "group") {
+              if (!body.allowedHosts.length) throw new Error("List at least one allowed host for group access.");
+              const create = $("#groupCreate")?.hidden === false;
+              if (fixedGroup) {
+                createdGroup = fixedGroup;
+              } else if (create) {
+                const name = $("#newGroupName").value.trim();
+                if (!name) throw new Error("Enter a name for the new group.");
+                if (!createdGroup) {
+                  const result = await api("secret-groups", "POST", {operation:"create", name, groupId:groupRequestId, workers:selected});
+                  createdGroup = result.createdGroupId;
+                  if (!createdGroup) throw new Error("Group creation was not confirmed. Retry to check the result.");
+                }
+              } else {
+                createdGroup = $("#groupList input:checked")?.value || "";
+                if (!createdGroup) throw new Error("Select a group before saving.");
+              }
+            }
             if (scope === "some" && body.workers.length === 0)
               throw new Error(
-                "Select at least one worker, or choose No workers.",
+                "Select at least one worker, or choose Gateway only.",
               );
             if (!body.gatewayOnly && body.allowedHosts.length === 0)
               throw new Error(
                 "List at least one allowed host. An unbound secret can never be substituted; use * only for intentional global access.",
               );
-            await api(
-              "secrets" + (id ? "/" + enc(id) : ""),
-              id ? "PUT" : "POST",
-              body,
-            );
+            if (scope === "preserve") { delete body.workers; delete body.gatewayOnly; }
+            let overrideNote = warnSecretCollisions({ ...s, ...body }, id);
+            if (id) body.expectedRevision = s.scopeRevision;
+            if (scope === "group") { body.workers = []; overrideNote = overrideNote || warnSecretCollisions({...body, gatewayOnly:false, groupId:createdGroup}, ""); }
+            if (stagedPlaceholder && scope !== "group") throw new Error("A group credential was already staged. Finish assigning it, or close this dialog and manage it from All secrets.");
+            if (!stagedSecret && stagedPlaceholder) {
+              // Recover a POST whose response was lost by its unique placeholder.
+              await refresh(["secrets"]);
+              stagedSecret = list("secrets").find(s => s.placeholder === stagedPlaceholder)?.id || "";
+              if (!stagedSecret) throw new Error("Could not confirm the staged credential. Check All secrets before trying again.");
+            }
+            if (!stagedSecret) {
+              if (scope === "group") { stagedPlaceholder = body.placeholder; stagedGroup = createdGroup; }
+              const result = await api("secrets" + (id ? "/" + enc(id) : ""), id ? "PUT" : "POST", body);
+              if (scope === "group") stagedSecret = result.secret.id;
+            }
+            if (scope === "group") {
+              if (stagedGroup !== createdGroup) throw new Error("This credential was staged for another group. Restore that group selection to retry.");
+              await api("secret-groups", "POST", {operation:"assign", groupId:createdGroup, secretIds:[stagedSecret], activate:true});
+            }
             await changed(["secrets", "rules", "requests", "provider"]);
-            return "Secret saved. Workers receive only its placeholder.";
+            return "Secret saved. Running process environments are unchanged; reload the placeholder environment or recreate containers." + (overrideNote ? " " + overrideNote : "");
           },
         );
         if (!id) {
           let touched = false;
           $("#f-placeholder").oninput = () => (touched = true);
           $("#f-name").oninput = (e) => {
-            if (!touched)
-              $("#f-placeholder").value =
-                "piso_" +
-                e.target.value
-                  .toLowerCase()
-                  .replace(/[^a-z0-9]+/g, "_")
-                  .replace(/^_+|_+$/g, "");
+            if (!touched) $("#f-placeholder").value = uniquePlaceholder(e.target.value);
           };
         }
-        workerScopeInit();
+        if (groupScope) groupScopeInit();
+        else if (!fixedWorker && !fixedGroup) workerScopeInit();
+      }
+      function groupScopeField(groupId) {
+        return `<div class="field full worker-scope" id="groupScope"><span>Worker access</span><div class="scope-group" role="group" aria-label="Worker access">${[["none","Gateway only"],["all","All current and future workers"],["group","Select group"]].map(([value,label]) => `<button type="button" class="scope-option${groupId && value === "group" ? " active" : ""}" data-scope="${value}" aria-pressed="${!!groupId && value === "group"}">${label}</button>`).join("")}</div>
+          <div id="groupPick" ${groupId ? "" : "hidden"}>
+            <div class="subnav" role="tablist" aria-label="Choose a secret group"><button type="button" id="groupSearchTab" role="tab" aria-selected="true" aria-pressed="true" aria-controls="groupSearch">Search for group</button><button type="button" id="groupCreateTab" role="tab" aria-selected="false" aria-pressed="false" aria-controls="groupCreate" tabindex="-1">Create group</button></div>
+            <div id="groupSearch" role="tabpanel" aria-labelledby="groupSearchTab"><input id="groupSearchInput" type="search" placeholder="Filter groups…" aria-label="Filter groups"><div id="groupList">${secretGroups().map(g => `<label><input type="radio" name="selectedGroup" value="${esc(g.id)}" ${g.id === groupId ? "checked" : ""}><span>${esc(g.name)}<small> ${g.members?.length || 0} workers</small></span></label>`).join("") || '<p class="muted">No groups yet. Use Create group to add one.</p>'}</div></div>
+            <div id="groupCreate" role="tabpanel" aria-labelledby="groupCreateTab" hidden><input id="newGroupName" type="text" maxlength="200" placeholder="Group name…" aria-label="Group name"><input id="workerSearch" type="search" placeholder="Filter workers…" aria-label="Filter workers"><div id="workerList">${list("workers").filter(w => w.slug).map(w => `<div class="worker-row"><span class="worker-name">${esc(w.name || w.slug)} <small>${esc(w.slug)}</small></span><button type="button" class="worker-toggle" data-slug="${esc(w.slug)}" data-on="0" aria-pressed="false" aria-label="Add ${esc(w.slug)} to group"></button></div>`).join("") || '<p class="muted">No registered workers yet. You can create an empty group.</p>'}</div><p class="muted">Selected workers join this group and leave any previous group. They receive access to its current and future secrets.</p></div>
+          </div><small id="groupScopeHint">${groupId ? "Group members receive this placeholder." : "Choose access explicitly before saving."}</small></div>`;
+      }
+      // Editing access for a credential that already lives in a group: its access
+      // is the group's membership, so the only change is which group it belongs
+      // to. A worker list here would misrepresent the grant.
+      function groupMemberField(groupId) {
+        return `<div class="field full worker-scope" id="groupScope"><span>Secret group</span>
+          <div id="groupPick">
+            <div class="subnav" role="tablist" aria-label="Choose a secret group"><button type="button" id="groupSearchTab" role="tab" aria-selected="true" aria-pressed="true" aria-controls="groupSearch">Search for group</button><button type="button" id="groupCreateTab" role="tab" aria-selected="false" aria-pressed="false" aria-controls="groupCreate" tabindex="-1">Create group</button></div>
+            <div id="groupSearch" role="tabpanel" aria-labelledby="groupSearchTab"><input id="groupSearchInput" type="search" placeholder="Filter groups…" aria-label="Filter groups"><div id="groupList">${secretGroups().map(g => `<label><input type="radio" name="selectedGroup" value="${esc(g.id)}" ${g.id === groupId ? "checked" : ""}><span>${esc(g.name)}<small> ${g.members?.length || 0} workers, ${g.secretIds?.length || 0} secrets</small></span></label>`).join("") || '<p class="muted">No groups yet. Use Create group to add one.</p>'}</div></div>
+            <div id="groupCreate" role="tabpanel" aria-labelledby="groupCreateTab" hidden><input id="newGroupName" type="text" maxlength="200" placeholder="Group name…" aria-label="Group name"><input id="workerSearch" type="search" placeholder="Filter workers…" aria-label="Filter workers"><div id="workerList">${list("workers").filter(w => w.slug).map(w => `<div class="worker-row"><span class="worker-name">${esc(w.name || w.slug)} <small>${esc(w.slug)}</small></span><button type="button" class="worker-toggle" data-slug="${esc(w.slug)}" data-on="0" aria-pressed="false" aria-label="Add ${esc(w.slug)} to group"></button></div>`).join("") || '<p class="muted">No registered workers yet. You can create an empty group.</p>'}</div><p class="muted">Selected workers join this group and leave any previous group. They receive access to its current and future secrets.</p></div>
+          </div><small id="groupScopeHint">Members of this group receive the placeholder.</small></div>`;
+      }
+      function groupScopeInit() {
+        const root = $("#groupScope");
+        root.querySelectorAll(".scope-option").forEach(b => b.onclick = () => {
+          root.querySelectorAll(".scope-option").forEach(option => { const on = option === b; option.classList.toggle("active", on); option.setAttribute("aria-pressed", String(on)); });
+          $("#groupPick").hidden = b.dataset.scope !== "group";
+          $("#groupScopeHint").textContent = {none:"Gateway only: workers cannot receive or use this secret.",all:"All current and future workers are granted access.",group:"Group members receive this placeholder."}[b.dataset.scope];
+        });
+        const tabs = [$("#groupSearchTab"), $("#groupCreateTab")];
+        const selectTab = tab => {
+          tabs.forEach(t => { const on = t === tab; t.setAttribute("aria-selected", String(on)); t.setAttribute("aria-pressed", String(on)); t.tabIndex = on ? 0 : -1; });
+          $("#groupSearch").hidden = tab === tabs[1];
+          $("#groupCreate").hidden = tab === tabs[0];
+        };
+        tabs.forEach(tab => {
+          tab.onclick = () => selectTab(tab);
+          tab.onkeydown = e => { if (["ArrowLeft","ArrowRight","Home","End"].includes(e.key)) { e.preventDefault(); const next = e.key === "Home" ? tabs[0] : e.key === "End" ? tabs[1] : tabs.find(t => t !== tab); selectTab(next); next.focus(); } };
+        });
+        $("#groupSearchInput").oninput = e => root.querySelectorAll("#groupList label").forEach(row => row.hidden = !row.textContent.toLowerCase().includes(e.target.value.trim().toLowerCase()));
+        $("#workerSearch").oninput = e => root.querySelectorAll(".worker-row").forEach(row => row.hidden = !row.textContent.toLowerCase().includes(e.target.value.trim().toLowerCase()));
+        root.querySelectorAll(".worker-toggle").forEach(b => b.onclick = () => { const on = b.dataset.on !== "1"; b.dataset.on = on ? "1" : "0"; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); b.textContent = ""; });
       }
       // Worker scope: three-way choice. "none" maps to the gateway-only
       // secret mode (env export AND proxy substitution are both denied);
       // "all" is the legacy empty-list; "some" shows the worker picker.
+      const globalSecret = (s) => (!s.groupId && !s.workers?.length) || (s.workers || []).includes("*") || (s.workers || []).includes("");
+      const secretVisible = (s, slug) => !s.scopeUnresolved && !s.gatewayOnly && !s.revoked && !!s.envKey && !!s.placeholder && /^[\p{L}_][\p{L}\p{N}_]*$/u.test(s.envKey) &&
+        (globalSecret(s) || (s.workers || []).some(w => w.toLowerCase() === slug.toLowerCase()) ||
+          (workerSecretGroup(slug)?.secretIds || []).includes(s.technocoreId));
+      // Scope precedence for one worker, mirroring the gateway's secretWorkerRank:
+      // a direct worker grant (2) beats group membership (1), which beats a global
+      // grant (0). -1 means the worker cannot see it.
+      function secretRank(s, slug) {
+        if (s.scopeUnresolved || s.gatewayOnly || s.revoked || !s.envKey || !s.placeholder) return -1;
+        const group = workerSecretGroup(slug);
+        const inGroup = !!s.groupId && !!group && s.groupId === group.id;
+        const byGroup = (group?.secretIds || []).includes(s.technocoreId);
+        const direct = (s.workers || []).some(w => w && w.toLowerCase() === slug.toLowerCase());
+        if (!(globalSecret(s) || direct || inGroup || byGroup)) return -1;
+        if (direct) return 2;
+        if (inGroup || byGroup) return 1;
+        return 0;
+      }
+      const scopeRank = (s) => s.groupId ? 1 : (s.workers || []).some(w => w && w !== "*") ? 2 : 0;
+      function secretRowsByKey(slug, secrets = list("secrets")) {
+        const keys = new Map();
+        secrets.filter(s => secretVisible(s, slug)).forEach(s => {
+          const rows = keys.get(s.envKey) || []; rows.push(s); keys.set(s.envKey, rows);
+        });
+        return keys;
+      }
+      // Only a same-rank clash is ambiguous. A lower-ranked secret that loses is
+      // an override, which is expected and shown as information, not an error.
+      function environmentCollisions(slug, secrets = list("secrets")) {
+        return [...secretRowsByKey(slug, secrets)].map(([key, rows]) => {
+          const top = Math.max(...rows.map(s => secretRank(s, slug)));
+          return [key, rows.filter(s => secretRank(s, slug) === top)];
+        }).filter(([, rows]) => rows.length > 1);
+      }
+      function environmentOverrides(slug, secrets = list("secrets")) {
+        return [...secretRowsByKey(slug, secrets)].map(([key, rows]) => {
+          const top = Math.max(...rows.map(s => secretRank(s, slug)));
+          return [key, rows.filter(s => secretRank(s, slug) === top), rows.filter(s => secretRank(s, slug) !== top)];
+        }).filter(([, , losers]) => losers.length);
+      }
+      // Overrides are information, not a warning: a strictly more specific grant
+      // wins by design. Only a same-rank clash is ambiguous and asks to continue.
+      function warnSecretCollisions(candidate, excluding = "") {
+        if (candidate.gatewayOnly) return "";
+        const envKey = candidate.envKey || (candidate.name || "").toUpperCase().replace(/[^A-Z0-9_]/gu, "_").replace(/^_+|_+$/g, "").replace(/^(?=[0-9])/, "_");
+        const clashes = list("secrets").filter(s => s.id !== excluding && !s.gatewayOnly && !s.revoked && s.envKey === envKey &&
+          (globalSecret(s) || globalSecret(candidate) || (candidate.groupId && s.groupId === candidate.groupId) || (s.workers || []).some(w => (candidate.workers || []).some(c => c.toLowerCase() === w.toLowerCase()))));
+        if (!clashes.length) return "";
+        if (scopeRank(candidate) > Math.max(...clashes.map(scopeRank)))
+          return `Overrides ${clashes.map(s => s.name).join(", ")} for the selected workers (${envKey}).`;
+        if (!window.confirm(`Environment key ${envKey} also belongs to ${clashes.map(s => s.name).join(", ")} at the same scope. The generated environment is ambiguous. Continue?`))
+          throw new Error("Choose a different environment key or resolve the existing grant.");
+        return "";
+      }
+      async function secretGroupForm(slug) {
+        if (!slug) {
+          const workers = secretWorkerChoices();
+          if (!workers.length) return mountDialog("Select a worker", `<p>No workers are available yet. Start a worker before changing secret-group membership.</p><div class="actions">${button("Close", "close")}</div>`);
+          mountDialog("Select a worker", `<p>Choose the worker whose secret-group membership you want to manage.</p><div class="actions">${workers.map(w => button(w.name === w.slug ? w.slug : w.name + " (" + w.slug + ")", "secret-groups", w.slug)).join("")}${button("Close", "close", "", "quiet")}</div>`);
+          return;
+        }
+        const state = await api("secret-groups?worker=" + enc(slug));
+        const current = (state.groups || []).find(g => g.id === state.groupId);
+        if (current) return confirmAction("Leave secret group?",
+          `${slug} currently inherits ${current.secretIds?.length || 0} group secrets from ${current.members.length} members. Leaving removes inherited access; independent local grants and the credential remain.`,
+          "Leave group", async () => {
+            await api("secret-groups", "POST", {operation: "join", worker: slug, groupId: ""});
+            await changed(["secrets", "secretGroups"]);
+          });
+        if (!state.groups?.length) return mountDialog("No secret groups yet", `<p>Create one with <code>piso up --secret-group &lt;name&gt;</code> or join after the first group exists.</p><div class="actions">${button("Close", "close")}</div>`);
+        formDialog("Secret group membership", "Joining grants access to all current and future group secrets. Membership references stable gateway and worker identities; matching labels never join automatically.",
+          `<label>Group<select name="groupId" required><option value="">Choose a group…</option>${state.groups.map(g => `<option value="${esc(g.id)}">${esc(g.name)} (${g.secretIds?.length || 0} secrets, ${g.members.length} workers)</option>`).join("")}</select></label>`,
+          "Join group", async d => {
+            if (!d.groupId) throw new Error("Choose a group.");
+            await api("secret-groups", "POST", {operation: "join", worker: slug, groupId: d.groupId});
+            await changed(["secrets", "secretGroups"]);
+            return "Group joined. Reload the placeholder environment in running sessions.";
+          });
+      }
+      async function workerSecrets(slug) {
+        await refresh(["secrets", "workers"]);
+        const rows = list("secrets").filter(s => secretVisible(s, slug));
+        const collisions = environmentCollisions(slug);
+        mountDialog(`${slug} · Secrets & environment`, `<h3>Configured environment</h3>
+          <p>Grants are configuration, not the environment of a running process. Reload the placeholder environment in a fresh shell or recreate application containers. Existing processes and old shells keep their environment. Revocation is enforced by gateway policy, even for stale placeholders.</p>
+          <p>Gateway substitution supports outbound HTTP(S) credentials, not local signing/encryption keys or native database authentication.</p>
+          ${collisions.map(([key, secrets]) => `<p class="notice error" role="alert">Collision: ${esc(key)} belongs to ${esc(secrets.map(s => s.name).join(", "))} at the same scope. Resolve it before relying on this environment.</p>`).join("")}
+          ${environmentOverrides(worker).map(([key, winners, losers]) => `<p class="notice">${esc(key)}: ${esc(winners.map(s => s.name).join(", "))} overrides ${esc(losers.map(s => s.name).join(", "))} for this worker.</p>`).join("")}
+          ${rows.map(s => record(`worker-secret-${s.id}`, s.envKey, s.name,
+            badge(globalSecret(s) ? "All current and future workers" : "This worker"),
+            facts([["Destination", s.allowedHosts || []], ["Placeholder", s.placeholder]]) + `<div class="actions">${globalSecret(s) ? button("Manage global access", "secret-scope", s.id) : button("Remove access", "worker-secret-remove", JSON.stringify([slug, s.id]), "danger")}</div>`)).join("") || "<p>No configured variables. Add a secret or grant access to an existing credential.</p>"}
+          <div class="actions">${button("Manage secrets", "worker-secrets-manage", slug)}${button("Add secret", "worker-secret-add", slug)}${button("Use existing secret", "worker-secret-grant", slug)}${button("Secret group", "secret-groups", slug)}${button("Copy placeholder env", "worker-env-copy", slug)}${button("Close", "close")}</div>`);
+      }
+      async function copyWorkerEnv(slug) {
+        if (environmentCollisions(slug).length) throw new Error("Resolve environment-key collisions before copying.");
+        const winners = new Map();
+        list("secrets").filter(s => secretVisible(s, slug)).forEach(s => {
+          const rank = secretRank(s, slug);
+          if (!winners.has(s.envKey) || rank > secretRank(winners.get(s.envKey), slug)) winners.set(s.envKey, s);
+        });
+        const text = [...winners.values()].sort((a,b) => a.envKey.localeCompare(b.envKey))
+          .map(s => `${s.envKey}='${s.placeholder.replaceAll("'", "'\\''")}'`).join("\n") + "\n";
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+            notify("Placeholder environment copied. Running processes are unchanged.");
+            return;
+          }
+        } catch { /* HTTP origins and denied permissions need a local fallback. */ }
+        const previous = document.activeElement;
+        const textarea = document.createElement("textarea");
+        textarea.value = text;
+        textarea.readOnly = true;
+        textarea.setAttribute("aria-label", "Placeholder environment");
+        textarea.style.cssText = "position:fixed;left:-9999px;top:0";
+        // A modal dialog makes the rest of the page inert, so copy inside it.
+        (document.querySelector("dialog[open]") || document.body).append(textarea);
+        textarea.focus();
+        textarea.select();
+        let copied = false;
+        try { copied = !!document.execCommand?.("copy"); } catch {}
+        textarea.remove();
+        previous?.focus();
+        if (copied) notify("Placeholder environment copied. Running processes are unchanged.");
+        else {
+          mountDialog("Copy placeholder environment", `<p>Automatic clipboard access is unavailable. Select the text and copy it with Ctrl+C or ⌘C.</p>${field("placeholderEnv", "Placeholder environment", text, {type:"textarea", full:true})}<div class="actions">${button("Close", "close")}</div>`);
+          const fallback = $("#f-placeholderEnv");
+          fallback.readOnly = true;
+          fallback.focus();
+          fallback.select();
+        }
+      }
+      async function updateSecretScope(s, mode, workers) {
+        await api(`secrets/${enc(s.id)}/scope`, "PATCH", { mode, workers, expectedRevision: s.scopeRevision });
+        await changed(["secrets", "rules"]);
+      }
+      function secretScopeForm(id) {
+        const s = list("secrets").find(s => s.id === id);
+        if (!s) throw new Error("Refresh the vault and try again.");
+        const inGroup = !!s.groupId && !s.scopeUnresolved;
+        formDialog(
+          s.scopeUnresolved ? "Confirm legacy scope" : "Manage access",
+          s.scopeUnresolved
+            ? "This credential was blocked during the secret-sharing upgrade because its old scope could not be trusted. Choose access explicitly. Confirmation is saved durably; credential values and destinations stay unchanged."
+            : inGroup
+              ? "This credential is shared through a secret group. Access is the group's members. Moving it to another group changes who receives the placeholder; the credential and destinations stay unchanged."
+              : "Changes grants only. Credential, variable, placeholder and destinations stay unchanged. Saved offline-worker grants are retained.",
+          inGroup ? groupMemberField(s.groupId) : workerScopeField({...s, requireScope: s.scopeUnresolved}),
+          "Save access",
+          async () => {
+            if (inGroup) {
+              const create = $("#groupCreate")?.hidden === false;
+              let target = s.groupId;
+              if (create) {
+                const name = $("#newGroupName").value.trim();
+                if (!name) throw new Error("Enter a name for the new group.");
+                const members = [...($("#workerList")?.querySelectorAll("button") || [])].filter(b => b.dataset.on === "1").map(b => b.dataset.slug);
+                const result = await api("secret-groups", "POST", {operation:"create", name, groupId:taskUUID(), workers:members});
+                target = result.createdGroupId;
+                if (!target) throw new Error("Group creation was not confirmed. Retry to check the result.");
+              } else {
+                target = $("#groupList input:checked")?.value || "";
+                if (!target) throw new Error("Select a group before saving.");
+              }
+              if (target === s.groupId) return "Secret group unchanged.";
+              await api("secret-groups", "POST", {operation:"assign", groupId:target, secretIds:[s.id]});
+              await changed(["secrets", "secretGroups"]);
+              return "Secret group updated. Reload the placeholder environment in running sessions.";
+            }
+            const choice = $("#workerScope .active")?.dataset.scope;
+            const workers = [...$("#workerList")?.querySelectorAll('[data-on="1"]') || []].map(b => b.dataset.slug);
+            if (choice === "some" && !workers.length) throw new Error("Select at least one worker or choose Gateway only.");
+            const mode = {none:"gateway", some:"selected", all:"all"}[choice];
+            if (!mode) throw new Error("Choose access explicitly.");
+            const candidate = {...s, scopeUnresolved: false, gatewayOnly: mode === "gateway", workers: mode === "selected" ? workers : []};
+            if (mode === "gateway" && !s.gatewayOnly && !window.confirm("Switch to Gateway only? Every worker grant will be removed; the credential is retained.")) throw new Error("Access unchanged.");
+            const note = warnSecretCollisions(candidate, s.id);
+            await updateSecretScope(s, mode, candidate.workers);
+            return "Access updated. Running process environments are unchanged." + (note ? " " + note : "");
+          },
+        );
+        if (inGroup) groupScopeInit();
+        else workerScopeInit();
+      }
+      function grantSecretForm(slug) {
+        const available = list("secrets").filter(s => !s.scopeUnresolved && !secretVisible(s, slug) && s.allowedHosts?.length && s.envKey && s.placeholder);
+        if (!available.length) return mountDialog("Use existing secret", "<p>No eligible credentials to grant. Configure allowed destinations or use Confirm legacy scope in Access → Secrets first.</p>" + button("Close", "close"));
+        formDialog("Use existing secret", `Grant ${slug} access without changing the credential or destinations.`,
+          `<label class="field full"><span>Credential</span><select name="secretID" required>${available.map(s => `<option value="${esc(s.id)}">${esc(s.name)} (${esc(s.envKey)})</option>`).join("")}</select></label>`, "Grant access", async f => {
+            const s = available.find(s => s.id === f.secretID);
+            const workers = [...(s.gatewayOnly ? [] : (s.workers || [])), slug];
+            const note = warnSecretCollisions({...s, gatewayOnly: false, workers}, s.id);
+            await updateSecretScope(s, "selected", workers);
+            return "Access granted. Reload the placeholder environment before starting new processes." + (note ? " " + note : "");
+          });
+      }
+      function removeWorkerSecret(slug, id) {
+        const s = list("secrets").find(s => s.id === id);
+        if (!s || globalSecret(s)) throw new Error("Use Manage global access for a global grant.");
+        const workers = s.workers.filter(w => w.toLowerCase() !== slug.toLowerCase());
+        confirmAction("Remove access?", workers.length ? `Revoke ${slug}'s access. The credential and other grants remain.` : "This is the last worker grant. Switch to Gateway only? The credential will be retained, but no worker may use it.", "Remove access", () => updateSecretScope(s, workers.length ? "selected" : "gateway", workers));
+      }
+      function workerScopeLabel(entry) {
+        const separator = "@gateway:";
+        const at = entry.indexOf(separator);
+        if (at < 1) return entry;
+        const gatewayID = entry.slice(at + separator.length);
+        const gatewayName = gatewayID;
+        return `${entry.slice(0, at)} on gateway ${gatewayName}`;
+      }
       function workerScopeField(s) {
         const allWorkers = !s.workers?.length || s.workers.includes("*");
         const workers = [...new Map(list("workers")
@@ -6159,16 +6622,14 @@ function gitBindInputs() {
         // Keep saved workers editable even when absent from the registry.
         for (const slug of s.workers || []) {
           if (slug && slug !== "*" && !workers.some((w) => w.slug === slug))
-            workers.push({ slug, name: slug });
+            workers.push({ slug, name: workerScopeLabel(slug) });
         }
-        // Toggles default ON (per spec); an existing narrow scope preselects
-        // its own workers instead.
-        const preset = (w) =>
-          allWorkers || (s.workers || []).includes(w.slug);
-        const mode = s.gatewayOnly ? "none" : allWorkers ? "all" : "some";
+        // Only explicit grants are selected, including offline workers.
+        const preset = (w) => !allWorkers && (s.workers || []).includes(w.slug);
+        const mode = s.requireScope ? "" : s.gatewayOnly ? "none" : allWorkers ? "all" : "some";
         return `<div class="field full worker-scope" id="workerScope"><span>Worker access</span><div class="scope-group" role="group" aria-label="Worker access">${[
-          ["none", "No workers"],
-          ["all", "All workers"],
+          ["none", "Gateway only"],
+          ["all", "All current and future workers"],
           ["some", "Select workers"],
         ]
           .map(
@@ -6180,11 +6641,11 @@ function gitBindInputs() {
             ? `<div id="workerList">${workers
                 .map((w) => {
                   const on = preset(w);
-                  return `<div class="worker-row"><span class="worker-name">${esc(w.name || w.slug)}</span><button type="button" class="worker-toggle${on ? " on" : ""}" data-slug="${esc(w.slug)}" data-on="${on ? "1" : "0"}" aria-label="Access for ${esc(w.slug)}" aria-pressed="${on}">${on ? "On" : "Off"}</button></div>`;
+                  return `<div class="worker-row"><span class="worker-name">${esc(w.name || w.slug)}</span><button type="button" class="worker-toggle${on ? " on" : ""}" data-slug="${esc(w.slug)}" data-on="${on ? "1" : "0"}" aria-label="Access for ${esc(workerScopeLabel(w.slug))}" aria-pressed="${on}">${on ? "On" : "Off"}</button></div>`;
                 })
                 .join("")}</div>`
             : `<p class="muted" id="workerEmpty">No named workers yet. A worker appears here after its first check-in.</p>`
-        }</div><small id="scopeHint">${mode === "none" ? "Gateway only: workers cannot receive or use this secret." : mode === "some" ? "Only the highlighted workers receive this placeholder." : "Every worker receives this placeholder in its environment."}</small></div>`;
+        }</div><small id="scopeHint">${mode === "none" ? "Gateway only: workers cannot receive or use this secret." : mode === "some" ? "Only the highlighted workers receive this placeholder." : mode === "all" ? "All current and future workers are granted access; this does not update running process environments." : "Choose access explicitly before saving."}</small></div>`;
       }
       function workerScopeInit() {
         const root = $("#workerScope");
@@ -6198,7 +6659,7 @@ function gitBindInputs() {
           $("#workerPick").hidden = m !== "some";
           const hint = {
             none: "Gateway only: workers cannot receive or use this secret.",
-            all: "Every worker receives this placeholder in its environment.",
+            all: "All current and future workers are granted access; this does not update running process environments.",
             some: "Only the highlighted workers receive this placeholder.",
           }[m];
           $("#scopeHint").textContent = hint;
@@ -7705,6 +8166,7 @@ function gitBindInputs() {
         }
       }
       async function action(name, id, source) {
+        if (["repo-approve", "repo-reject", "repo-retry"].includes(name)) return repoDecision(name.slice(5), id, source);
         if (name === "git-capabilities") return gitShowCapabilities(id);
         if (name === "git-add" || name === "git-edit") { $('#git-wizard')?.remove(); return gitStart(id); }
         if (name === "git-goto") return gitGo(id);
@@ -7805,8 +8267,21 @@ function gitBindInputs() {
           }, 0);
           return;
         }
+        if (name === "secret-groups") return secretGroupForm(id);
+        if (name === "secret-view") return focusSecretScope(id);
+        if (name === "secret-scope-clear") return focusSecretScope(secretView().mode);
+        if (name === "worker-secrets-manage") { closeDialog(); return focusSecretWorker(id); }
+        if (name === "worker-secrets") return workerSecrets(id);
+        if (name === "worker-secret-add") return secretForm("", id);
+        if (name === "worker-secret-grant") return grantSecretForm(id);
+        if (name === "worker-env-copy") return copyWorkerEnv(id);
+        if (name === "worker-secret-remove") {
+          const [slug, secretID] = JSON.parse(id);
+          return removeWorkerSecret(slug, secretID);
+        }
+        if (name === "secret-scope") return secretScopeForm(id);
         if (name === "secret-add" || name === "secret-edit")
-          return secretForm(id);
+          return secretForm(id, "", name === "secret-add" ? secretView().group : "");
         if (name === "boost-review-refresh") return loadBoostDrafts("");
         if (name === "boost-review-page") return loadBoostDrafts(id);
         if (name === "boost-preview") return boostPreview(id);
@@ -7978,8 +8453,8 @@ function gitBindInputs() {
         if (name.startsWith("delete-")) {
           const key = name.slice(7);
           return confirmAction(
-            "Delete " + key.replace(/s$/, "") + "?",
-            "Remove " + id + ". This cannot be undone.",
+            key === "secrets" ? "Delete credential?" : "Delete " + key.replace(/s$/, "") + "?",
+            key === "secrets" ? "Delete this credential for every worker and gateway consumer? To revoke only one worker, use Remove access instead." : "Remove " + id + ". This cannot be undone.",
             "Delete",
             async () => {
               await api(key + "/" + enc(id), "DELETE");
@@ -8086,6 +8561,7 @@ function gitBindInputs() {
               "mcp",
               "mcpPending",
               "git",
+              "repoCreations",
               "connections",
               "aiBoost",
               "routes",

@@ -7,13 +7,14 @@ import (
 )
 
 func TestGatewayOnlySecretNeverPublished(t *testing.T) {
+	var nilStore *Store // gateway-only visibility never resolves secret links
 	for _, workers := range [][]string{nil, {"*"}, {"alpha"}} {
 		sec := SecretRec{ID: "s", EnvKey: "GH_TOKEN", Placeholder: "piso_test", Value: "real-token", GatewayOnly: true, Workers: workers}
 		for _, slug := range []string{"alpha", "beta", ""} {
-			if SecretVisibleToWorker(sec, slug) {
+			if nilStore.SecretVisibleToWorker(sec, slug) {
 				t.Fatal("gateway secret visible")
 			}
-			if strings.Contains(RenderPlaceholdersEnvForWorker([]SecretRec{sec}, slug), "piso_test") {
+			if strings.Contains(RenderPlaceholdersEnvForWorker(nil, []SecretRec{sec}, slug), "piso_test") {
 				t.Fatal("worker env leak")
 			}
 		}

@@ -50,6 +50,42 @@ func TestGatewayOnlyHTTPProxyBlocksEvenWithWildcardRule(t *testing.T) {
 	}
 }
 
+func TestScopeRevocationBlocksStalePlaceholder(t *testing.T) {
+	h, st := testHandler(t)
+	sec := store.SecretRec{ID: "scope-revoke", Name: "test", EnvKey: "TEST_KEY", Placeholder: "piso_scope_revoke", Value: "test-private-value", Workers: []string{"alpha"}, AllowedHosts: []string{"api.github.com"}}
+	if err := st.AddSecret(sec); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SyncRulesForSecret(sec); err != nil {
+		t.Fatal(err)
+	}
+	h.Worker = func(*http.Request) string { return "alpha" }
+	calls := 0
+	h.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.Header.Get("Authorization") != "Bearer "+sec.Value {
+			t.Fatal("missing substitution")
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})}
+	request := func() int {
+		r := httptest.NewRequest("GET", "http://api.github.com/test", nil)
+		r.Header.Set("Authorization", "Bearer "+sec.Placeholder)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	if code := request(); code != 200 || calls != 1 {
+		t.Fatal(code, calls)
+	}
+	if _, err := st.UpdateSecretScope(sec.ID, store.SecretScopeRevision(sec), "selected", []string{"beta"}); err != nil {
+		t.Fatal(err)
+	}
+	if code := request(); code != 407 || calls != 1 {
+		t.Fatalf("stale placeholder must be blocked: status=%d upstream calls=%d", code, calls)
+	}
+}
+
 func TestGatewayOnlyAndWorkerScopeSurviveProxySnapshot(t *testing.T) {
 	st, err := store.New(filepath.Join(t.TempDir(), "state.json"), "", "", "", 100)
 	if err != nil {

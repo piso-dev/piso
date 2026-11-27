@@ -22,11 +22,10 @@ func (h *Handler) toolCapabilities(caller store.WorkerRec, args json.RawMessage)
 	slug := caller.Slug
 	scoped := []string{}
 	if h.Store != nil {
-		for _, sec := range h.Store.Secrets() {
-			if store.SecretVisibleToWorker(sec, slug) {
-				scoped = append(scoped, sec.Placeholder)
-			}
-		}
+		// One placeholder per env key: a scoped grant overrides a broader one,
+		// so listing every visible secret would name a placeholder the worker
+		// never receives. Matches handleWorkerCapabilities and the env file.
+		scoped = h.Store.VisiblePlaceholdersForWorker(slug)
 	}
 	return map[string]any{
 		"worker":             caller.Name,

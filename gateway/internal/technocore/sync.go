@@ -257,6 +257,9 @@ func Pull(st *store.Store, dataDir string) error {
 // response. A non-200, a transport error, or a body that does not parse
 // returns before any delete, so a restart blip cannot wipe the vault.
 func syncSecrets(st *store.Store, dataDir string, id tc.Identity) error {
+	if err := st.ConfigureSecretSharing(id.PrincipalID, id.Name, nil); err != nil {
+		return err
+	}
 	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(id.ServerURL, "/")+"/api/v1/sync/secrets", nil)
 	if err != nil {
 		return err
@@ -278,6 +281,13 @@ func syncSecrets(st *store.Store, dataDir string, id tc.Identity) error {
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return err
+	}
+	// Names are display metadata, not an authorization prerequisite. Refresh
+	// them on pull too, while retaining cached names if discovery is unavailable.
+	if gateways, err := fetchGateways(id); err == nil {
+		if err := configureSharing(st, id, gateways); err != nil {
+			log.Printf("technocore: refresh gateway display names: %v", err)
+		}
 	}
 	seen := map[string]bool{}
 	applied := 0
@@ -400,6 +410,30 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 	}
 	envKey, _ := obj.Metadata["envKey"].(string)
 	hosts := stringSlice(obj.Metadata["allowedHosts"])
+	// Worker scope: entries are local slugs, "*", or gateway-qualified
+	// "label@gateway:<gatewayID>" references. Git bundles carry the scope
+	// inside the sealed config (gitWorkers); everything else reads metadata.
+	// An envelope without a workers key carries no scope information; only
+	// a present key may set or clear the list, or a peer would lose
+	// restrictions a writer predates.
+	scopeVersion := 0
+	if v, ok := obj.Metadata["scopeVersion"].(float64); ok {
+		scopeVersion = int(v)
+	}
+	if v, ok := obj.Metadata["scopeVersion"].(int); ok {
+		scopeVersion = v
+	}
+	if kind == gitaccess.Kind {
+		// Sealed Git bundles carry their own worker scope and version, so the
+		// envelope metadata cannot make them ambiguous.
+		scopeVersion = 1
+	}
+	scopePresent := false
+	var scopeWorkers []string
+	if _, present := obj.Metadata["workers"]; present {
+		scopePresent = true
+		scopeWorkers = stringSlice(obj.Metadata["workers"])
+	}
 	secretID := "tc_" + obj.ResourceID
 	plain := string(plaintext)
 	hash := plaintextHash(plain)
@@ -423,6 +457,15 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 		// a working name. A rename that did reach the coordinator arrives with a
 		// bumped version, so it is not mistaken for a local edit.
 		envKeyPending := local.EnvKey != "" && local.EnvKey != envKey && obj.ContentVersion == local.ContentVersion
+		scopePending := local.ScopePending || (local.PublishedScopeRev != "" && store.SecretScopeRevision(local) != local.PublishedScopeRev)
+		if scopePending && obj.ContentVersion == local.ContentVersion {
+			// Reconcile pulls before publishing. Preserve a local scope edit until
+			// the coordinator has accepted it; an unchanged old envelope is not a
+			// new authorization decision. Tombstones still take precedence below.
+			if obj.Status != statusRevoked {
+				return appliedEnvelope{RowID: local.ID, Kind: kind}, nil
+			}
+		}
 		if obj.Status == statusRevoked {
 			// A tombstone is an ordinary version-ordered change: it wins unless
 			// the local copy is strictly ahead, which means this envelope is
@@ -435,6 +478,21 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 		if obj.ContentVersion < local.ContentVersion {
 			// Never roll a newer local copy back.
 			return appliedEnvelope{RowID: local.ID, Kind: kind}, nil
+		}
+		// Adding a gateway (or updating public metadata) bumps the envelope
+		// version without changing the sealed Git bundle. If this gateway has
+		// a pending token/config edit, advance its publication base but keep
+		// the edit. Otherwise pull-before-publish silently restores the old
+		// token even after the dashboard reported a successful replacement.
+		// Only rebase unchanged upstream content: a genuinely changed bundle
+		// and revocation still follow the authoritative version rules.
+		if kind == gitaccess.Kind && obj.ContentVersion > local.ContentVersion &&
+			local.PublishedHash != "" && hash == local.PublishedHash {
+			localPlain, ok := sharePlaintext(st, local)
+			if ok && plaintextHash(localPlain) != local.PublishedHash {
+				local.ContentVersion = obj.ContentVersion
+				return appliedEnvelope{RowID: local.ID, Kind: kind}, st.ReplaceSecret(local)
+			}
 		}
 		localGitChanged := false
 		if kind == gitaccess.Kind && obj.ContentVersion == local.ContentVersion {
@@ -449,6 +507,10 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 		}
 		// The coordinator's version is authoritative, so the plaintext and the
 		// worker-facing flags come from the envelope either way.
+		// Legacy metadata is not an authorization decision. Keep a confirmed
+		// local scope while accepting newer credential bytes and tombstones.
+		// Versioned scope updates remain authoritative at newer versions.
+		preserveScope := scopeVersion != 1 && local.ScopeVersion == 1 && !local.ScopeUnresolved
 		local.Value = plain
 		if kind == gitaccess.Kind {
 			local.Git = gitConfig
@@ -461,11 +523,25 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 			// so blanking them would silently unbind a working secret.
 			local.AllowedHosts = hosts
 		}
-		local.GatewayOnly = gatewayOnly
+		if !preserveScope {
+			local.GatewayOnly = gatewayOnly
+			local.ScopeVersion, local.ScopeUnresolved = scopeVersion, scopeVersion != 1
+			local.ScopePending = false
+		} else {
+			local.ScopePending = true
+		}
 		if kind != "" {
 			// Follow the value: the subtype describes the plaintext. An envelope
 			// with no subtype must not erase one learned earlier.
 			local.Kind = kind
+		}
+		if scopePresent && !preserveScope {
+			// A present workers key is authoritative for non-Git secrets: it
+			// sets or clears scope. For Git bundles the sealed config wins, so
+			// metadata is only adopted when the sealed side carries none.
+			if kind != gitaccess.Kind || len(local.Workers) == 0 {
+				local.Workers = scopeWorkers
+			}
 		}
 		if local.ID == secretID {
 			// Coordinator-owned row: refresh identity metadata too.
@@ -488,6 +564,9 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 		// that received a bundle it did not change must not republish it and
 		// bounce content_version back and forth.
 		local.PublishedHash = hash
+		if !preserveScope {
+			local.PublishedScopeRev = store.SecretScopeRevision(local)
+		}
 		local.ContentVersion = obj.ContentVersion
 		if err := st.ReplaceSecret(local); err != nil {
 			return appliedEnvelope{}, err
@@ -499,6 +578,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 	}
 
 	rec := store.SecretRec{
+		ScopeVersion: scopeVersion, ScopeUnresolved: scopeVersion != 1,
 		ID:          secretID,
 		Git:         gitConfig,
 		Workers:     gitWorkers,
@@ -517,6 +597,12 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 		PublishedHash:   hash,
 		ContentVersion:  obj.ContentVersion,
 	}
+	if scopePresent && (kind != gitaccess.Kind || len(gitWorkers) == 0) {
+		// Metadata scope for ordinary secrets; fallback for Git bundles whose
+		// sealed config predates worker scoping.
+		rec.Workers = scopeWorkers
+	}
+	rec.PublishedScopeRev = store.SecretScopeRevision(rec)
 	if obj.Status == statusRevoked {
 		rec.Value = ""
 		rec.Revoked = true

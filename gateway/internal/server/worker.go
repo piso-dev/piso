@@ -30,6 +30,7 @@ func (s *Server) WorkerHandler() http.Handler {
 	mux.HandleFunc("POST /api/v1/worker/planning", s.handleCreateIngress)
 	mux.HandleFunc("POST /api/v1/worker/planning/cancel", s.handleCancelIngress)
 	mux.HandleFunc("POST /api/v1/worker/context", s.handleWorkerPostContext)
+	mux.HandleFunc("POST /api/v1/worker/application/checkin", s.handleApplicationCheckin)
 	mux.HandleFunc("POST /api/v1/worker/checkin", s.handleWorkerCheckin)
 	mux.HandleFunc("GET /api/v1/worker/capabilities", s.handleWorkerCapabilities)
 	mux.HandleFunc("GET /api/v1/worker/pi-profile", s.handleWorkerGetPiProfile)
@@ -474,13 +475,9 @@ func (s *Server) handleWorkerCapabilities(w http.ResponseWriter, r *http.Request
 		internet = !reg.InternetDisabled
 	}
 	// Which placeholders does this worker's model actually see? Same rule as
-	// the env-file renderer (SecretVisibleToWorker): empty/* Workers = all.
-	var scoped []string
-	for _, sec := range s.Store.Secrets() {
-		if store.SecretVisibleToWorker(sec, slug) {
-			scoped = append(scoped, sec.Placeholder)
-		}
-	}
+	// the env-file renderer, including scope precedence, so an overridden secret
+	// is not reported here after the winner already replaced it.
+	scoped := s.Store.VisiblePlaceholdersForWorker(slug)
 	writeJSON(w, 200, map[string]any{
 		"worker":             worker,
 		"slug":               slug,

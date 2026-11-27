@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"piso/gateway/internal/gitaccess"
+	"piso/gateway/internal/model"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -62,30 +64,154 @@ func ValidEnvKey(key string) bool {
 	return true
 }
 
-// SecretVisibleToWorker reports whether rec should appear in slug's env file.
-// Empty Workers or a "*" entry means all workers (the default).
-func SecretVisibleToWorker(rec SecretRec, slug string) bool {
-	if rec.GatewayOnly || rec.Revoked || rec.EnvKey == "" || rec.Placeholder == "" {
-		return false
+// SecretVisibleToWorker reports whether rec should appear in slug's env file
+// and be substitutable for that worker. Empty Workers or a "*" entry means
+// all workers (the default). A gateway-qualified entry
+// "label@gateway:<id>" grants access only through a user-confirmed secret
+// link whose source matches that identity; the linked set includes future
+// additions to the source side.
+func (s *Store) SecretVisibleToWorker(rec SecretRec, slug string) bool {
+	if s == nil {
+		return secretMatchesWorker(rec, slug, nil, "")
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.secretVisibleLocked(rec, slug)
+}
+
+// Secret-scope precedence for one worker. A direct worker grant outranks group
+// membership, which outranks a global grant, so the most specific grant wins
+// when a worker receives the same environment key more than once.
+const (
+	secretRankInvisible = -1
+	secretRankGlobal    = 0
+	secretRankGroup     = 1
+	secretRankWorker    = 2
+)
+
+// secretWorkerRank is the pure matching and precedence core; acc is the
+// caller's resolved identities (Access). It never touches the store, so it is
+// safe under the store lock. The result is secretRankInvisible when the secret
+// is not visible to the caller.
+func secretWorkerRank(rec SecretRec, acc Access) int {
+	if rec.ScopeUnresolved || rec.GatewayOnly || rec.Revoked || rec.EnvKey == "" || rec.Placeholder == "" {
+		return secretRankInvisible
+	}
+	rank := secretRankInvisible
+	if rec.GroupID != "" && slices.Contains(acc.Groups, rec.GroupID) {
+		rank = secretRankGroup
 	}
 	if len(rec.Workers) == 0 {
-		return true
+		// An empty scope means every worker, unless the row is scoped to a
+		// group this caller is not in.
+		if rec.GroupID == "" {
+			return secretRankGlobal
+		}
+		return rank
 	}
 	for _, w := range rec.Workers {
-		if w == "" || w == "*" || strings.EqualFold(w, slug) {
-			return true
+		if w == "" || w == "*" {
+			if rank < secretRankGlobal {
+				rank = secretRankGlobal
+			}
+			continue
+		}
+		for _, slug := range acc.Workers {
+			if strings.EqualFold(w, slug) {
+				rank = secretRankWorker
+			}
+		}
+		ref, ok := model.ParseWorkerRef(w)
+		if !ok {
+			continue
+		}
+		for _, allowed := range acc.Refs {
+			if ref.WorkerLabel == allowed.WorkerLabel && ref.GatewayID == allowed.GatewayID {
+				rank = secretRankWorker
+			}
 		}
 	}
-	return false
+	return rank
+}
+
+func secretMatchesWorker(rec SecretRec, slug string, refs []model.WorkerRef, groupID string) bool {
+	acc := Access{Workers: []string{slug}, Refs: refs}
+	if groupID != "" {
+		acc.Groups = []string{groupID}
+	}
+	return secretWorkerRank(rec, acc) != secretRankInvisible
 }
 
 // RenderPlaceholdersEnvForWorker writes KEY=piso_… lines visible to slug.
-func RenderPlaceholdersEnvForWorker(secrets []SecretRec, slug string) string {
-	var filtered []SecretRec
-	for _, rec := range secrets {
-		if SecretVisibleToWorker(rec, slug) {
-			filtered = append(filtered, rec)
+// st may be nil (standalone/test use); nil disables gateway-qualified entries.
+func RenderPlaceholdersEnvForWorker(st *Store, secrets []SecretRec, slug string) string {
+	if st == nil {
+		return renderForWorker(secrets, slug, nil, "")
+	}
+	return renderForWorkerAccess(secrets, st.AccessFor(slug))
+}
+
+// VisiblePlaceholdersForWorker returns the placeholders the worker's
+// environment actually exposes: the highest-precedence secret per env key,
+// matching renderForWorker. An unscoped list here would report a placeholder
+// the worker never receives when a scoped grant overrides a broader one.
+func (s *Store) VisiblePlaceholdersForWorker(slug string) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	acc := s.accessLocked(slug)
+	best := map[string]struct {
+		rank int
+		ph   string
+	}{}
+	for _, rec := range s.state.Secrets {
+		rank := secretWorkerRank(rec, acc)
+		if rank == secretRankInvisible {
+			continue
 		}
+		if cur, ok := best[rec.EnvKey]; !ok || rank > cur.rank {
+			best[rec.EnvKey] = struct {
+				rank int
+				ph   string
+			}{rank, rec.Placeholder}
+		}
+	}
+	out := make([]string, 0, len(best))
+	for _, v := range best {
+		out = append(out, v.ph)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func renderForWorker(secrets []SecretRec, slug string, refs []model.WorkerRef, groupID string) string {
+	acc := Access{Workers: []string{slug}, Refs: refs}
+	if groupID != "" {
+		acc.Groups = []string{groupID}
+	}
+	return renderForWorkerAccess(secrets, acc)
+}
+
+func renderForWorkerAccess(secrets []SecretRec, acc Access) string {
+	// A caller can be granted the same environment key directly, through its
+	// group, and globally. Resolve the winner per key by specificity so a
+	// scoped grant overrides a broader one instead of insertion order deciding.
+	ranks := make([]int, len(secrets))
+	best := map[string]int{}
+	for i, rec := range secrets {
+		ranks[i] = secretWorkerRank(rec, acc)
+		if ranks[i] == secretRankInvisible {
+			continue
+		}
+		if cur, ok := best[rec.EnvKey]; !ok || ranks[i] > cur {
+			best[rec.EnvKey] = ranks[i]
+		}
+	}
+	var filtered []SecretRec
+	for i, rec := range secrets {
+		if ranks[i] == secretRankInvisible || ranks[i] < best[rec.EnvKey] {
+			continue
+		}
+		filtered = append(filtered, rec)
 	}
 	body := RenderPlaceholdersEnv(filtered)
 	type connection struct {
@@ -136,9 +262,11 @@ func ListWorkerSlugs(statePath string) ([]string, error) {
 }
 
 // WriteWorkerPlaceholdersEnv writes one slug's env file (placeholders only).
+// It cannot resolve secret links; the store method writeWorkerEnvsLocked is
+// the authoritative writer.
 func WriteWorkerPlaceholdersEnv(statePath, slug string, secrets []SecretRec) error {
 	path := WorkerPlaceholdersEnvPath(statePath, slug)
-	body := RenderPlaceholdersEnvForWorker(secrets, slug)
+	body := renderForWorker(secrets, slug, nil, "")
 	if strings.Contains(body, "\x00") {
 		return fmt.Errorf("placeholders env: invalid content")
 	}
@@ -152,14 +280,17 @@ func WriteWorkerPlaceholdersEnv(statePath, slug string, secrets []SecretRec) err
 	return os.Rename(tmp, path)
 }
 
-// WriteAllWorkerEnvs rewrites every workers/<slug>/placeholders.env.
+// WriteAllWorkerEnvs rewrites every workers/<slug>/placeholders.env without
+// secret-link resolution. The store method writeWorkerEnvsLocked is the
+// authoritative writer; this remains for callers outside a store.
 func WriteAllWorkerEnvs(statePath string, secrets []SecretRec) error {
 	slugs, err := ListWorkerSlugs(statePath)
 	if err != nil {
 		return err
 	}
 	for _, slug := range slugs {
-		if err := WriteWorkerPlaceholdersEnv(statePath, slug, secrets); err != nil {
+		body := renderForWorker(secrets, slug, nil, "")
+		if err := writeEnvFile(WorkerPlaceholdersEnvPath(statePath, slug), body); err != nil {
 			return err
 		}
 	}
@@ -167,6 +298,37 @@ func WriteAllWorkerEnvs(statePath string, secrets []SecretRec) error {
 		return err
 	}
 	return nil
+}
+
+// writeWorkerEnvsLocked is the authoritative env rewrite: it resolves
+// gateway-qualified entries against this store's confirmed secret links.
+func (s *Store) writeWorkerEnvsLocked() error {
+	slugs, err := ListWorkerSlugs(s.path)
+	if err != nil {
+		return err
+	}
+	for _, slug := range slugs {
+		body := renderForWorkerAccess(s.state.Secrets, s.accessLocked(slug))
+		if err := writeEnvFile(WorkerPlaceholdersEnvPath(s.path, slug), body); err != nil {
+			return err
+		}
+	}
+	return republishGatewayPin(s.path)
+}
+
+// writeEnvFile atomically writes one placeholders env file.
+func writeEnvFile(path, body string) error {
+	if strings.Contains(body, "\x00") {
+		return fmt.Errorf("placeholders env: invalid content")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(body), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // republishGatewayPin rewrites gateway.json next to each placeholders.env
@@ -231,5 +393,5 @@ func WritePlaceholdersEnv(statePath string, secrets []SecretRec) error {
 }
 
 func (s *Store) writePlaceholdersEnvLocked() error {
-	return WriteAllWorkerEnvs(s.path, s.state.Secrets)
+	return s.writeWorkerEnvsLocked()
 }

@@ -28,8 +28,10 @@ func (s *Server) registerGit(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/git", func(w http.ResponseWriter, r *http.Request) {
 		out := []gitConnection{}
 		for _, rec := range s.Store.Secrets() {
-			if rec.Kind == gitaccess.Kind && rec.Git != nil && !rec.Revoked {
-				out = append(out, gitView(rec))
+			if rec.Kind == gitaccess.Kind && rec.Git != nil && !rec.Revoked && s.Store.SecretVisibleOnGateway(rec) {
+				view := gitView(rec)
+				view.Workers = s.Store.DisplaySecretWorkers(rec.Workers)
+				out = append(out, view)
 			}
 		}
 		writeJSON(w, 200, out)

@@ -15,7 +15,7 @@ import (
 
 	"piso/gateway/internal/aiboost"
 	"piso/gateway/internal/model"
-	"piso/gateway/internal/patterns"
+	"piso/internal/patterns"
 	"piso/gateway/internal/scanner"
 	"piso/gateway/internal/store"
 	"piso/internal/mcpchannel"
@@ -104,6 +104,7 @@ func New(st *store.Store, pat *patterns.Compiled, dataDir string) *Handler {
 	h.registerBoard()
 	h.registerIdentity()
 	h.registerGit()
+	h.registerRepoCreation()
 	h.registerBoost()
 	h.registerIngress()
 	h.registerAsks()

@@ -24,6 +24,31 @@ WORKER (pi, Bun)  ── named volume ~/.pi/agent (sessions persist)
 
 - **The worker never holds real credentials.** Only `piso_...` placeholders.
   Real values live in the gateway's secrets file (host-mounted, gateway-only).
+  Before local worker startup/recreation, `piso up` and `piso update` refuse
+  workspace files containing exact vault values. The host checks locally —
+  it holds both the vault file and the tree — so nothing is uploaded. Exact
+  vault matches cannot be bypassed; incomplete checks fail closed.
+  `piso up` also scans with the enabled credential-pattern library (defaults
+  plus `$PISO_DATA/patterns.json`, normally `~/.piso/patterns.json`), **only
+  on files selected by its filename library**. Defaults cover environment,
+  app configuration, credential, key, infrastructure, CI, and Compose files
+  (see `internal/secretscan/filenames.go`). Extend these with a JSON array in
+  `$PISO_DATA/secret-scan-filenames.json`, e.g. `["*.private", "deploy/*.manifest"]`.
+  Globs are case-insensitive: basename globs match at any depth, globs with `/`
+  match trailing path components, and `**` is not supported. Findings
+  list relative paths, one-based lines/byte columns, and pattern IDs, never
+  values, truncated samples, or surrounding source text. Pattern findings
+  require an explicit `y`/`yes` to continue that startup (`[y/N]`; empty input,
+  EOF, or any other answer cancels). No findings produces a summary, not a
+  guarantee that the tree is secret-free. Selected files are checked even when
+  hidden, ignored, inside dependencies, or binary; other filenames are skipped
+  without reading their contents. Directory traversal still covers the tree.
+  **Known-secret checks remain unrestricted by filename.** Unknown secrets in
+  unselected files, outside the pattern library, or added after startup are
+  not reliably detected. Pattern scanning reads one
+  file at a time in full to support arbitrary multiline regexes; memory use
+  scales with the largest file and its match count. `piso update` retains
+  its exact-vault-only check.
 - **Any request that carries a real credential — or anything that *looks* like
   one — is blocked and flagged.** Detection uses a comprehensive, updatable
   regex library (plus exact matches against known real values) so a leaked key

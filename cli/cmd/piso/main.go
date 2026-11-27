@@ -60,6 +60,8 @@ func main() {
 		err = cmdLogs(args)
 	case "dashboard":
 		err = cmdDashboard(args)
+	case "ask":
+		err = cmdAsk(args)
 	case "gateway":
 		err = cmdGateway(args)
 	case "worker":
@@ -89,12 +91,17 @@ func usage() {
 
 Usage:
   piso up [dir] [--name n] [--proxy-port N] [--ctrl-port N] [--ingress-port N]
-                         [--reset-worker-key]
+                         [--reset-worker-key] [--app-env-file path]
                          ensure gateway + worker for [dir] (default: cwd).
                          Name defaults to the git origin repo, else the folder.
                          Confirms the name when that worker does not exist (--name skips).
                          --reset-worker-key deletes the channel key on the agent
                          volume before recreate; the next boot generates a new one.
+                         --app-env-file selects the sidecar env file to inspect
+                         (relative to the project root); otherwise searches nested env files.
+                         Reports found locations without stopping or changing files.
+                         Refuses worker startup if workspace files contain exact
+                         vault values, or the vault check cannot complete.
   piso down              stop this project's worker (gateway stays up)
   piso attach [dir] [--shell] [--new] [--session <id|path>]
                          enter the worker and run pi (new session if none exist;
@@ -103,8 +110,13 @@ Usage:
                          --shell drops into bash)
   piso status            show gateway + worker state
   piso secrets list|add|rm|share|publish
+  piso up [dir] --secret-group <name-or-id> | --choose-secret-group
                          manage gateway secrets (real values never leave it;
                          share/publish wrap ciphertext for other gateways)
+  piso secrets add ... --workers label-a,label-b
+                         grant local worker labels; stored with this gateway's
+                         identity on sync, not automatically granted to same-
+                         label workers on other gateways
   piso expose <port> [--name n]  reverse-proxy a worker port as https://n.piso.local
   piso sync [--watch]     reconcile /etc/hosts with gateway routes; --watch keeps
                            syncing live as auto routes appear/expire
@@ -113,6 +125,13 @@ Usage:
                            piso up; run restart manually after a sudo make install)
   piso logs [--follow]   tail the gateway request log (SSE when --follow)
   piso dashboard         open the gateway web UI (http://piso.local)
+  piso ask watch <worker-slug> [--all] [--once] [--yes] [--interval 2s]
+                         sit on pending host asks for that worker: show the
+                         script, run it on the host after confirming, then
+                         confirm the digest that is sent back to the worker.
+                         Running and delivering are two separate approvals.
+  piso ask list [worker-slug] [--all] [--json]
+                         print pending asks without acting on them
   piso gateway launch [--name n] [--server url] [--no-qr] [--standalone] [--url https://host]
                          pair this machine (QR + fingerprint; phone approves).
                          --standalone marks an always-on host that can run
@@ -275,7 +294,13 @@ func cmdUp(args []string) error {
 	if err := waitGatewayHealthy(); err != nil {
 		return err
 	}
-	if err := syncIngressHosts(); err != nil {
+	// The privileged hosts-sync daemon owns /etc/hosts and reconciles on the
+	// gateway's route stream. When it is already running, a direct write here
+	// would fail for an unprivileged user and warn about a job that is already
+	// handled, so skip it. Without a ready daemon, fall back to a one-shot write.
+	if st, err := pisoconfig.SyncDaemonStatus(); err == nil && st.Running && st.Ready {
+		fmt.Printf("piso: hosts sync daemon: ready (pid %s)\n", st.Pid)
+	} else if err := syncIngressHosts(); err != nil {
 		fmt.Fprintf(os.Stderr, "piso: warning: hosts sync: %v\n", err)
 	}
 	if err := syncPiProfile(); err != nil {
@@ -286,6 +311,11 @@ func cmdUp(args []string) error {
 			"run `piso worker launch` on another machine)")
 		printTrustCAHint()
 		return nil
+	}
+	// The gateway must be available to compare workspace bytes with its vault.
+	// Gateway-only startup above has no project mount and is exempt.
+	if err := checkWorkspacePreflight(os.Stderr, os.Stdin, proj.Dir); err != nil {
+		return err
 	}
 	// 2. worker (per-project). The image is already built (step 0); just render
 	// the project's compose and create the container. After buildSharedWorker
@@ -315,8 +345,22 @@ func cmdUp(args []string) error {
 	if err := waitWorkerReady(proj.WorkerName()); err != nil {
 		return err
 	}
+	if err := chooseSecretGroup(proj.Slug, opts.SecretGroup, opts.ChooseSecretGroup); err != nil {
+		return fmt.Errorf("secret sharing: %w", err)
+	}
 	fmt.Printf("piso: worker %s ready. Run `piso attach`.\n", proj.WorkerName())
-	return nil
+	appSlug, err := prepareApplication(proj)
+	if err != nil {
+		return fmt.Errorf("application environment: %w", err)
+	}
+	caFile, envFile, tokenFile, err := appEnvPaths(appSlug)
+	if err != nil {
+		return fmt.Errorf("application environment: %w", err)
+	}
+	if appEnvConfigured(os.Stdout, proj.Dir, opts.AppEnvFile, caFile, envFile, tokenFile) {
+		return nil
+	}
+	return printAppEnv(os.Stdout, appSlug)
 }
 
 // upNeedsWorkerImage decides whether `piso up` pays for the shared worker image
@@ -332,6 +376,9 @@ type upOpts struct {
 	Name           string
 	Ports          pisoconfig.HostPorts
 	ResetWorkerKey bool
+	AppEnvFile     string
+ SecretGroup string
+ ChooseSecretGroup bool
 }
 
 // parseUpArgs reads `piso up [dir] [--name n] [--proxy-port N] [--ctrl-port N] [--ingress-port N]`.
@@ -341,10 +388,13 @@ func parseUpArgs(args []string) (upOpts, error) {
 	fs.SetOutput(io.Discard)
 	var opts upOpts
 	fs.StringVar(&opts.Name, "name", "", "worker slug (first piso up only)")
+ fs.StringVar(&opts.SecretGroup,"secret-group","","join this secret group (name or ID)")
+ fs.BoolVar(&opts.ChooseSecretGroup,"choose-secret-group",false,"revisit secret group membership")
 	fs.IntVar(&opts.Ports.Proxy, "proxy-port", 0, "host port for the egress proxy")
 	fs.IntVar(&opts.Ports.Control, "ctrl-port", 0, "host port for the dashboard / control API")
 	fs.IntVar(&opts.Ports.Ingress, "ingress-port", 0, "host port for name.piso.local ingress")
 	fs.BoolVar(&opts.ResetWorkerKey, "reset-worker-key", false, "delete the worker channel key before recreate")
+	fs.StringVar(&opts.AppEnvFile, "app-env-file", "", "sidecar env file to inspect, relative to the project root (default: discover nested env files)")
 	if err := fs.Parse(args); err != nil {
 		return upOpts{}, err
 	}
@@ -891,7 +941,7 @@ func cmdSecrets(args []string) error {
 		return nil
 	case "add":
 		if len(args) < 4 {
-			return fmt.Errorf("usage: piso secrets add <name> <placeholder> <value> <host[,host...]> [--any-host] [--workers a,b]")
+			return fmt.Errorf("usage: piso secrets add <name> <placeholder> <value> <host[,host...]> [--any-host] [--workers label-a,label-b]\n--workers selects local worker labels; synced grants are qualified by this gateway identity")
 		}
 		name := args[1]
 		ph := args[2]
@@ -1616,6 +1666,7 @@ func rolloutWorkers(old, version string) error {
 
 	// recreate each registered running project worker
 	updated := 0
+	var failures []error
 	for _, w := range recs {
 		if isMonitorWorker(w.Name, w.Slug) {
 			continue // gateway compose, not a per-project file; see recreateMonitor
@@ -1630,6 +1681,7 @@ func rolloutWorkers(old, version string) error {
 		}
 		if err := recreateWorker(w); err != nil {
 			fmt.Printf("  %s: recreate failed: %v\n", w.Name, err)
+			failures = append(failures, fmt.Errorf("worker %s: %w", w.Name, err))
 			continue
 		}
 		fmt.Printf("  %s: recreated\n", w.Name)
@@ -1646,7 +1698,7 @@ func rolloutWorkers(old, version string) error {
 		updated++
 	}
 	fmt.Printf("piso: rollout complete (%d workers recreated)\n", updated)
-	return nil
+	return errors.Join(failures...)
 }
 
 // workerBuildArgs is the `docker build` argv for the shared piso-worker image.
@@ -1716,6 +1768,9 @@ func resetWorkerKey(container string) error {
 }
 
 func recreateWorker(w pisoconfig.WorkerRec) error {
+	if err := checkWorkspaceSecrets(os.Stderr, w.Dir); err != nil {
+		return err
+	}
 	composeEnv, err := dockerComposeEnv()
 	if err != nil {
 		return err

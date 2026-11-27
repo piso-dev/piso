@@ -4,7 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"piso/gateway/internal/patterns"
+	"piso/internal/patterns"
 )
 
 func TestPatternPersistenceAndReload(t *testing.T) {

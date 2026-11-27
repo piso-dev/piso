@@ -151,6 +151,23 @@ func (c *Compiled) Match(data []byte) []Match {
 	return out
 }
 
+// VisitMatches visits every enabled pattern occurrence in stable library order.
+// Only metadata and byte offsets leave the matcher; no credential samples are
+// constructed. This is used by host-side workspace checks.
+func (c *Compiled) VisitMatches(data []byte, visit func(Entry, int, int)) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, id := range c.byID {
+		p := c.patterns[id]
+		if !p.Enabled {
+			continue
+		}
+		for _, loc := range p.re.FindAllIndex(data, -1) {
+			visit(p.Entry, loc[0], loc[1])
+		}
+	}
+}
+
 // Entries returns the full library (including disabled entries) for the UI.
 func (c *Compiled) Entries() []Entry {
 	c.mu.RLock()

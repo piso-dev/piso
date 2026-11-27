@@ -429,3 +429,85 @@ func TestPublishAllSecretsPushesEnvKeyRename(t *testing.T) {
 		t.Fatalf("rename republished on an unchanged pass: puts=%d", puts)
 	}
 }
+
+func TestPublishAllSecretsRepublishesOnScopeChange(t *testing.T) {
+	coord := &fakeCoord{resourceID: "res-scope"}
+	srv := httptest.NewServer(coord.handler())
+	defer srv.Close()
+	st, dataDir, id := enrolledShareEnv(t, srv.URL)
+	coord.setGateways([]remoteGateway{{
+		PrincipalID:      id.PrincipalID,
+		Name:             "gw",
+		Status:           "active",
+		EncryptionPubKey: id.EncryptionPublicKey,
+		Fingerprint:      id.Fingerprint(),
+	}})
+	oldHTTP := serverHTTP
+	serverHTTP = srv.Client()
+	defer func() { serverHTTP = oldHTTP }()
+	if err := st.AddSecret(store.SecretRec{ID: "s1", Name: "cred", Placeholder: "piso_scope_pub", EnvKey: "KEY", Value: "v", AllowedHosts: []string{"api.test"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishAllSecrets(st, dataDir); err != nil {
+		t.Fatal(err)
+	}
+	posts0, _ := coord.counts()
+	if posts0 != 1 {
+		t.Fatalf("initial publish: %d posts", posts0)
+	}
+	// Scope-only local change: the publisher must update the coordinator even
+	// though plaintext, recipients, and the environment key are unchanged.
+	before, ok := st.SecretByID("s1")
+	if !ok {
+		t.Fatal("published secret missing")
+	}
+	if _, err := st.UpdateSecretScope("s1", store.SecretScopeRevision(before), "selected", []string{"hammerspace"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishAllSecrets(st, dataDir); err != nil {
+		t.Fatal(err)
+	}
+	posts1, puts1 := coord.counts()
+	if posts1 != 1 || puts1 != 1 {
+		t.Fatalf("scope change must PUT the existing resource: posts=%d puts=%d", posts1, puts1)
+	}
+	body := coord.lastBody(t)
+	meta, _ := body["metadata"].(map[string]any)
+	if meta == nil || !equalStringsAny(meta["workers"], []string{"hammerspace@gateway:" + id.PrincipalID}) {
+		t.Fatalf("metadata missing workers scope: %v", meta)
+	}
+	// Unchanged pass: no republish.
+	if err := publishAllSecrets(st, dataDir); err != nil {
+		t.Fatal(err)
+	}
+	posts2, puts2 := coord.counts()
+	if posts2 != 1 || puts2 != 1 {
+		t.Fatalf("unchanged pass must not republish: posts=%d puts=%d", posts2, puts2)
+	}
+}
+
+func equalStringsAny(v any, want []string) bool {
+	raw, ok := v.([]any)
+	if !ok {
+		return false
+	}
+	if len(raw) != len(want) {
+		return false
+	}
+	for i := range raw {
+		if s, _ := raw[i].(string); s != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func toStrSlice(v any) []string {
+	raw, _ := v.([]any)
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		s, _ := item.(string)
+		out = append(out, s)
+	}
+	return out
+}

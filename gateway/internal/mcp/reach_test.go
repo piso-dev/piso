@@ -37,6 +37,27 @@ func TestCapabilitiesFromEnvelope(t *testing.T) {
 	}
 }
 
+// The capabilities tool must report the placeholder the worker actually
+// receives, not every visible secret: a scoped grant overrides a global one.
+func TestCapabilitiesPrecedenceOverridesGlobal(t *testing.T) {
+	st := activityStore(t)
+	if err := st.AddSecret(store.SecretRec{ID: "g", EnvKey: "OPENROUTER_API_KEY", Placeholder: "piso_global"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddSecret(store.SecretRec{ID: "d", EnvKey: "OPENROUTER_API_KEY", Placeholder: "piso_direct", Workers: []string{"demo"}}); err != nil {
+		t.Fatal(err)
+	}
+	h := New(st, nil, t.TempDir())
+	out, rpcErr := h.toolCapabilities(store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}, nil)
+	if rpcErr != nil {
+		t.Fatal(rpcErr.Message)
+	}
+	scoped := out.(map[string]any)["scopedPlaceholders"].([]string)
+	if len(scoped) != 1 || scoped[0] != "piso_direct" {
+		t.Fatalf("want only the direct grant, got %v", scoped)
+	}
+}
+
 func TestIngressRequestStatusCancel(t *testing.T) {
 	st := activityStore(t)
 	h := New(st, nil, t.TempDir())

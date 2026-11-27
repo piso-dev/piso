@@ -104,3 +104,18 @@ func TestPutSecretResyncsRules(t *testing.T) {
 		t.Fatalf("rules after put: %s", body)
 	}
 }
+
+// A placeholder is an identity on every enrolled gateway: reuse would give one
+// name two values and make substitution order-dependent.
+func TestPostSecretReservesPlaceholder(t *testing.T) {
+	s := testServer(t)
+	ch := s.ControlHandler()
+	first := postSecret(t, ch, map[string]any{"name": "first", "placeholder": "piso_dup_1", "value": "v", "allowedHosts": []string{"api.test"}})
+	if first.Code != 201 {
+		t.Fatalf("first create %d %s", first.Code, first.Body.String())
+	}
+	again := postSecret(t, ch, map[string]any{"name": "second", "placeholder": "piso_dup_1", "value": "v", "allowedHosts": []string{"api.test"}})
+	if again.Code != 409 || !strings.Contains(again.Body.String(), "reserved by") {
+		t.Fatalf("want 409 reserved, got %d %s", again.Code, again.Body.String())
+	}
+}
