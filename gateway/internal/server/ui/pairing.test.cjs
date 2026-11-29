@@ -64,7 +64,9 @@ async function openLive(t) {
 test('an unpaired gateway says it is not connected, with no sync age', async t => {
   const { w } = await harness(t, { status: 'unpaired', placement: 'local' });
   const el = rail(w);
-  assert.equal(el.textContent.trim().startsWith('Technocore: not connected'), true);
+  assert.equal(el.querySelector('.live-name').textContent.trim(), 'Technocore');
+  assert.equal(el.querySelector('#liveText').textContent.trim(), 'not connected');
+  assert.equal(el.dataset.tip, 'Technocore · not connected');
   assert.doesNotMatch(el.textContent, /synced|739905|unpaired/);
   assert.match(el.title, /run locally/);
   assert.doesNotMatch(el.querySelector('#liveDot').className, /ok/);
@@ -74,37 +76,39 @@ test('an unpaired gateway says it is not connected, with no sync age', async t =
 // turn that into "synced 739905d ago".
 test('a zero timestamp never renders as a sync age', async t => {
   const { w } = await harness(t, { status: 'unpaired', lastSync: '0001-01-01T00:00:00Z' });
-  assert.match(rail(w).textContent, /Technocore: not connected/);
+  assert.equal(rail(w).querySelector('#liveText').textContent.trim(), 'not connected');
 });
 
 test('an active gateway reports the sync age', async t => {
   const lastSync = new Date(Date.now() - 2 * 60000).toISOString();
   const { w } = await harness(t, { status: 'active', lastSync, fingerprint: 'abc123def456' });
-  assert.match(rail(w).textContent, /Technocore: paired · synced 2m ago/);
+  assert.equal(rail(w).querySelector('#liveText').textContent.trim(), 'synced 2m ago');
+  assert.equal(rail(w).dataset.tip, 'Technocore · synced 2m ago');
   assert.match(rail(w).title, /abc123def456/);
   assert.match(rail(w).querySelector('#liveDot').className, /ok/);
 });
 
 test('an active gateway that never synced says so instead of "just now"', async t => {
   const { w } = await harness(t, { status: 'active' });
-  assert.match(rail(w).textContent, /Technocore: paired · awaiting first sync/);
+  assert.equal(rail(w).querySelector('#liveText').textContent.trim(), 'awaiting first sync');
 });
 
 test('a pending gateway links into the live panel', async t => {
   const { w } = await harness(t, { status: 'pending', pairUrl: 'https://tc.example/pair/pair-1/' });
-  assert.match(rail(w).textContent, /Technocore: awaiting approval/);
+  assert.equal(rail(w).querySelector('#liveText').textContent.trim(), 'awaiting approval');
+  assert.equal(rail(w).dataset.tip, 'Technocore · awaiting approval');
   assert.match(rail(w).title, /tc\.example\/pair\/pair-1/);
 });
 
 test('an approved gateway asks for the confirm in the rail line', async t => {
   const { w } = await harness(t, { status: 'pending', awaitingConfirm: true, pairApprover: 'alice' });
-  assert.match(rail(w).textContent, /Technocore: approved · confirm/);
+  assert.equal(rail(w).querySelector('#liveText').textContent.trim(), 'approved · confirm');
   assert.match(rail(w).title, /Approved by alice/);
 });
 
 test('a failed identity read reports an error, not a pairing state', async t => {
   const { w } = await harness(t, { status: 'error', lastError: 'signing key: bad seed' });
-  assert.match(rail(w).textContent, /Technocore: error/);
+  assert.equal(rail(w).querySelector('#liveText').textContent.trim(), 'error');
   assert.match(rail(w).title, /signing key: bad seed/);
 });
 
@@ -213,7 +217,7 @@ test('confirming posts the confirm and lands on the paired state', async t => {
   assert.match(content(w).textContent, /Paired/);
   assert.match(content(w).textContent, /3 credentials synced/);
   assert.match(content(w).textContent, /Re-enrolling or switching coordinators is a terminal action/);
-  assert.match(rail(w).textContent, /Technocore: paired/);
+  assert.match(rail(w).querySelector('#liveText').textContent, /^synced /);
 });
 
 test('declining a phone approval returns to the form', async t => {

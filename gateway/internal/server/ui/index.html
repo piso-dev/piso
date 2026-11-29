@@ -31,6 +31,12 @@
         font-size: 14px;
         line-height: 1.5;
       }
+      /* The collapsed rail is a 64px icon strip. JS applies the class; the
+         :not() backstop in the 1000px media query keeps the mid width for
+         no-JS viewports. */
+      html.rail-collapsed {
+        --rail: 64px;
+      }
       * {
         box-sizing: border-box;
       }
@@ -201,7 +207,8 @@
         position: fixed;
         left: 12px;
         top: -80px;
-        z-index: 20;
+        /* Above the rail (1000) so the focus shortcut is never buried. */
+        z-index: 1200;
         background: var(--blue);
         color: var(--inset);
         padding: 12px;
@@ -218,7 +225,9 @@
         padding: 30px 18px 20px;
         border-right: 1px solid var(--line);
         background: var(--inset);
-        z-index: 3;
+        /* Above all page content so the icon popovers are never obscured
+           (the rail creates the stacking context its popovers live in). */
+        z-index: 1000;
       }
       .brand {
         display: flex;
@@ -310,6 +319,115 @@
         font-size: 12px;
         overflow-wrap: anywhere;
       }
+      /* Rail collapse: the labeled 220px rail shrinks to a 64px icon strip
+         whose names surface as popovers. The toggle sits at the top of the
+         rail and only renders where the labeled rail fits; the 721–1000px
+         band forces the strip via JS, so there is nothing to switch there. */
+      .rail-toggle {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 28px;
+        height: 28px;
+        margin: 0 0 16px auto;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: var(--muted);
+        font-size: 16px;
+        line-height: 1;
+      }
+      .rail-toggle:hover {
+        background: var(--panel);
+        color: var(--text);
+      }
+      .rail-toggle:focus-visible,
+      .tabs-toggle:focus-visible {
+        outline: 1px solid var(--blue);
+      }
+      html.rail-collapsed .rail-toggle {
+        margin: 0 auto 16px;
+      }
+      /* Vertical parity: the collapsed rail keeps the expanded rail's exact
+         top padding, brand offset, and footer offset — only the horizontal
+         metrics change, so nothing shifts up or down when it collapses. */
+      html.rail-collapsed .rail {
+        padding: 30px 8px 20px;
+      }
+      html.rail-collapsed .brand {
+        justify-content: center;
+        margin: 0 auto 36px;
+        /* The words clip away, but the block keeps the height the word line
+           gave it (25px text at 1.5 line-height), so the nav below does not
+           shift up when the logo collapses to the bars. */
+        min-height: 37.5px;
+      }
+      /* The logo collapses to the blue bars alone. The words are clipped,
+         not display:none, and the link carries its own aria-label. */
+      html.rail-collapsed .brand-word,
+      html.rail-collapsed .brand span:last-child {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+      }
+      html.rail-collapsed nav a {
+        justify-content: center;
+        gap: 0;
+        padding: 10px 4px;
+      }
+      html.rail-collapsed .nav-icon {
+        width: auto;
+      }
+      html.rail-collapsed .nav-label {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+      }
+      html.rail-collapsed .nav-count {
+        position: absolute;
+        top: 3px;
+        right: 6px;
+        margin-left: 0;
+        font-size: 10px;
+      }
+      html.rail-collapsed .rail-foot {
+        padding: 26px 4px 0;
+      }
+      html.rail-collapsed .trust {
+        /* Kept in flow at the expanded text-column width so the footer does
+           not shrink and the status indicator stays put; invisible, and it
+           never captures the pointer. */
+        visibility: hidden;
+        width: 160px;
+        pointer-events: none;
+      }
+      /* Collapsed status: the dot alone. The name and subtitle leave the
+         grid (clipped, not removed) and the same line rides the popover. */
+      html.rail-collapsed #live {
+        display: flex;
+        justify-content: center;
+      }
+      html.rail-collapsed .live-name,
+      html.rail-collapsed .live-sub {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+      }
+      html.rail-collapsed .live-chev {
+        display: none;
+      }
       .connection {
         display: flex;
         align-items: center;
@@ -328,9 +446,16 @@
       }
       #live {
         margin-top: 9px;
-        display: flex;
+        /* Two rows: the dot sits beside the name and is centred on that
+           line, the subtitle sits under the name, and the chevron spans
+           both. The block grows with the text; the dot does not move off
+           the name's line. */
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr) auto;
+        grid-template-areas: "dot name chev" ". sub chev";
         align-items: center;
-        gap: 7px;
+        column-gap: 8px;
+        row-gap: 1px;
         width: 100%;
         padding: 6px 8px;
         border: 1px solid transparent;
@@ -340,6 +465,21 @@
         font-size: 12px;
         line-height: 1.5;
         text-align: left;
+      }
+      #live #liveDot {
+        grid-area: dot;
+      }
+      .live-name {
+        grid-area: name;
+        color: var(--text);
+        font-weight: 650;
+      }
+      .live-sub {
+        grid-area: sub;
+        color: var(--muted);
+        font-size: 11px;
+        line-height: 1.4;
+        overflow-wrap: anywhere;
       }
       #live:hover:not(:disabled) {
         background: var(--panel);
@@ -352,11 +492,10 @@
         color: var(--text);
       }
       #live .live-chev {
+        grid-area: chev;
+        align-self: center;
         margin-left: auto;
         color: var(--muted);
-      }
-      #liveText {
-        overflow-wrap: anywhere;
       }
       .dot.bad {
         background: var(--red);
@@ -622,6 +761,136 @@
         background: var(--panel);
         border-color: var(--line);
         color: var(--text);
+      }
+      /* Section tabs: on views that have sections, the page-level subnav
+         becomes a vertical tab strip beside the content and collapses to
+         icons with popovers exactly like the rail. In-page subnavs (task
+         board, dialog tabs) stay horizontal chips — these rules only
+         address the strip that is a direct child of #page. */
+      #page.has-tabs {
+        --tabs: 208px;
+        display: grid;
+        grid-template-columns: var(--tabs) minmax(0, 1fr);
+        column-gap: 26px;
+        align-items: start;
+      }
+      html.tabs-collapsed #page.has-tabs {
+        --tabs: 56px;
+      }
+      #page.has-tabs > .page-head {
+        grid-column: 1 / -1;
+      }
+      #page.has-tabs > .page-side {
+        grid-column: 1;
+        grid-row: 2;
+        position: sticky;
+        top: 14px;
+        align-self: start;
+      }
+      #page.has-tabs > .page-body {
+        grid-column: 2;
+        grid-row: 2;
+        min-width: 0;
+      }
+      .section-tabs {
+        display: flex;
+        flex-direction: column;
+        flex-wrap: nowrap;
+        align-items: stretch;
+        gap: 5px;
+        margin-bottom: 24px;
+      }
+      .section-tabs [data-action="section"] {
+        display: flex;
+        align-items: center;
+        justify-content: flex-start;
+        gap: 9px;
+        min-height: 40px;
+        padding: 9px 12px;
+        text-align: left;
+        white-space: nowrap;
+      }
+      .tab-icon {
+        width: 19px;
+        font-size: 15.5px;
+        text-align: center;
+      }
+      .tabs-toggle {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 28px;
+        height: 28px;
+        margin: 0 0 10px auto;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: var(--muted);
+        font-size: 16px;
+        line-height: 1;
+      }
+      .tabs-toggle:hover {
+        background: var(--panel);
+        color: var(--text);
+      }
+      html.tabs-collapsed .tabs-toggle {
+        margin: 0 auto 10px;
+      }
+      html.tabs-collapsed .section-tabs [data-action="section"] {
+        justify-content: center;
+        gap: 0;
+        padding: 9px 4px;
+      }
+      html.tabs-collapsed .tab-label {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+      }
+      /* Popovers for the icon strips. The clipped labels stay in the
+         accessibility tree, so a popover repeats a name — it is never the
+         only one a control has. */
+      nav a,
+      #live,
+      .section-tabs [data-action="section"] {
+        position: relative;
+      }
+      nav a::after,
+      #live[data-tip]::after,
+      .section-tabs [data-action="section"]::after {
+        content: attr(data-tip);
+        position: absolute;
+        left: calc(100% + 12px);
+        top: 50%;
+        transform: translateY(-50%);
+        padding: 5px 10px;
+        border: 1px solid var(--line);
+        border-radius: 5px;
+        background: var(--panel);
+        color: var(--text);
+        font-size: 12.5px;
+        white-space: nowrap;
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+        /* display, not visibility: a dormant popover must not occupy
+           overflow space — hidden absolute boxes still extend the
+           document's scroll width at narrow viewports. */
+        display: none;
+        pointer-events: none;
+        /* Above all page content: a sidebar popover must never sit behind a
+           card, tooltip, or toast. The rail owns a high stacking context
+           (below), so this maximum is relative to that context. */
+        z-index: 2147483647;
+      }
+      html.rail-collapsed nav a:hover::after,
+      html.rail-collapsed nav a:focus-visible::after,
+      html.rail-collapsed #live[data-tip]:hover::after,
+      html.rail-collapsed #live[data-tip]:focus-visible::after,
+      html.tabs-collapsed .section-tabs [data-action="section"]:hover::after,
+      html.tabs-collapsed .section-tabs [data-action="section"]:focus-visible::after {
+        display: block;
       }
       /* Tabs inside a dialog form: same affordance as .subnav, but they sit in
          the form grid and must not carry its page-level bottom margin. */
@@ -2007,7 +2276,8 @@
         background: #304136;
         border: 1px solid var(--green);
         border-radius: 6px;
-        z-index: 9;
+        /* Above the rail (1000) so a toast is never hidden by it. */
+        z-index: 1300;
         box-shadow: 0 6px 22px #0006;
         overflow-wrap: anywhere;
       }
@@ -2018,8 +2288,14 @@
         }
       }
       @media (max-width: 1000px) {
-        :root {
+        html:not(.rail-collapsed) {
           --rail: 182px;
+        }
+        /* Below the wide breakpoint both strips are forced to icons, so the
+           toggles have nothing left to switch and stay out of the way. */
+        .rail-toggle,
+        .tabs-toggle {
+          display: none;
         }
         main {
           padding: 24px;
@@ -2189,6 +2465,76 @@
         }
         .section-intro {
           flex-wrap: wrap;
+        }
+        /* The collapse classes are off at this width — the rail is a top bar
+           and the tabs a wrapping row — but these backstops keep labels
+           readable even if a stale class survives a resize. */
+        html.rail-collapsed .rail {
+          padding: 16px;
+        }
+        html.rail-collapsed .brand {
+          justify-content: flex-start;
+        }
+        html.rail-collapsed .brand-word,
+        html.rail-collapsed .brand span:last-child,
+        html.rail-collapsed .nav-label,
+        html.rail-collapsed .live-name,
+        html.rail-collapsed .live-sub {
+          position: static;
+          width: auto;
+          height: auto;
+          padding: 0;
+          overflow: visible;
+          clip-path: none;
+          white-space: normal;
+        }
+        html.rail-collapsed .live-chev {
+          display: inline;
+        }
+        html.rail-collapsed nav a {
+          justify-content: flex-start;
+          gap: 5px;
+          padding: 8px 10px;
+        }
+        html.rail-collapsed .nav-icon {
+          width: 19px;
+          font-size: 17px;
+        }
+        html.rail-collapsed .nav-count {
+          position: static;
+          margin-left: 3px;
+          font-size: 12px;
+        }
+        html.rail-collapsed .trust {
+          visibility: visible;
+          width: auto;
+        }
+        #page.has-tabs {
+          display: block;
+        }
+        #page.has-tabs > .page-side {
+          position: static;
+        }
+        .section-tabs {
+          flex-direction: row;
+          flex-wrap: wrap;
+        }
+        html.tabs-collapsed .section-tabs [data-action="section"] {
+          justify-content: flex-start;
+          gap: 9px;
+          padding: 9px 12px;
+        }
+        html.tabs-collapsed .tab-label {
+          position: static;
+          width: auto;
+          height: auto;
+          padding: 0;
+          overflow: visible;
+          clip-path: none;
+          white-space: normal;
+        }
+        html.tabs-collapsed .tabs-toggle {
+          margin: 0 0 10px auto;
         }
       }
       @media (prefers-reduced-motion: no-preference) {
@@ -2408,43 +2754,52 @@
   <body>
     <a class="skip" href="#main">Skip to workspace</a>
     <aside class="rail">
+      <button
+        type="button"
+        class="rail-toggle"
+        id="railToggle"
+        data-action="rail-toggle"
+        aria-expanded="true"
+        aria-label="Collapse sidebar"
+      ><span aria-hidden="true">«</span></button>
       <a class="brand" href="#/projects" aria-label="piso projects"
         ><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span
-        >piso <span>dispatch</span></a
+        ><span class="brand-word">piso</span><span>dispatch</span></a
       >
       <nav aria-label="Workspace">
         <div class="nav-group">
-          <a href="#/projects" data-view="projects"
-            ><span class="nav-icon" aria-hidden="true">▤</span>Projects</a
+          <a href="#/projects" data-view="projects" data-tip="Projects"
+            ><span class="nav-icon" aria-hidden="true">▤</span><span class="nav-label">Projects</span></a
           >
-          <a href="#/tasks" data-view="tasks"
-            ><span class="nav-icon" aria-hidden="true">☑</span>Tasks
+          <a href="#/tasks" data-view="tasks" data-tip="Tasks"
+            ><span class="nav-icon" aria-hidden="true">☑</span><span class="nav-label">Tasks</span>
             <span class="nav-count" id="attentionCount"></span
           ></a>
-          <a href="#/directives" data-view="directives"
-            ><span class="nav-icon" aria-hidden="true">≡</span>Directives</a
+          <a href="#/directives" data-view="directives" data-tip="Directives"
+            ><span class="nav-icon" aria-hidden="true">≡</span><span class="nav-label">Directives</span></a
           >
-          <a href="#/traffic" data-view="traffic"
-            ><span class="nav-icon" aria-hidden="true">⇄</span>Traffic
+          <a href="#/traffic" data-view="traffic" data-tip="Traffic"
+            ><span class="nav-icon" aria-hidden="true">⇄</span><span class="nav-label">Traffic</span>
             <span class="nav-count" id="blockedCount"></span
           ></a>
         </div>
         <div class="nav-group">
-          <a href="#/access" data-view="access"
-            ><span class="nav-icon" aria-hidden="true">⌁</span>Access</a
+          <a href="#/access" data-view="access" data-tip="Access"
+            ><span class="nav-icon" aria-hidden="true">⌁</span><span class="nav-label">Access</span></a
           >
-          <a href="#/network" data-view="network"
-            ><span class="nav-icon" aria-hidden="true">⊞</span>Network</a
+          <a href="#/network" data-view="network" data-tip="Network"
+            ><span class="nav-icon" aria-hidden="true">⊞</span><span class="nav-label">Network</span></a
           >
-          <a href="#/policy" data-view="policy"
-            ><span class="nav-icon" aria-hidden="true">⊟</span>Policy</a
+          <a href="#/policy" data-view="policy" data-tip="Policy"
+            ><span class="nav-icon" aria-hidden="true">⊟</span><span class="nav-label">Policy</span></a
           >
         </div>
       </nav>
       <div class="rail-foot">
         <button type="button" id="live" data-action="go-live">
           <span class="dot" id="liveDot" aria-hidden="true"></span>
-          <span id="liveText">Checking gateway pairing…</span>
+          <span class="live-name">Technocore</span>
+          <span id="liveText" class="live-sub">Checking gateway pairing…</span>
           <span class="live-chev" aria-hidden="true">›</span>
         </button>
         <p class="trust">
@@ -2595,23 +2950,23 @@
       };
       const sections = {
         access: [
-          ["secrets", "Secrets"],
-          ["mcp", "MCP servers"],
-          ["git", "Git"],
-          ["aiBoost", "AI Boost"],
-          ["telegram", "Telegram"],
-          ["whitenoise", "White Noise"],
-          ["provider", "Model provider"],
+          ["secrets", "Secrets", "◆"],
+          ["mcp", "MCP servers", "⇌"],
+          ["git", "Git", "↬"],
+          ["aiBoost", "AI Boost", "✦"],
+          ["telegram", "Telegram", "✉"],
+          ["whitenoise", "White Noise", "≋"],
+          ["provider", "Model provider", "◈"],
         ],
         network: [
-          ["workers", "Workers"],
-          ["routes", "Published services"],
+          ["workers", "Workers", "⚙"],
+          ["routes", "Published services", "⇥"],
         ],
         policy: [
-          ["rules", "Substitution"],
-          ["patterns", "Detection"],
-          ["exceptions", "Exceptions"],
-          ["domains", "Domains"],
+          ["rules", "Substitution", "↹"],
+          ["patterns", "Detection", "⁂"],
+          ["exceptions", "Exceptions", "⊖"],
+          ["domains", "Domains", "⌗"],
         ],
       };
       async function api(path, method = "GET", body, timeout = 12000) {
@@ -2674,6 +3029,9 @@
           return {
             phase: "active",
             tone: "ok",
+            sub: tc.lastSync
+              ? "synced " + age(tc.lastSync)
+              : "awaiting first sync",
             text:
               "Technocore: paired" +
               (tc.lastSync
@@ -2685,6 +3043,7 @@
           return {
             phase: "awaiting",
             tone: "",
+            sub: "approved · confirm",
             text: "Technocore: approved · confirm",
             title:
               (tc.pairApprover
@@ -2696,6 +3055,7 @@
           return {
             phase: "scan",
             tone: "",
+            sub: "awaiting approval",
             text: "Technocore: awaiting approval",
             title: tc.pairUrl
               ? "Approve this gateway at " + tc.pairUrl
@@ -2705,12 +3065,14 @@
           return {
             phase: "error",
             tone: "bad",
+            sub: "error",
             text: "Technocore: error",
             title: tc.lastError || "The Technocore identity could not be read.",
           };
         return {
           phase: "form",
           tone: "",
+          sub: "not connected",
           text: "Technocore: not connected",
           title:
             "No Technocore coordinator is paired. Projects, tasks, and workers run locally without one.",
@@ -3350,11 +3712,16 @@
         const pair = loaded.has("technocore") ? pairingLine(tc) : null;
         const tone = !healthOK || !pair ? "bad" : pair.tone;
         $("#liveDot").className = "dot" + (tone ? " " + tone : "");
-        $("#liveText").textContent = !healthOK
-          ? "Gateway API unavailable"
+        // The rail shows the dot, the name, and a short subtitle. In the
+        // collapsed strip only the dot remains and the same line rides the
+        // popover (the text stays in the DOM as the accessible name).
+        const liveSub = !healthOK
+          ? "API unavailable"
           : pair
-            ? pair.text
-            : "Technocore: status unavailable";
+            ? pair.sub
+            : "status unavailable";
+        $("#liveText").textContent = liveSub;
+        $("#live").setAttribute("data-tip", "Technocore · " + liveSub);
         $("#live").title = [
           !healthOK
             ? "The gateway API is not answering. Check that the piso gateway process is running."
@@ -3447,8 +3814,21 @@
         if (view !== "live") stopLiveClock();
         const [title, description] = titles[view];
         document.title = title + " / piso";
+        // The vertical tab strip exists only on sectioned views; every other
+        // view keeps the single-column flow.
+        $("#page").classList.toggle("has-tabs", !!sections[view]);
+        const collapsedTabs = tabsCollapsed();
+        // The strip and the body are separate grid columns, so a long strip
+        // never stretches the rows the body lives in (Secrets injects its
+        // own filter rows above the toolbar inside .page-body).
+        const side = sections[view]
+          ? `<div class="page-side"><div class="subnav section-tabs" aria-label="${title} sections"><button type="button" class="tabs-toggle" data-action="tabs-toggle" aria-expanded="${!collapsedTabs}" aria-label="${collapsedTabs ? "Expand section tabs" : "Collapse section tabs"}"><span aria-hidden="true">${collapsedTabs ? "»" : "«"}</span></button>${sections[view].map(([k, t, g]) => `<button data-action="section" data-id="${k}" aria-pressed="${sub === k}" data-tip="${t}"><span class="tab-icon" aria-hidden="true">${g}</span><span class="tab-label">${t}</span></button>`).join("")}</div></div>`
+          : "";
+        const toolbar = ["attention", "tasks", "live"].includes(view)
+          ? ""
+          : `<div class="toolbar"><label class="search"><span class="sr-label" hidden>Search</span><input id="search" type="search" aria-label="Search ${esc(title)}" placeholder="${view === "projects" ? "Find a project…" : view === "traffic" ? "Find a worker, address, or request…" : "Filter records…"}"></label>${view === "projects" ? '<label>Show <select id="projectFilter"><option value="all">Visible projects</option><option value="needs">Needs attention</option><option value="hidden">Hidden projects</option></select></label>' : view === "traffic" ? '<label>Verdict <select id="verdictFilter"><option value="all">All requests</option><option value="block">Blocked</option><option value="substitute">Substituted</option><option value="allow">Allowed</option></select></label>' : ""}<span class="count" id="resultCount"></span></div>`;
         $("#page").innerHTML =
-          `<header class="page-head"><div><h1>${title}</h1><p>${description}</p></div><div class="page-actions">${pageActions()}</div></header>${sections[view] ? `<div class="subnav" aria-label="${title} sections">${sections[view].map(([k, t]) => `<button data-action="section" data-id="${k}" aria-pressed="${sub === k}">${t}</button>`).join("")}</div>` : ""}${["attention", "tasks", "live"].includes(view) ? "" : `<div class="toolbar"><label class="search"><span class="sr-label" hidden>Search</span><input id="search" type="search" aria-label="Search ${esc(title)}" placeholder="${view === "projects" ? "Find a project…" : view === "traffic" ? "Find a worker, address, or request…" : "Filter records…"}"></label>${view === "projects" ? '<label>Show <select id="projectFilter"><option value="all">Visible projects</option><option value="needs">Needs attention</option><option value="hidden">Hidden projects</option></select></label>' : view === "traffic" ? '<label>Verdict <select id="verdictFilter"><option value="all">All requests</option><option value="block">Blocked</option><option value="substitute">Substituted</option><option value="allow">Allowed</option></select></label>' : ""}<span class="count" id="resultCount"></span></div>`}<div id="content"></div>`;
+          `<header class="page-head"><div><h1>${title}</h1><p>${description}</p></div><div class="page-actions">${pageActions()}</div></header>${side}<div class="page-body">${toolbar}<div id="content"></div></div>`;
         $("#search")?.addEventListener("input", (e) => {
           query = e.target.value.toLowerCase();
           renderContent();
@@ -8166,6 +8546,8 @@ function gitBindInputs() {
         }
       }
       async function action(name, id, source) {
+        if (name === "rail-toggle") return toggleRail();
+        if (name === "tabs-toggle") return toggleTabs();
         if (["repo-approve", "repo-reject", "repo-retry"].includes(name)) return repoDecision(name.slice(5), id, source);
         if (name === "git-capabilities") return gitShowCapabilities(id);
         if (name === "git-add" || name === "git-edit") { $('#git-wizard')?.remove(); return gitStart(id); }
@@ -8544,6 +8926,91 @@ function gitBindInputs() {
           es.addEventListener(event, () => refresh(keys)),
         );
       }
+      // — Collapse state: rail and section tabs —
+      // Both navigations shrink the same way. Wide viewports (>1000px) honor
+      // the operator's persisted toggle; the 721–1000px band forces the icon
+      // strip (the toggles are hidden there — nothing to switch); ≤720px drops
+      // the behavior entirely, and the media-query backstops un-clip labels
+      // even if a class lingers after a resize. jsdom runs this whole script
+      // and has no matchMedia, so the fallback treats every viewport as wide.
+      const media = (query) =>
+        window.matchMedia
+          ? window.matchMedia(query)
+          : { matches: true, addEventListener() {} };
+      const WIDE = media("(min-width: 1001px)");
+      const MID = media("(min-width: 721px)");
+      function collapsePref(key) {
+        try {
+          return localStorage.getItem(key) === "1";
+        } catch {
+          return false;
+        }
+      }
+      function saveCollapsePref(key, value) {
+        try {
+          localStorage.setItem(key, value ? "1" : "0");
+        } catch {}
+      }
+      function stripForced() {
+        return MID.matches && !WIDE.matches;
+      }
+      function topbarMode() {
+        return !MID.matches;
+      }
+      function tabsCollapsed() {
+        return document.documentElement.classList.contains("tabs-collapsed");
+      }
+      function syncRail() {
+        const collapsed = topbarMode()
+          ? false
+          : stripForced() || collapsePref("piso.rail.collapsed");
+        document.documentElement.classList.toggle("rail-collapsed", collapsed);
+        const b = $("#railToggle");
+        if (b) {
+          b.setAttribute("aria-expanded", String(!collapsed));
+          b.setAttribute(
+            "aria-label",
+            collapsed ? "Expand sidebar" : "Collapse sidebar",
+          );
+          b.firstElementChild.textContent = collapsed ? "»" : "«";
+        }
+      }
+      function toggleRail() {
+        saveCollapsePref(
+          "piso.rail.collapsed",
+          !document.documentElement.classList.contains("rail-collapsed"),
+        );
+        syncRail();
+      }
+      function syncTabs() {
+        const collapsed = topbarMode()
+          ? false
+          : stripForced() || collapsePref("piso.tabs.collapsed");
+        document.documentElement.classList.toggle("tabs-collapsed", collapsed);
+        document.querySelectorAll(".tabs-toggle").forEach((b) => {
+          b.setAttribute("aria-expanded", String(!collapsed));
+          b.setAttribute(
+            "aria-label",
+            collapsed ? "Expand section tabs" : "Collapse section tabs",
+          );
+          b.firstElementChild.textContent = collapsed ? "»" : "«";
+        });
+      }
+      function toggleTabs() {
+        saveCollapsePref(
+          "piso.tabs.collapsed",
+          !document.documentElement.classList.contains("tabs-collapsed"),
+        );
+        syncTabs();
+      }
+      for (const query of [WIDE, MID]) {
+        query.addEventListener?.("change", () => {
+          syncRail();
+          syncTabs();
+        });
+      }
+      syncRail();
+      syncTabs();
       navigate();
       (async () => {
         await health();
