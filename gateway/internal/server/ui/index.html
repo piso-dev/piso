@@ -2860,6 +2860,7 @@
         mcp: "mcp",
         mcpPending: "mcp/pending",
         git: "git",
+        coolify: "coolify",
         repoCreations: "git/repo-creations",
         connections: "connections",
         aiBoost: "ai-boost",
@@ -2957,6 +2958,7 @@
           ["telegram", "Telegram", "✉"],
           ["whitenoise", "White Noise", "≋"],
           ["provider", "Model provider", "◈"],
+          ["coolify", "Coolify", "☁"],
         ],
         network: [
           ["workers", "Workers", "⚙"],
@@ -3794,6 +3796,7 @@
         const parts = location.hash.replace(/^#\//, "").split("?")[0].split("/");
         if (parts[0] === "access" && parts[1] === "github") { location.replace("#/access/git"); return; }
         if (gitDraft && !(parts[0] === "access" && parts[1] === "git")) gitDraft = null;
+        if (coolifyDraft && !(parts[0] === "access" && parts[1] === "coolify")) coolifyDraft = null;
         // "Needs you" is the board's first column now. Old links, bookmarks and
         // muscle memory land on the board instead of a page that is gone.
         if (parts[0] === "attention") {
@@ -5998,6 +6001,235 @@ function gitBindInputs() {
   });
 }
 
+      // The Coolify tab reuses the Git wizard shell (the .git-* classes) so both
+      // connection tabs look and behave the same. The draft, fields and actions
+      // are separate: a Coolify connection is a gateway-only secret, so the
+      // token is never read back and the instance URL is saved as config.
+      const coolifyCapabilities = [
+        ['read', 'Read applications, servers, databases and deployments'],
+        ['deploy', 'Deploy an application'],
+      ];
+      let coolifyDraft = null;
+      const coolifyProbes = new Map();
+      const coolifyStepTitles = ['Token', 'Instance', 'Capability hints'];
+      function coolifyStart(id = '') {
+        const connection = list('coolify').find(x => x.id === id);
+        coolifyDraft = {
+          id, step: 0, name: connection?.name || '', token: '',
+          workers: (connection?.workers || []).join(', '),
+          baseURL: connection?.config?.baseURL || '',
+          hints: {...(connection?.config?.hints || {})}, confirmHost: false,
+          error: '', busy: false, check: null,
+        };
+        coolifyRedraw();
+        $('#coolify-step-title')?.focus();
+      }
+      function coolifyCapture() {
+        if (!coolifyDraft) return;
+        document.querySelectorAll('#coolify-wizard [data-coolify-field]').forEach(el => {
+          coolifyDraft[el.dataset.coolifyField] = el.type === 'checkbox' ? el.checked : el.value;
+        });
+        document.querySelectorAll('#coolify-wizard [data-coolify-hint]').forEach(el => {
+          coolifyDraft.hints[el.dataset.coolifyHint] = el.value;
+        });
+      }
+      function coolifyValidateStep(step) {
+        const d = coolifyDraft;
+        if (step === 0) {
+          if (!d.name.trim()) return 'Enter a connection name.';
+          if (!d.id && !d.token.trim()) return 'Enter an API token.';
+          if (/[\r\n]/.test(d.token)) return 'The token must be a single line.';
+        }
+        if (step === 1) {
+          const urlError = coolifyValidateURL(d);
+          if (urlError) return urlError;
+          if (!d.confirmHost) return 'Confirm the credential destination before saving.';
+        }
+        return '';
+      }
+      // The URL rules are checked before any request, including the
+      // unauthenticated probe, so a malformed address never leaves the browser.
+      function coolifyValidateURL(d) {
+        let url;
+        try { url = new URL(d.baseURL.trim()); } catch { return 'Enter the Coolify instance URL, for example https://coolify.example.com.'; }
+        if (url.protocol !== 'https:') return 'The instance URL must use HTTPS.';
+        if (url.username || url.password) return 'The instance URL must not contain credentials.';
+        if (url.search || url.hash) return 'The instance URL must not contain a query or fragment.';
+        const path = url.pathname.replace(/\/+$/, '');
+        if (path && path !== '/api' && path !== '/api/v1') return 'Enter the instance origin, or an origin ending in /api or /api/v1.';
+        return '';
+      }
+      function coolifyDestinations(d) {
+        try { return new URL(d.baseURL.trim()).host; } catch { return 'the configured instance'; }
+      }
+      function coolifyCheckPanel(d) {
+        const c = d.check;
+        if (!c) return '';
+        const ok = !c.loading && !c.error && c.state === 'ok';
+        const shape = c.version
+          ? `Coolify <strong>${esc(c.version)}</strong> responded, and the token can read the instance.`
+          : 'The instance answered the Coolify health endpoint. Confirm the destination and add a token to verify it can read.';
+        return `<div class="git-probe-result" aria-live="polite" aria-busy="${!!c.loading}">
+          ${c.loading ? '<p role="status">Checking the instance…</p>' : ''}
+          ${c.error ? `<p class="git-probe-error" role="alert">${esc(c.error)}</p>` : ''}
+          ${ok ? `<p>${shape}</p>` : ''}
+          ${!c.loading && !c.error && c.state && c.state !== 'ok' ? `<p class="git-probe-error" role="alert">${esc(c.message || 'The URL did not answer as a Coolify API.')}</p>` : ''}
+          ${c.tokenError ? `<p class="git-probe-error" role="alert">${esc(c.tokenError)}</p>` : ''}
+        </div>`;
+      }
+      async function coolifyCheckInstance() {
+        coolifyCapture();
+        if (!coolifyDraft || coolifyDraft.busy) return;
+        const d = coolifyDraft;
+        const urlError = coolifyValidateURL(d);
+        if (urlError) { d.error = urlError; d.check = null; coolifyRedraw(); return; }
+        d.error = '';
+        d.check = {loading: true};
+        coolifyRedraw();
+        try {
+          // The token rides along only once the operator has confirmed the
+          // destination, so a mistyped host never receives it.
+          const result = await api('coolify/probe', 'POST', {
+            baseURL: d.baseURL.trim(),
+            token: d.confirmHost ? d.token : '',
+            confirmHost: d.confirmHost,
+          }, 35000);
+          d.check = {state: result.state, message: result.message, version: result.version, tokenError: result.tokenError};
+        } catch (error) {
+          d.check = {error: error.message};
+        }
+        coolifyRedraw();
+      }
+      function coolifyWizard() {
+        const d = coolifyDraft;
+        const spine = coolifyStepTitles.map((title, i) => `<li class="git-step" data-state="${i < d.step ? 'passed' : i === d.step ? 'active' : 'todo'}"${i === d.step ? ' aria-current="step"' : ''}><button type="button" class="git-step-link" data-action="coolify-goto" data-id="${i}" ${d.busy ? 'disabled' : ''}><span class="git-step-mark" aria-hidden="true">${i < d.step ? '✓' : i + 1}</span><span>${esc(title)}</span></button></li>`).join('');
+        let body = '';
+        if (d.step === 0) {
+          body = `<p>The real token stays in the gateway. Workers read through Piso tools and never receive it.</p>
+            <label class="field full">Connection name<input data-coolify-field="name" value="${esc(d.name)}" autocomplete="off"></label>
+            <label class="field full">${d.id ? 'Replacement token (leave blank to keep)' : 'API token'}<input data-coolify-field="token" type="password" value="${esc(d.token)}" autocomplete="new-password"></label>
+            <label class="field full">Worker scope<input data-coolify-field="workers" value="${esc(d.workers)}" autocomplete="off"><small>Comma-separated worker slugs. Leave empty for every worker. The token is gateway-only, so no worker value is rendered at all.</small></label>`;
+        }
+        if (d.step === 1) {
+          body = `<p>Checking the instance reads its public health endpoint. The token leaves the gateway only after you confirm the destination below.</p>
+            <label class="field full">Instance URL<input data-coolify-field="baseURL" type="url" value="${esc(d.baseURL)}" placeholder="https://coolify.example.com" autocomplete="off"><small>HTTPS only. An origin ending in /api or /api/v1 is accepted; Piso calls only its own versioned paths.</small></label>
+            <label class="field full"><span><input type="checkbox" data-coolify-field="confirmHost" ${d.confirmHost ? 'checked' : ''}> I allow this credential to be sent to <strong id="coolify-destinations">${esc(coolifyDestinations(d))}</strong>.</span></label>
+            <div class="actions">${button(d.check?.loading ? 'Checking…' : 'Check instance', 'coolify-check', '', '', '', !!d.check?.loading)}</div>
+            ${coolifyCheckPanel(d)}`;
+        }
+        if (d.step === 2) {
+          body = `<p class="notice">Operator-provided guidance; not verified or enforced by Piso. Coolify authorizes every operation. Unknown means no guidance was provided.</p>
+            <div class="git-hints">${coolifyCapabilities.map(([key, label]) => `<label>${esc(label)}<select data-coolify-hint="${esc(key)}">${[['unknown', 'Unknown'], ['allowed', 'Allowed'], ['denied', 'Not allowed']].map(([value, text]) => `<option value="${value}" ${(d.hints[key] || 'unknown') === value ? 'selected' : ''}>${text}</option>`).join('')}</select></label>`).join('')}</div>`;
+        }
+        return `<div class="git-flow" id="coolify-wizard"><nav class="git-spine" aria-label="Coolify connection setup steps"><ol>${spine}</ol></nav><section class="git-card" data-state="${d.error ? 'blocked' : 'active'}" aria-labelledby="coolify-step-title" aria-busy="${d.busy}"><p class="git-panel-count">Step ${d.step + 1} of ${coolifyStepTitles.length}</p><h3 id="coolify-step-title" tabindex="-1">${esc(coolifyStepTitles[d.step])}</h3><fieldset ${d.busy ? 'disabled' : ''}>${body}</fieldset>${d.error ? `<p class="notice error" role="alert">${esc(d.error)}</p>` : ''}<div class="actions">${button('Cancel', 'coolify-cancel')}${d.step ? button('Back', 'coolify-goto', String(d.step - 1)) : ''}${d.step < coolifyStepTitles.length - 1 ? button('Next', 'coolify-goto', String(d.step + 1), 'primary') : button(d.busy ? 'Saving…' : 'Save connection', 'coolify-save', '', 'primary')}</div></section></div>`;
+      }
+      function coolifyGo(step) {
+        coolifyCapture();
+        if (!coolifyDraft || coolifyDraft.busy) return;
+        const target = Math.max(0, Math.min(coolifyStepTitles.length - 1, Number(step)));
+        if (target > coolifyDraft.step) {
+          coolifyDraft.error = coolifyValidateStep(coolifyDraft.step);
+          if (coolifyDraft.error) { coolifyRedraw(); return; }
+        }
+        coolifyDraft.step = target; coolifyDraft.error = '';
+        coolifyRedraw(); $('#coolify-step-title')?.focus();
+      }
+      async function coolifySave() {
+        coolifyCapture();
+        if (!coolifyDraft || coolifyDraft.busy) return;
+        const d = coolifyDraft;
+        d.error = [0, 1].map(coolifyValidateStep).find(Boolean) || '';
+        if (d.error) { coolifyRedraw(); return; }
+        d.busy = true; coolifyRedraw();
+        try {
+          await api('coolify' + (d.id ? '/' + enc(d.id) : ''), d.id ? 'PUT' : 'POST', {
+            name: d.name.trim(), token: d.token,
+            workers: d.workers.split(',').map(x => x.trim()).filter(Boolean), confirmHost: d.confirmHost,
+            config: {baseURL: d.baseURL.trim(), hints: d.hints},
+          });
+          if (d.id) coolifyProbes.delete(d.id);
+          coolifyDraft = null;
+          $('#coolify-wizard')?.remove();
+          await changed(['coolify', 'secrets', 'rules']);
+          notify('Coolify connection saved. No permissions were verified.');
+        } catch (error) { d.busy = false; d.error = error.message; coolifyRedraw(); }
+      }
+      async function coolifyProbe(id) {
+        coolifyProbes.set(id, {loading: true}); renderContent();
+        try { coolifyProbes.set(id, await api('coolify/' + enc(id) + '/test', 'POST', {}, 35000)); }
+        catch (error) { coolifyProbes.set(id, {error: error.message}); }
+        renderContent();
+      }
+      function coolifyRemove(id) {
+        confirmAction('Remove Coolify connection?', 'This removes the saved token and URL from Piso. It does not change anything at Coolify.', 'Remove', async () => {
+          await api('coolify/' + enc(id), 'DELETE');
+          coolifyProbes.delete(id);
+          await changed(['coolify', 'secrets', 'rules']);
+        });
+      }
+      function coolifyShowCapabilities(id) {
+        const c = list('coolify').find(x => x.id === id);
+        if (!c) return;
+        const hints = coolifyCapabilities.map(([key, label]) => {
+          const value = c.config?.hints?.[key];
+          return `<div><dt>${esc(label)}</dt><dd>${esc(value === 'allowed' ? 'Allowed' : value === 'denied' ? 'Not allowed' : 'Unknown')}</dd></div>`;
+        }).join('');
+        mountDialog('Capability hints', `<p class="git-capabilities-context">${esc(c.name)}<br><code>${esc(c.config?.baseURL || '')}</code></p><p>Operator-provided guidance; not verified or enforced by Piso. Coolify authorizes every operation. Unknown means no guidance was provided.</p><dl class="git-capabilities-list">${hints}</dl><div class="actions dialog-actions">${button('Done', 'close')}</div>`);
+      }
+      function renderCoolify(intro) {
+        // Refreshes must not discard an unsaved token or hint.
+        if (coolifyDraft && $('#coolify-wizard')) return;
+        const rows = list('coolify').filter(matches);
+        count(rows.length);
+        const connections = rows.map(c => {
+          const p = coolifyProbes.get(c.id);
+          return `<section class="record git-record" aria-label="${esc(c.name)}">
+        <header class="git-record-head"><h3>${esc(c.name)}</h3>${badge('Gateway only')}</header>
+        <dl class="git-record-meta">
+          <div><dt>Instance URL</dt><dd><code>${esc(c.config?.baseURL || '')}</code></dd></div>
+          <div><dt>Worker scope</dt><dd class="git-record-workers">${c.workers?.length ? c.workers.map(w => `<span>${esc(w)}</span>`).join('') : 'All workers'}</dd></div>
+        </dl>
+        <div class="git-record-tools"><div class="actions">
+          ${button('Edit / replace token', 'coolify-edit', c.id)}
+          ${button(p?.loading ? 'Testing…' : 'Test connection', 'coolify-probe', c.id, '', '', p?.loading)}
+          <button type="button" class="quiet" data-action="coolify-capabilities" data-id="${esc(c.id)}" aria-haspopup="dialog">View capability hints</button>
+        </div>${button('Remove', 'coolify-remove', c.id, 'quiet danger git-remove')}</div>
+        ${p ? `<div class="git-probe-result" aria-live="polite" aria-busy="${!!p.loading}">
+          ${p.loading ? '<p role="status">Testing the connection…</p>' : ''}
+          ${p.error ? `<p class="git-probe-error" role="alert">${esc(p.error)}</p><p class="muted">Check the token and instance URL, then test again.</p>` : ''}
+          ${p.ok ? `<p>${p.applications === 1 ? '1 application' : `${p.applications} applications`} listed. The token can read the instance; deploying is not verified.</p>` : ''}
+        </div>` : ''}
+      </section>`;
+        }).join('');
+        replaceContent(intro + (coolifyDraft ? coolifyWizard() : connections || empty('Add a Coolify connection', 'Supply an instance URL and API token. The token stays in the gateway and never reaches a worker.')));
+        if (coolifyDraft) coolifyBindInputs();
+      }
+      function coolifyRedraw() {
+        $('#coolify-wizard')?.remove(); renderContent();
+      }
+      function coolifyBindInputs() {
+        const wizard = $('#coolify-wizard');
+        wizard?.addEventListener('input', e => {
+          coolifyCapture();
+          if (e.target.dataset.coolifyField === 'baseURL' || e.target.dataset.coolifyField === 'confirmHost') {
+            if (e.target.dataset.coolifyField === 'baseURL') {
+              coolifyDraft.confirmHost = false;
+              const box = wizard.querySelector('[data-coolify-field="confirmHost"]');
+              if (box) box.checked = false;
+              const dest = $('#coolify-destinations');
+              if (dest) dest.textContent = coolifyDestinations(coolifyDraft);
+            }
+            // A result from another URL or destination is not this one's, so
+            // drop it from the draft and from the visible panel.
+            coolifyDraft.check = null;
+            wizard.querySelector('.git-probe-result')?.remove();
+          }
+        });
+        wizard?.addEventListener('keydown', e => {
+          if (!e.target.closest('.git-spine') || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+          e.preventDefault(); coolifyGo(coolifyDraft.step + (e.key === 'ArrowRight' ? 1 : -1));
+        });
+      }
       const intros = {
         secrets: [
           "Secret vault",
@@ -6010,6 +6242,7 @@ function gitBindInputs() {
           "Authorize tools for individual workers. Servers are added from the worker.",
         ],
         git: ["Git", "Supplied tokens for GitHub and Gitea. Permissions are enforced by the Git server.", "Add Git token", "git-add"],
+        coolify: ["Coolify", "Coolify API connections. The token stays in the gateway; workers read through Piso tools.", "Add Coolify connection", "coolify-add"],
         aiBoost: ["AI Boost", "Review drafts for your connected library. Workers can submit drafts; only you can approve or reject."],
         whitenoise: ["White Noise", "Your White Noise accounts and supervisor connection. Telegram stays connected separately."],
         telegram: [
@@ -6346,6 +6579,7 @@ function gitBindInputs() {
         }
         if (group) rows = rows.filter(r => r.groupId === group.id || (group.secretIds || []).includes(r.technocoreId));
         if (sub === "git") return renderGit(intro);
+        if (sub === "coolify") return renderCoolify(intro);
         if (sub === "aiBoost") return renderBoostReview(intro);
         if (sub === "telegram") return renderTelegram(intro);
         if (sub === "whitenoise") return renderWhiteNoise(intro);
@@ -8550,6 +8784,14 @@ function gitBindInputs() {
         if (name === "tabs-toggle") return toggleTabs();
         if (["repo-approve", "repo-reject", "repo-retry"].includes(name)) return repoDecision(name.slice(5), id, source);
         if (name === "git-capabilities") return gitShowCapabilities(id);
+        if (name === "coolify-capabilities") return coolifyShowCapabilities(id);
+        if (name === "coolify-add" || name === "coolify-edit") { $('#coolify-wizard')?.remove(); return coolifyStart(id); }
+        if (name === "coolify-goto") return coolifyGo(id);
+        if (name === "coolify-cancel") { if (coolifyDraft?.busy) return; coolifyDraft = null; $('#coolify-wizard')?.remove(); return renderContent(); }
+        if (name === "coolify-save") return coolifySave();
+        if (name === "coolify-check") return coolifyCheckInstance();
+        if (name === "coolify-probe") return coolifyProbe(id);
+        if (name === "coolify-remove") return coolifyRemove(id);
         if (name === "git-add" || name === "git-edit") { $('#git-wizard')?.remove(); return gitStart(id); }
         if (name === "git-goto") return gitGo(id);
         if (name === "git-cancel") { if (gitDraft?.busy) return; gitDraft = null; $('#git-wizard')?.remove(); return renderContent(); }
@@ -9028,6 +9270,7 @@ function gitBindInputs() {
               "mcp",
               "mcpPending",
               "git",
+              "coolify",
               "repoCreations",
               "connections",
               "aiBoost",

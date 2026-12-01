@@ -45,6 +45,9 @@ type Handler struct {
 	// CoordinatorDo is the signed coordinator client. Tests inject a fake.
 	CoordinatorDo CoordinatorDo
 	GitHTTPClient *http.Client
+	// CoolifyHTTPClient performs Coolify API calls. The gateway holds the real
+	// token, so these calls never cross the worker's placeholder path.
+	CoolifyHTTPClient *http.Client
 	// AI Boost is authoritative; these use gateway credentials, not coordinator grants.
 	BoostList         func(context.Context, string, string) (aiboost.Page, error)
 	BoostGet          func(context.Context, string) (aiboost.Booster, error)
@@ -104,6 +107,7 @@ func New(st *store.Store, pat *patterns.Compiled, dataDir string) *Handler {
 	h.registerBoard()
 	h.registerIdentity()
 	h.registerGit()
+	h.registerCoolify()
 	h.registerRepoCreation()
 	h.registerBoost()
 	h.registerIngress()

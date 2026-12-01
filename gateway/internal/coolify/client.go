@@ -1,0 +1,464 @@
+package coolify
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// maxBody bounds a response. Coolify's metadata replies are small; a larger
+// body is a proxy or an error page, not an API reply.
+const maxBody = 4 << 20
+
+// maxLogLines caps a log request. Logs are the one reply that can be large, so
+// the caller asks for a line count and the client never forwards more.
+const maxLogLines = 1000
+
+// defaultLogLines is used when the caller does not ask for a count.
+const defaultLogLines = 100
+
+// ErrRevisionConflict means the application changed since it was read. The
+// caller must re-read and re-propose rather than retrying blindly.
+var ErrRevisionConflict = errors.New("application changed since it was read")
+
+// APIError is a structured upstream failure. It carries the method, the path,
+// the status, and Coolify's own message; it never carries the token or a raw
+// response body.
+type APIError struct {
+	Method  string
+	Path    string
+	Status  int
+	Message string
+}
+
+func (e *APIError) Error() string {
+	if e.Status != 0 {
+		return fmt.Sprintf("coolify %s %s failed (HTTP %d): %s", e.Method, e.Path, e.Status, e.Message)
+	}
+	return fmt.Sprintf("coolify %s %s failed: %s", e.Method, e.Path, e.Message)
+}
+
+// Application is the whitelisted view of one Coolify application. Environment
+// values, secrets, and the raw provider object are not part of it.
+type Application struct {
+	UUID          string `json:"uuid"`
+	Name          string `json:"name"`
+	Status        string `json:"status,omitempty"`
+	FQDN          string `json:"fqdn,omitempty"`
+	GitRepository string `json:"gitRepository,omitempty"`
+	GitBranch     string `json:"gitBranch,omitempty"`
+	GitCommitSHA  string `json:"gitCommitSHA,omitempty"`
+	BuildPack     string `json:"buildPack,omitempty"`
+	UpdatedAt     string `json:"updatedAt,omitempty"`
+	// Revision identifies this exact observed state. A deployment proposal
+	// pins it and the executor refuses to run against a different one.
+	Revision string `json:"revision"`
+}
+
+// Server is the whitelisted view of one Coolify server. Settings, validation
+// logs, and proxy configuration are not part of it.
+type Server struct {
+	UUID             string `json:"uuid"`
+	Name             string `json:"name"`
+	IP               string `json:"ip,omitempty"`
+	Port             int    `json:"port,omitempty"`
+	ProxyType        string `json:"proxyType,omitempty"`
+	UnreachableCount int    `json:"unreachableCount,omitempty"`
+}
+
+// Database is the whitelisted view of one Coolify database. Passwords,
+// connection URLs, and init scripts are not part of it.
+type Database struct {
+	UUID         string `json:"uuid"`
+	Name         string `json:"name"`
+	DatabaseType string `json:"databaseType,omitempty"`
+	Status       string `json:"status,omitempty"`
+	ServerStatus bool   `json:"serverStatus,omitempty"`
+	Image        string `json:"image,omitempty"`
+}
+
+// Deployment is the whitelisted view of one deployment queue entry. The logs
+// field is deliberately dropped: it is large and is read through its own call.
+type Deployment struct {
+	DeploymentUUID  string `json:"deploymentUuid"`
+	ApplicationID   string `json:"applicationId,omitempty"`
+	ApplicationName string `json:"applicationName,omitempty"`
+	ServerName      string `json:"serverName,omitempty"`
+	Status          string `json:"status,omitempty"`
+	Commit          string `json:"commit,omitempty"`
+	CommitMessage   string `json:"commitMessage,omitempty"`
+	DeploymentURL   string `json:"deploymentUrl,omitempty"`
+	CreatedAt       string `json:"createdAt,omitempty"`
+	UpdatedAt       string `json:"updatedAt,omitempty"`
+}
+
+// DeploymentHandle is what a deploy call returns. The executor stores the
+// deployment UUID and polls Deployment until it reaches a terminal state.
+type DeploymentHandle struct {
+	DeploymentUUID string `json:"deploymentUuid"`
+	ResourceUUID   string `json:"resourceUuid"`
+	Message        string `json:"message,omitempty"`
+}
+
+// Logs is a bounded slice of an application's logs. Redacted records that a
+// best-effort redactor ran; it is not a guarantee that no secret is present.
+type Logs struct {
+	ApplicationUUID string `json:"applicationUuid"`
+	Lines           int    `json:"lines"`
+	Logs            string `json:"logs"`
+	Redacted        bool   `json:"redacted"`
+}
+
+// applicationWire mirrors the upstream reply. It is never returned to a
+// caller; only the whitelisted Application is.
+type applicationWire struct {
+	UUID          string `json:"uuid"`
+	Name          string `json:"name"`
+	Status        string `json:"status"`
+	FQDN          string `json:"fqdn"`
+	GitRepository string `json:"git_repository"`
+	GitBranch     string `json:"git_branch"`
+	GitCommitSHA  string `json:"git_commit_sha"`
+	BuildPack     string `json:"build_pack"`
+	UpdatedAt     string `json:"updated_at"`
+	ConfigHash    string `json:"config_hash"`
+}
+
+func (w applicationWire) view() Application {
+	a := Application{
+		UUID:          w.UUID,
+		Name:          w.Name,
+		Status:        w.Status,
+		FQDN:          w.FQDN,
+		GitRepository: w.GitRepository,
+		GitBranch:     w.GitBranch,
+		GitCommitSHA:  w.GitCommitSHA,
+		BuildPack:     w.BuildPack,
+		UpdatedAt:     w.UpdatedAt,
+	}
+	a.Revision = Revision(a, w.ConfigHash)
+	return a
+}
+
+type serverWire struct {
+	UUID             string `json:"uuid"`
+	Name             string `json:"name"`
+	IP               string `json:"ip"`
+	Port             int    `json:"port"`
+	ProxyType        string `json:"proxy_type"`
+	UnreachableCount int    `json:"unreachable_count"`
+}
+
+type databaseWire struct {
+	UUID         string `json:"uuid"`
+	Name         string `json:"name"`
+	DatabaseType string `json:"database_type"`
+	Status       string `json:"status"`
+	ServerStatus bool   `json:"server_status"`
+	Image        string `json:"image"`
+}
+
+type deploymentWire struct {
+	DeploymentUUID  string `json:"deployment_uuid"`
+	ApplicationID   string `json:"application_id"`
+	ApplicationName string `json:"application_name"`
+	ServerName      string `json:"server_name"`
+	Status          string `json:"status"`
+	Commit          string `json:"commit"`
+	CommitMessage   string `json:"commit_message"`
+	DeploymentURL   string `json:"deployment_url"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
+}
+
+// ListApplications reads every application visible to the token.
+func ListApplications(ctx context.Context, client *http.Client, cfg Config, token string) ([]Application, error) {
+	var wire []applicationWire
+	if err := call(ctx, client, cfg, token, http.MethodGet, "/applications", nil, &wire); err != nil {
+		return nil, err
+	}
+	out := make([]Application, 0, len(wire))
+	for _, w := range wire {
+		out = append(out, w.view())
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UUID < out[j].UUID })
+	return out, nil
+}
+
+// GetApplication reads one application.
+func GetApplication(ctx context.Context, client *http.Client, cfg Config, token, uuid string) (Application, error) {
+	seg, err := safeSegment(uuid)
+	if err != nil {
+		return Application{}, err
+	}
+	var wire applicationWire
+	if err := call(ctx, client, cfg, token, http.MethodGet, "/applications/"+seg, nil, &wire); err != nil {
+		return Application{}, err
+	}
+	return wire.view(), nil
+}
+
+// ListServers reads every server visible to the token.
+func ListServers(ctx context.Context, client *http.Client, cfg Config, token string) ([]Server, error) {
+	var wire []serverWire
+	if err := call(ctx, client, cfg, token, http.MethodGet, "/servers", nil, &wire); err != nil {
+		return nil, err
+	}
+	out := make([]Server, 0, len(wire))
+	for _, w := range wire {
+		out = append(out, Server{UUID: w.UUID, Name: w.Name, IP: w.IP, Port: w.Port, ProxyType: w.ProxyType, UnreachableCount: w.UnreachableCount})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UUID < out[j].UUID })
+	return out, nil
+}
+
+// ListDatabases reads every database visible to the token.
+func ListDatabases(ctx context.Context, client *http.Client, cfg Config, token string) ([]Database, error) {
+	var wire []databaseWire
+	if err := call(ctx, client, cfg, token, http.MethodGet, "/databases", nil, &wire); err != nil {
+		return nil, err
+	}
+	out := make([]Database, 0, len(wire))
+	for _, w := range wire {
+		out = append(out, Database{UUID: w.UUID, Name: w.Name, DatabaseType: w.DatabaseType, Status: w.Status, ServerStatus: w.ServerStatus, Image: w.Image})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UUID < out[j].UUID })
+	return out, nil
+}
+
+// ListDeployments reads the deployments Coolify currently reports. The
+// endpoint returns running deployments; finished ones are read by UUID.
+func ListDeployments(ctx context.Context, client *http.Client, cfg Config, token string) ([]Deployment, error) {
+	var wire []deploymentWire
+	if err := call(ctx, client, cfg, token, http.MethodGet, "/deployments", nil, &wire); err != nil {
+		return nil, err
+	}
+	out := make([]Deployment, 0, len(wire))
+	for _, w := range wire {
+		out = append(out, deploymentView(w))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].DeploymentUUID < out[j].DeploymentUUID })
+	return out, nil
+}
+
+// GetDeployment reads one deployment by UUID.
+func GetDeployment(ctx context.Context, client *http.Client, cfg Config, token, uuid string) (Deployment, error) {
+	seg, err := safeSegment(uuid)
+	if err != nil {
+		return Deployment{}, err
+	}
+	var wire deploymentWire
+	if err := call(ctx, client, cfg, token, http.MethodGet, "/deployments/"+seg, nil, &wire); err != nil {
+		return Deployment{}, err
+	}
+	return deploymentView(wire), nil
+}
+
+func deploymentView(w deploymentWire) Deployment {
+	return Deployment{
+		DeploymentUUID:  w.DeploymentUUID,
+		ApplicationID:   w.ApplicationID,
+		ApplicationName: w.ApplicationName,
+		ServerName:      w.ServerName,
+		Status:          w.Status,
+		Commit:          w.Commit,
+		CommitMessage:   w.CommitMessage,
+		DeploymentURL:   w.DeploymentURL,
+		CreatedAt:       w.CreatedAt,
+		UpdatedAt:       w.UpdatedAt,
+	}
+}
+
+// ApplicationLogs reads the last lines of an application's logs. The count is
+// clamped to maxLogLines, and a best-effort redactor removes bearer tokens and
+// obvious password assignments. It is not a guarantee: callers must not treat
+// the result as safe to publish.
+func ApplicationLogs(ctx context.Context, client *http.Client, cfg Config, token, uuid string, lines int) (Logs, error) {
+	seg, err := safeSegment(uuid)
+	if err != nil {
+		return Logs{}, err
+	}
+	if lines <= 0 {
+		lines = defaultLogLines
+	}
+	if lines > maxLogLines {
+		lines = maxLogLines
+	}
+	query := url.Values{"lines": {strconv.Itoa(lines)}}
+	var wire struct {
+		Logs string `json:"logs"`
+	}
+	if err := call(ctx, client, cfg, token, http.MethodGet, "/applications/"+seg+"/logs", query, &wire); err != nil {
+		return Logs{}, err
+	}
+	redacted, changed := redactLogs(wire.Logs)
+	return Logs{ApplicationUUID: seg, Lines: countLines(redacted), Logs: redacted, Redacted: changed}, nil
+}
+
+// Deploy asks Coolify to deploy one application at its configured commit. It
+// is not exposed as an MCP tool: the gateway runs it only after a human has
+// approved the exact proposal.
+//
+// A baseRevision is mandatory. A deploy built from a stale read would ship a
+// commit nobody reviewed, so the live application is read first and a mismatch
+// is refused rather than deployed.
+func Deploy(ctx context.Context, client *http.Client, cfg Config, token, uuid, baseRevision string, force bool) (DeploymentHandle, error) {
+	if strings.TrimSpace(baseRevision) == "" {
+		return DeploymentHandle{}, fmt.Errorf("a base revision is required to deploy")
+	}
+	live, err := GetApplication(ctx, client, cfg, token, uuid)
+	if err != nil {
+		return DeploymentHandle{}, err
+	}
+	if live.Revision != baseRevision {
+		return DeploymentHandle{}, ErrRevisionConflict
+	}
+	query := url.Values{"uuid": {live.UUID}, "force": {strconv.FormatBool(force)}}
+	var wire struct {
+		Deployments []struct {
+			Message        string `json:"message"`
+			ResourceUUID   string `json:"resource_uuid"`
+			DeploymentUUID string `json:"deployment_uuid"`
+		} `json:"deployments"`
+	}
+	if err := call(ctx, client, cfg, token, http.MethodPost, "/deploy", query, &wire); err != nil {
+		return DeploymentHandle{}, err
+	}
+	if len(wire.Deployments) == 0 {
+		return DeploymentHandle{}, &APIError{Method: http.MethodPost, Path: "/deploy", Message: "Coolify did not return a deployment"}
+	}
+	d := wire.Deployments[0]
+	return DeploymentHandle{DeploymentUUID: d.DeploymentUUID, ResourceUUID: d.ResourceUUID, Message: d.Message}, nil
+}
+
+// Revision hashes the fields that decide what a deployment would ship. It is
+// the pin a proposal carries: if the application's repository, branch, commit,
+// build pack, or published domain changed, the revision changes and the
+// executor refuses to run.
+func Revision(a Application, configHash string) string {
+	parts := []string{
+		a.UUID,
+		a.GitRepository,
+		a.GitBranch,
+		a.GitCommitSHA,
+		a.BuildPack,
+		a.FQDN,
+		configHash,
+	}
+	h := sha256.New()
+	for _, p := range parts {
+		h.Write([]byte(strings.TrimSpace(p)))
+		h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// safeSegment validates one path segment. Coolify UUIDs are opaque, but a
+// caller-supplied value is still checked so a "/" or ".." cannot rewrite the
+// path and reach another endpoint on the instance.
+func safeSegment(value string) (string, error) {
+	v := strings.TrimSpace(value)
+	if v == "" || len(v) > 128 || strings.ContainsAny(v, "/\\?#%") || v == "." || v == ".." || strings.Contains(v, "..") {
+		return "", fmt.Errorf("invalid Coolify identifier")
+	}
+	return v, nil
+}
+
+// call performs one API request against the pinned endpoint. Redirects are
+// never followed, the body is bounded, and errors are sanitized.
+func call(ctx context.Context, client *http.Client, cfg Config, token, method, path string, query url.Values, out any) error {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	norm, err := cfg.Normalize()
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(token) == "" {
+		return fmt.Errorf("coolify API token is missing")
+	}
+	endpoint := norm.Endpoint() + path
+	if len(query) > 0 {
+		endpoint += "?" + query.Encode()
+	}
+	pinned := *client
+	pinned.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("could not build the Coolify request")
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "piso-coolify")
+	resp, err := pinned.Do(req)
+	if err != nil {
+		return fmt.Errorf("Coolify request failed: %s", TransportMessage(err))
+	}
+	defer resp.Body.Close()
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if readErr != nil || len(raw) > maxBody {
+		return &APIError{Method: method, Path: path, Message: "response could not be read"}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return &APIError{Method: method, Path: path, Status: resp.StatusCode, Message: upstreamMessage(raw)}
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return &APIError{Method: method, Path: path, Status: resp.StatusCode, Message: "response was not valid JSON"}
+	}
+	return nil
+}
+
+// upstreamMessage extracts Coolify's own error message without echoing the
+// body. A body that is not JSON, or carries no message, is not returned.
+func upstreamMessage(raw []byte) string {
+	var envelope struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &envelope) == nil {
+		if m := strings.TrimSpace(envelope.Message); m != "" {
+			if len(m) > 200 {
+				m = m[:200]
+			}
+			return m
+		}
+	}
+	return "request was rejected"
+}
+
+var (
+	bearerPattern   = regexp.MustCompile(`(?i)(authorization:\s*bearer\s+)\S+`)
+	passwordPattern = regexp.MustCompile(`(?i)((?:password|passwd|secret|api[_-]?key|token)\s*[=:]\s*)\S+`)
+)
+
+// countLines reports how many lines a log excerpt actually carries, so a
+// caller can tell a short log from a truncated one.
+func countLines(s string) int {
+	if s == "" {
+		return 0
+	}
+	return strings.Count(s, "\n") + 1
+}
+
+// redactLogs is a best-effort sanitizer for log text. It removes bearer tokens
+// and obvious password assignments; it does not understand every format an
+// application might print, so the result is reported as redacted rather than
+// guaranteed safe.
+func redactLogs(s string) (string, bool) {
+	out := bearerPattern.ReplaceAllString(s, "${1}[redacted]")
+	out = passwordPattern.ReplaceAllString(out, "${1}[redacted]")
+	return out, out != s
+}
