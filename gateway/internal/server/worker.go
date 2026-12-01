@@ -66,6 +66,7 @@ func (s *Server) mcpHandler() *mcp.Handler {
 	h := mcp.New(s.Store, s.Patterns, s.DataDir)
 	h.GitHTTPClient = s.httpClient()
 	h.CoolifyHTTPClient = s.httpClient()
+	h.ObservabilityHTTPClient = s.httpClient()
 	h.BoostList = func(ctx context.Context, query, cursor string) (aiboost.Page, error) {
 		client, err := s.boostClient()
 		if err != nil {

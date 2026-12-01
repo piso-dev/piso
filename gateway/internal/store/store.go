@@ -18,6 +18,7 @@ import (
 	"piso/gateway/internal/coolify"
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/model"
+	"piso/gateway/internal/observability"
 	"piso/internal/ownfile"
 	"piso/internal/patterns"
 )
@@ -199,17 +200,20 @@ type SecretRec struct {
 	Git             *gitaccess.Config `json:"git,omitempty"`
 	// Coolify is the non-secret half of a Coolify API connection: the instance
 	// origin and capability hints. The API token stays in Value.
-	Coolify      *coolify.Config `json:"coolify,omitempty"`
-	GatewayOnly  bool            `json:"gatewayOnly,omitempty"` // never substituted into worker traffic; still replicated to every enrolled gateway
-	ID           string          `json:"id"`
-	Name         string          `json:"name"`
-	Placeholder  string          `json:"placeholder"`
-	Value        string          `json:"value"`
-	Kind         string          `json:"kind,omitempty"` // opaque or provider-specific token
-	EnvKey       string          `json:"envKey,omitempty"`
-	AllowedHosts []string        `json:"allowedHosts,omitempty"`
-	Workers      []string        `json:"workers,omitempty"` // empty or "*" = all workers
-	CreatedAt    time.Time       `json:"createdAt"`
+	Coolify *coolify.Config `json:"coolify,omitempty"`
+	// Observability is the non-secret half of a read-only observability
+	// connection (metrics, logs, errors, dashboards, deployments).
+	Observability *observability.Config `json:"observability,omitempty"`
+	GatewayOnly   bool                  `json:"gatewayOnly,omitempty"` // never substituted into worker traffic; still replicated to every enrolled gateway
+	ID            string                `json:"id"`
+	Name          string                `json:"name"`
+	Placeholder   string                `json:"placeholder"`
+	Value         string                `json:"value"`
+	Kind          string                `json:"kind,omitempty"` // opaque or provider-specific token
+	EnvKey        string                `json:"envKey,omitempty"`
+	AllowedHosts  []string              `json:"allowedHosts,omitempty"`
+	Workers       []string              `json:"workers,omitempty"` // empty or "*" = all workers
+	CreatedAt     time.Time             `json:"createdAt"`
 	// ContentVersion is the coordinator version this copy was synced at. 0
 	// means the secret has never been published, so it has no base to be
 	// stale against.

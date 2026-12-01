@@ -8,7 +8,7 @@ import (
 	"piso/gateway/internal/store"
 )
 
-func TestConnectionsIncludesThreeServices(t *testing.T) {
+func TestConnectionsListsServices(t *testing.T) {
 	s := testServer(t)
 	w := doJSON(t, s.ControlHandler(), "GET", "/api/v1/connections", nil)
 	if w.Code != 200 {
@@ -20,14 +20,19 @@ func TestConnectionsIncludesThreeServices(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(out.Connections) != 3 {
-		t.Fatalf("%v", out.Connections)
+	// Compare ids in rail order rather than a count, so adding an adapter row
+	// does not make this test wrong about every other entry.
+	want := []string{"git", "ai-boost", "victoriametrics", "loki", "glitchtip", "grafana", "coolify", "hammerspace"}
+	if len(out.Connections) != len(want) {
+		t.Fatalf("got %d connections, want %d: %+v", len(out.Connections), len(want), out.Connections)
 	}
-	if out.Connections[0].ID != "git" || out.Connections[0].Status != "none" {
-		t.Fatalf("%+v", out.Connections[0])
-	}
-	if out.Connections[1].ID != "ai-boost" || out.Connections[2].ID != "hammerspace" {
-		t.Fatalf("%+v", out.Connections)
+	for i, id := range want {
+		if out.Connections[i].ID != id {
+			t.Fatalf("connection %d is %q, want %q", i, out.Connections[i].ID, id)
+		}
+		if out.Connections[i].Status != "none" {
+			t.Fatalf("connection %q starts as %q, want none", id, out.Connections[i].Status)
+		}
 	}
 }
 

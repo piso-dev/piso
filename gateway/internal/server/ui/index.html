@@ -2885,6 +2885,7 @@
         git: "git",
         coolify: "coolify",
         coolifyDeployments: "coolify/deployments",
+        observability: "observability",
         repoCreations: "git/repo-creations",
         connections: "connections",
         aiBoost: "ai-boost",
@@ -2985,6 +2986,7 @@
           ["provider", "Model provider", "◈"],
           ["coolify", "Coolify", "☁"],
           ["security", "Dashboard access", "⚿"],
+          ["observability", "Observability", "◉"],
         ],
         network: [
           ["workers", "Workers", "⚙"],
@@ -3824,6 +3826,7 @@
         if (parts[0] === "access" && parts[1] === "github") { location.replace("#/access/git"); return; }
         if (gitDraft && !(parts[0] === "access" && parts[1] === "git")) gitDraft = null;
         if (coolifyDraft && !(parts[0] === "access" && parts[1] === "coolify")) coolifyDraft = null;
+        if (observabilityDraft && !(parts[0] === "access" && parts[1] === "observability")) observabilityDraft = null;
         // "Needs you" is the board's first column now. Old links, bookmarks and
         // muscle memory land on the board instead of a page that is gone.
         if (parts[0] === "attention") {
@@ -6474,6 +6477,283 @@ function gitBindInputs() {
           e.preventDefault(); coolifyGo(coolifyDraft.step + (e.key === 'ArrowRight' ? 1 : -1));
         });
       }
+      // The Observability tab reuses the Git/Coolify wizard shell, so every
+      // connection tab looks and behaves the same. All five backends share one
+      // connection kind, so the wizard chooses the backend first. Credentials
+      // are gateway-only: the token is never read back and no worker value is
+      // rendered for these secrets.
+      const observabilityProviders = [
+        ['victoriametrics', 'VictoriaMetrics', 'Metrics queries and label names.'],
+        ['loki', 'Loki', 'Log queries and label names.'],
+        ['glitchtip', 'GlitchTip', 'Error groups for an organization and project.'],
+        ['grafana', 'Grafana', 'Dashboards, annotations and alert state.'],
+        ['coolify', 'Coolify', 'Deployments for this instance.'],
+      ];
+      const observabilityHints = [
+        ['metrics', 'Query metrics'],
+        ['logs', 'Query logs'],
+        ['errors', 'Read error groups'],
+        ['dashboards', 'Read dashboards'],
+        ['annotations', 'Read annotations'],
+        ['alerts', 'Read alert state'],
+        ['deployments', 'List deployments'],
+      ];
+      const observabilityAuth = [['bearer', 'Bearer token'], ['basic', 'Basic user:password'], ['none', 'No credential']];
+      let observabilityDraft = null;
+      const observabilityProbes = new Map();
+      const observabilityStepTitles = ['Backend', 'Credential', 'Destination', 'Capability hints'];
+      function observabilityProvider(key) {
+        return observabilityProviders.find(([value]) => value === key) || observabilityProviders[0];
+      }
+      function observabilityStart(id = '') {
+        const connection = list('observability').find(x => x.id === id);
+        const config = connection?.config || {};
+        observabilityDraft = {
+          id, step: 0, name: connection?.name || '',
+          workers: (connection?.workers || []).join(', '),
+          provider: config.provider || 'victoriametrics',
+          auth: config.auth || 'bearer',
+          baseURL: config.baseURL || '',
+          clusterPrefix: config.clusterPrefix || '',
+          org: config.org || '', project: config.project || '',
+          hints: {...(config.hints || {})}, confirmHost: false,
+          error: '', busy: false, check: null,
+        };
+        observabilityRedraw();
+        $('#observability-step-title')?.focus();
+      }
+      function observabilityCapture() {
+        if (!observabilityDraft) return;
+        document.querySelectorAll('#observability-wizard [data-observability-field]').forEach(el => {
+          observabilityDraft[el.dataset.observabilityField] = el.type === 'checkbox' ? el.checked : el.value;
+        });
+        document.querySelectorAll('#observability-wizard [data-observability-hint]').forEach(el => {
+          observabilityDraft.hints[el.dataset.observabilityHint] = el.value;
+        });
+      }
+      function observabilityValidateURL(d) {
+        let url;
+        try { url = new URL(d.baseURL.trim()); } catch { return 'Enter the backend URL, for example https://grafana.internal.'; }
+        if (url.protocol !== 'https:') return 'The backend URL must use HTTPS.';
+        if (url.username || url.password) return 'The backend URL must not contain credentials.';
+        if (url.search || url.hash) return 'The backend URL must not contain a query or fragment.';
+        return '';
+      }
+      function observabilityValidateStep(step) {
+        const d = observabilityDraft;
+        if (step === 0) {
+          if (!d.name.trim()) return 'Enter a connection name.';
+          if (!observabilityProvider(d.provider)[0]) return 'Choose a backend.';
+        }
+        if (step === 1) {
+          if (!d.id && d.auth !== 'none' && !d.token.trim()) return 'Enter a credential, or choose "No credential".';
+          if (/[\r\n]/.test(d.token)) return 'The credential must be a single line.';
+          if (d.clusterPrefix.trim() && !d.clusterPrefix.trim().startsWith('/')) return 'The cluster prefix must start with "/", for example /select/0/prometheus.';
+        }
+        if (step === 2) {
+          const urlError = observabilityValidateURL(d);
+          if (urlError) return urlError;
+          if (!d.confirmHost) return 'Confirm the credential destination before saving.';
+        }
+        return '';
+      }
+      function observabilityDestinations(d) {
+        try { return new URL(d.baseURL.trim()).host; } catch { return 'the configured backend'; }
+      }
+      function observabilityCheckPanel(d) {
+        const c = d.check;
+        if (!c) return '';
+        const ok = !c.loading && !c.error && c.state === 'ok';
+        const shape = c.proof
+          ? `The backend answered and the credential can read <strong>${esc(c.proof)}</strong>.`
+          : 'The backend answered its public health endpoint. Confirm the destination and add a credential to verify what it can read.';
+        return `<div class="git-probe-result" aria-live="polite" aria-busy="${!!c.loading}">
+          ${c.loading ? '<p role="status">Checking the backend…</p>' : ''}
+          ${c.error ? `<p class="git-probe-error" role="alert">${esc(c.error)}</p>` : ''}
+          ${ok ? `<p>${shape}</p>` : ''}
+          ${!c.loading && !c.error && c.state && c.state !== 'ok' ? `<p class="git-probe-error" role="alert">${esc(c.message || 'The URL did not answer as this backend.')}</p>` : ''}
+          ${c.tokenError ? `<p class="git-probe-error" role="alert">${esc(c.tokenError)}</p>` : ''}
+        </div>`;
+      }
+      async function observabilityCheckBackend() {
+        observabilityCapture();
+        if (!observabilityDraft || observabilityDraft.busy) return;
+        const d = observabilityDraft;
+        const urlError = observabilityValidateURL(d);
+        if (urlError) { d.error = urlError; d.check = null; observabilityRedraw(); return; }
+        d.error = '';
+        d.check = {loading: true};
+        observabilityRedraw();
+        try {
+          // The credential rides along only once the operator has confirmed the
+          // destination, so a mistyped host never receives it.
+          const result = await api('observability/probe', 'POST', {
+            provider: d.provider, baseURL: d.baseURL.trim(),
+            auth: d.auth, clusterPrefix: d.clusterPrefix.trim(),
+            token: d.confirmHost ? d.token : '', confirmHost: d.confirmHost,
+          }, 35000);
+          d.check = {state: result.state, message: result.message, proof: result.proof, tokenError: result.tokenError};
+        } catch (error) {
+          d.check = {error: error.message};
+        }
+        observabilityRedraw();
+      }
+      function observabilityWizard() {
+        const d = observabilityDraft;
+        const spine = observabilityStepTitles.map((title, i) => `<li class="git-step" data-state="${i < d.step ? 'passed' : i === d.step ? 'active' : 'todo'}"${i === d.step ? ' aria-current="step"' : ''}><button type="button" class="git-step-link" data-action="observability-goto" data-id="${i}" ${d.busy ? 'disabled' : ''}><span class="git-step-mark" aria-hidden="true">${i < d.step ? '✓' : i + 1}</span><span>${esc(title)}</span></button></li>`).join('');
+        let body = '';
+        if (d.step === 0) {
+          body = `<p>These connections are read-only. Piso has no write tool for metrics, logs, errors, dashboards or deployments, and the credential never reaches a worker.</p>
+            <label class="field full">Backend<select data-observability-field="provider" ${d.id ? 'disabled' : ''}>${observabilityProviders.map(([value, label, note]) => `<option value="${esc(value)}" ${d.provider === value ? 'selected' : ''}>${esc(label)} — ${esc(note)}</option>`).join('')}</select>${d.id ? '<small>The backend cannot change after saving; add a new connection instead.</small>' : ''}</label>
+            <label class="field full">Connection name<input data-observability-field="name" value="${esc(d.name)}" autocomplete="off"></label>
+            <label class="field full">Worker scope<input data-observability-field="workers" value="${esc(d.workers)}" autocomplete="off"><small>Comma-separated worker slugs. Leave empty for every worker. The credential is gateway-only, so no worker value is rendered at all.</small></label>`;
+        }
+        if (d.step === 1) {
+          const provider = observabilityProvider(d.provider)[0];
+          const extra = provider === 'victoriametrics'
+            ? `<label class="field full">Cluster prefix (optional)<input data-observability-field="clusterPrefix" value="${esc(d.clusterPrefix)}" placeholder="/select/0/prometheus" autocomplete="off"><small>Only for a cluster deployment. Leave empty for a single node.</small></label>`
+            : provider === 'glitchtip'
+              ? `<label class="field full">Organization (optional)<input data-observability-field="org" value="${esc(d.org)}" autocomplete="off"></label>
+            <label class="field full">Project (optional)<input data-observability-field="project" value="${esc(d.project)}" autocomplete="off"><small>Default organization and project, so a worker does not repeat them on every call.</small></label>`
+              : '';
+          body = `<p>The real credential stays in the gateway. Workers read through Piso tools and never receive it.</p>
+            <label class="field full">Authentication<select data-observability-field="auth">${observabilityAuth.map(([value, label]) => `<option value="${esc(value)}" ${d.auth === value ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select></label>
+            <label class="field full">${d.id ? 'Replacement credential (leave blank to keep)' : 'Credential'}<input data-observability-field="token" type="password" value="${esc(d.token)}" autocomplete="new-password" ${d.auth === 'none' ? 'disabled' : ''}><small>${d.auth === 'basic' ? 'Write it as user:password.' : d.auth === 'none' ? 'This backend needs no credential.' : 'Sent as an Authorization: Bearer header.'}</small></label>
+            ${extra}`;
+        }
+        if (d.step === 2) {
+          body = `<p>Checking a backend reads its public health endpoint. The credential leaves the gateway only after you confirm the destination below.</p>
+            <label class="field full">Backend URL<input data-observability-field="baseURL" type="url" value="${esc(d.baseURL)}" placeholder="https://grafana.internal" autocomplete="off"><small>HTTPS only. An origin with a path prefix is accepted; Piso appends the backend's own API path.</small></label>
+            <label class="field full"><span><input type="checkbox" data-observability-field="confirmHost" ${d.confirmHost ? 'checked' : ''}> I allow this credential to be sent to <strong id="observability-destinations">${esc(observabilityDestinations(d))}</strong>.</span></label>
+            <div class="actions">${button(d.check?.loading ? 'Checking…' : 'Check backend', 'observability-check', '', '', '', !!d.check?.loading)}</div>
+            ${observabilityCheckPanel(d)}`;
+        }
+        if (d.step === 3) {
+          body = `<p class="notice">Operator-provided guidance; not verified or enforced by Piso. The backend authorizes every read. Unknown means no guidance was provided.</p>
+            <div class="git-hints">${observabilityHints.map(([key, label]) => `<label>${esc(label)}<select data-observability-hint="${esc(key)}">${[['unknown', 'Unknown'], ['allowed', 'Allowed'], ['denied', 'Not allowed']].map(([value, text]) => `<option value="${value}" ${(d.hints[key] || 'unknown') === value ? 'selected' : ''}>${text}</option>`).join('')}</select></label>`).join('')}</div>`;
+        }
+        return `<div class="git-flow" id="observability-wizard"><nav class="git-spine" aria-label="Observability connection setup steps"><ol>${spine}</ol></nav><section class="git-card" data-state="${d.error ? 'blocked' : 'active'}" aria-labelledby="observability-step-title" aria-busy="${d.busy}"><p class="git-panel-count">Step ${d.step + 1} of ${observabilityStepTitles.length}</p><h3 id="observability-step-title" tabindex="-1">${esc(observabilityStepTitles[d.step])}</h3><fieldset ${d.busy ? 'disabled' : ''}>${body}</fieldset>${d.error ? `<p class="notice error" role="alert">${esc(d.error)}</p>` : ''}<div class="actions">${button('Cancel', 'observability-cancel')}${d.step ? button('Back', 'observability-goto', String(d.step - 1)) : ''}${d.step < observabilityStepTitles.length - 1 ? button('Next', 'observability-goto', String(d.step + 1), 'primary') : button(d.busy ? 'Saving…' : 'Save connection', 'observability-save', '', 'primary')}</div></section></div>`;
+      }
+      function observabilityGo(step) {
+        observabilityCapture();
+        if (!observabilityDraft || observabilityDraft.busy) return;
+        const target = Math.max(0, Math.min(observabilityStepTitles.length - 1, Number(step)));
+        if (target > observabilityDraft.step) {
+          observabilityDraft.error = observabilityValidateStep(observabilityDraft.step);
+          if (observabilityDraft.error) { observabilityRedraw(); return; }
+        }
+        observabilityDraft.step = target; observabilityDraft.error = '';
+        observabilityRedraw(); $('#observability-step-title')?.focus();
+      }
+      async function observabilitySave() {
+        observabilityCapture();
+        if (!observabilityDraft || observabilityDraft.busy) return;
+        const d = observabilityDraft;
+        d.error = [0, 1, 2].map(observabilityValidateStep).find(Boolean) || '';
+        if (d.error) { observabilityRedraw(); return; }
+        d.busy = true; observabilityRedraw();
+        try {
+          await api('observability' + (d.id ? '/' + enc(d.id) : ''), d.id ? 'PUT' : 'POST', {
+            name: d.name.trim(), token: d.token,
+            workers: d.workers.split(',').map(x => x.trim()).filter(Boolean), confirmHost: d.confirmHost,
+            config: {
+              provider: d.provider, baseURL: d.baseURL.trim(), auth: d.auth,
+              clusterPrefix: d.clusterPrefix.trim(), org: d.org.trim(), project: d.project.trim(),
+              hints: d.hints,
+            },
+          });
+          if (d.id) observabilityProbes.delete(d.id);
+          observabilityDraft = null;
+          $('#observability-wizard')?.remove();
+          await changed(['observability', 'secrets', 'rules']);
+          notify('Observability connection saved. No permissions were verified.');
+        } catch (error) { d.busy = false; d.error = error.message; observabilityRedraw(); }
+      }
+      async function observabilityProbe(id) {
+        observabilityProbes.set(id, {loading: true}); renderContent();
+        try { observabilityProbes.set(id, await api('observability/' + enc(id) + '/verify', 'POST', {}, 35000)); }
+        catch (error) { observabilityProbes.set(id, {error: error.message}); }
+        renderContent();
+      }
+      function observabilityRemove(id) {
+        const connection = list('observability').find(x => x.id === id);
+        confirmAction('Remove observability connection?', `This removes the saved credential and URL from Piso. It does not change anything at ${connection?.config?.baseUrl || 'the backend'}.`, 'Remove', async () => {
+          await api('observability/' + enc(id), 'DELETE');
+          observabilityProbes.delete(id);
+          await changed(['observability', 'secrets', 'rules']);
+        });
+      }
+      function observabilityShowCapabilities(id) {
+        const c = list('observability').find(x => x.id === id);
+        if (!c) return;
+        const hints = observabilityHints.map(([key, label]) => {
+          const value = c.config?.hints?.[key];
+          return `<div><dt>${esc(label)}</dt><dd>${esc(value === 'allowed' ? 'Allowed' : value === 'denied' ? 'Not allowed' : 'Unknown')}</dd></div>`;
+        }).join('');
+        mountDialog('Capability hints', `<p class="git-capabilities-context">${esc(c.name)}<br><code>${esc(c.config?.baseUrl || '')}</code></p><p>Operator-provided guidance; not verified or enforced by Piso. The backend authorizes every read. Unknown means no guidance was provided.</p><dl class="git-capabilities-list">${hints}</dl><div class="actions dialog-actions">${button('Done', 'close')}</div>`);
+      }
+      function renderObservability(intro) {
+        // Refreshes must not discard an unsaved credential or hint.
+        if (observabilityDraft && $('#observability-wizard')) return;
+        const rows = list('observability').filter(matches);
+        count(rows.length);
+        const connections = rows.map(c => {
+          const p = observabilityProbes.get(c.id);
+          return `<section class="record git-record" aria-label="${esc(c.name)}">
+        <header class="git-record-head"><h3>${esc(c.name)}</h3>${badge('Gateway only')}${badge(observabilityProvider(c.config?.provider)[1])}</header>
+        <dl class="git-record-meta">
+          <div><dt>Endpoint</dt><dd><code>${esc(c.config?.baseUrl || '')}</code></dd></div>
+          <div><dt>Authentication</dt><dd>${esc((observabilityAuth.find(([value]) => value === (c.config?.auth || 'bearer')) || [])[1] || 'Bearer token')}</dd></div>
+          <div><dt>Worker scope</dt><dd class="git-record-workers">${c.workers?.length ? c.workers.map(w => `<span>${esc(w)}</span>`).join('') : 'All workers'}</dd></div>
+        </dl>
+        <div class="git-record-tools"><div class="actions">
+          ${button('Edit / replace credential', 'observability-edit', c.id)}
+          ${button(p?.loading ? 'Testing…' : 'Test connection', 'observability-probe', c.id, '', '', p?.loading)}
+          <button type="button" class="quiet" data-action="observability-capabilities" data-id="${esc(c.id)}" aria-haspopup="dialog">View capability hints</button>
+        </div>${button('Remove', 'observability-remove', c.id, 'quiet danger git-remove')}</div>
+        ${p ? `<div class="git-probe-result" aria-live="polite" aria-busy="${!!p.loading}">
+          ${p.loading ? '<p role="status">Testing the connection…</p>' : ''}
+          ${p.error ? `<p class="git-probe-error" role="alert">${esc(p.error)}</p><p class="muted">Check the credential and URL, then test again.</p>` : ''}
+          ${p.ok ? `<p>${esc(c.config?.provider === 'coolify' ? 'Coolify' : observabilityProvider(c.config?.provider)[1])} answered at <code>${esc(p.endpoint || '')}</code>. Reads are not otherwise verified.</p>` : ''}
+        </div>` : ''}
+      </section>`;
+        }).join('');
+        replaceContent(intro + (observabilityDraft ? observabilityWizard() : connections || empty('Add an observability connection', 'Choose a backend, supply its URL and credential. The credential stays in the gateway and never reaches a worker.')));
+        if (observabilityDraft) observabilityBindInputs();
+      }
+      function observabilityRedraw() {
+        $('#observability-wizard')?.remove(); renderContent();
+      }
+      function observabilityBindInputs() {
+        const wizard = $('#observability-wizard');
+        wizard?.addEventListener('input', e => {
+          observabilityCapture();
+          const field = e.target.dataset.observabilityField;
+          if (field === 'baseURL' || field === 'confirmHost') {
+            if (field === 'baseURL') {
+              observabilityDraft.confirmHost = false;
+              const box = wizard.querySelector('[data-observability-field="confirmHost"]');
+              if (box) box.checked = false;
+              const dest = $('#observability-destinations');
+              if (dest) dest.textContent = observabilityDestinations(observabilityDraft);
+            }
+            // A result from another URL or destination is not this one's, so
+            // drop it from the draft and from the visible panel.
+            observabilityDraft.check = null;
+            wizard.querySelector('.git-probe-result')?.remove();
+          }
+        });
+        wizard?.addEventListener('keydown', e => {
+          if (!e.target.closest('.git-spine') || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+          e.preventDefault(); observabilityGo(observabilityDraft.step + (e.key === 'ArrowRight' ? 1 : -1));
+        });
+        // The auth choice and the backend choice change which fields apply, so
+        // the panel is rebuilt rather than left showing a stale input.
+        wizard?.addEventListener('change', e => {
+          const field = e.target.dataset.observabilityField;
+          if (field === 'auth' || field === 'provider') observabilityRedraw();
+        });
+      }
       const intros = {
         secrets: [
           "Secret vault",
@@ -6487,6 +6767,7 @@ function gitBindInputs() {
         ],
         git: ["Git", "Supplied tokens for GitHub and Gitea. Permissions are enforced by the Git server.", "Add Git token", "git-add"],
         coolify: ["Coolify", "Coolify API connections. The token stays in the gateway; workers read through Piso tools.", "Add Coolify connection", "coolify-add"],
+        observability: ["Observability", "Read-only connections to metrics, logs, errors, dashboards and deployments. Credentials stay in the gateway and no worker value is rendered.", "Add observability connection", "observability-add"],
         aiBoost: ["AI Boost", "Review drafts for your connected library. Workers can submit drafts; only you can approve or reject."],
         whitenoise: ["White Noise", "Your White Noise accounts and supervisor connection. Telegram stays connected separately."],
         telegram: [
@@ -6829,6 +7110,7 @@ function gitBindInputs() {
         if (sub === "security") return renderSecurity(intro);
         if (sub === "git") return renderGit(intro);
         if (sub === "coolify") return renderCoolify(intro);
+        if (sub === "observability") return renderObservability(intro);
         if (sub === "aiBoost") return renderBoostReview(intro);
         if (sub === "telegram") return renderTelegram(intro);
         if (sub === "whitenoise") return renderWhiteNoise(intro);
@@ -9042,6 +9324,14 @@ function gitBindInputs() {
         if (name === "coolify-check") return coolifyCheckInstance();
         if (name === "coolify-probe") return coolifyProbe(id);
         if (name === "coolify-remove") return coolifyRemove(id);
+        if (name === "observability-capabilities") return observabilityShowCapabilities(id);
+        if (name === "observability-add" || name === "observability-edit") { $('#observability-wizard')?.remove(); return observabilityStart(id); }
+        if (name === "observability-goto") return observabilityGo(id);
+        if (name === "observability-cancel") { if (observabilityDraft?.busy) return; observabilityDraft = null; $('#observability-wizard')?.remove(); return renderContent(); }
+        if (name === "observability-save") return observabilitySave();
+        if (name === "observability-check") return observabilityCheckBackend();
+        if (name === "observability-probe") return observabilityProbe(id);
+        if (name === "observability-remove") return observabilityRemove(id);
         if (name === "git-add" || name === "git-edit") { $('#git-wizard')?.remove(); return gitStart(id); }
         if (name === "git-goto") return gitGo(id);
         if (name === "git-cancel") { if (gitDraft?.busy) return; gitDraft = null; $('#git-wizard')?.remove(); return renderContent(); }
