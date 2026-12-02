@@ -18,6 +18,7 @@ import (
 	"piso/gateway/internal/coolify"
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/model"
+	"piso/gateway/internal/namecheap"
 	"piso/gateway/internal/observability"
 	"piso/internal/ownfile"
 	"piso/internal/patterns"
@@ -201,6 +202,10 @@ type SecretRec struct {
 	// Coolify is the non-secret half of a Coolify API connection: the instance
 	// origin and capability hints. The API token stays in Value.
 	Coolify *coolify.Config `json:"coolify,omitempty"`
+	// Namecheap is the non-secret half of a Namecheap API connection: the
+	// account, the allowlisted egress address, and the endpoint choice. The
+	// API key stays in Value.
+	Namecheap *namecheap.Config `json:"namecheap,omitempty"`
 	// Observability is the non-secret half of a read-only observability
 	// connection (metrics, logs, errors, dashboards, deployments).
 	Observability *observability.Config `json:"observability,omitempty"`
