@@ -2749,6 +2749,29 @@
       .git-card .actions { margin-top:18px; }
       .git-card :focus-visible, .git-step-link:focus-visible { outline:2px solid var(--blue); outline-offset:3px; }
       @media(max-width:760px) { .git-flow { grid-template-columns:1fr; gap:16px; } .git-spine ol { display:flex; flex-wrap:wrap; } .git-step::after { display:none; } .git-step-link { width:auto; padding-right:12px; } .git-card { padding:18px 18px 16px 20px; } }
+      /* Dashboard profile menu (bottom-right): the signed-in identity, a link to
+         credential management, and sign-out. Shown only when the gateway asks
+         for a login. */
+      .profile-menu { position: fixed; right: 14px; bottom: 12px; z-index: 9999; }
+      .profile-trigger { width: 38px; height: 38px; border-radius: 50%;
+        display: flex; align-items: center; justify-content: center;
+        padding: 0; border: 1px solid #2c3742; background: #11161dcc; color: #e6edf3;
+        font-size: 16px; line-height: 1; cursor: pointer; opacity: .78;
+        transition: opacity .15s; }
+      /* The add/remove row sits directly under the section intro, so it needs
+         its own breathing room before the explanatory note. */
+      .security-actions { margin: 2px 0 20px; }
+      .profile-trigger:hover, .profile-trigger[aria-expanded="true"] { opacity: 1; }
+      .profile-popover { position: absolute; right: 0; bottom: 46px; min-width: 200px;
+        padding: 6px; border-radius: 10px; border: 1px solid #2c3742;
+        background: #11161d; box-shadow: 0 18px 40px -16px #000c;
+        display: flex; flex-direction: column; gap: 2px; }
+      .profile-popover[hidden] { display: none; }
+      .profile-who { margin: 4px 8px 6px; color: #9aa7b4; font-size: 12px; }
+      .profile-who strong { color: #e6edf3; }
+      .profile-popover button { text-align: left; padding: 8px 10px; border-radius: 7px;
+        border: 0; background: transparent; color: #e6edf3; font: inherit; cursor: pointer; }
+      .profile-popover button:hover { background: #1b232d; }
     </style>
   </head>
   <body>
@@ -2878,6 +2901,7 @@
         routes: "routes",
         directives: "directives",
         technocore: "technocore",
+        security: "auth/credentials",
       };
       const data = Object.fromEntries(
         Object.keys(endpoints).map((k) => [k, []]),
@@ -2959,6 +2983,7 @@
           ["whitenoise", "White Noise", "≋"],
           ["provider", "Model provider", "◈"],
           ["coolify", "Coolify", "☁"],
+          ["security", "Dashboard access", "⚿"],
         ],
         network: [
           ["workers", "Workers", "⚙"],
@@ -5943,6 +5968,174 @@ function gitShowCapabilities(id) {
   }).join('');
   mountDialog('Capability hints', `<p class="git-capabilities-context">${esc(c.name)}<br><code>${esc(c.config.baseURL)}</code></p><p>Operator-provided guidance; not verified or enforced by Piso. The Git server authorizes every operation. Unknown means no guidance was provided.</p><dl class="git-capabilities-list">${hints}</dl><div class="actions dialog-actions">${button('Done', 'close')}</div>`);
 }
+      // --- dashboard access --------------------------------------------------
+      // Credentials that sign in to this gateway. Adding or removing one is
+      // authorised by a fresh step-up with an existing credential, never by the
+      // session cookie alone, so a stolen session cannot mint durable access.
+      const b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)))
+        .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      const ub64u = (s) => {
+        const pad = String(s).replace(/-/g, '+').replace(/_/g, '/');
+        const bin = atob(pad + '='.repeat((4 - pad.length % 4) % 4));
+        return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+      };
+      async function publicAuthJSON(path) {
+        const r = await fetch(path, { credentials: 'same-origin' });
+        if (!r.ok) throw new Error('Request failed (' + r.status + ')');
+        return r.json();
+      }
+      // A passkey is bound to one origin (the relying party), which the gateway
+      // pins to its dashboard hostname. If the page is open on any other name —
+      // an IP, a piso.local route, the apex — the browser will probe the real RP
+      // origin for a related-origin document and refuse the ceremony. Say so
+      // before the browser throws something opaque.
+      function passkeyOriginError() {
+        const host = data.security && data.security.host;
+        if (host && location.hostname.toLowerCase() !== String(host).toLowerCase()) {
+          return 'Passkeys are bound to ' + host + ', but this page is on ' + location.hostname +
+            '. Open https://' + host + ' to use or add a passkey (or use your nostr key here).';
+        }
+        return '';
+      }
+      async function stepUpPasskey() {
+        const originError = passkeyOriginError();
+        if (originError) throw new Error(originError);
+        const opts = await api('auth/stepup/passkey/begin', 'POST', {});
+        const pk = opts.publicKey || opts;
+        pk.challenge = ub64u(pk.challenge);
+        (pk.allowCredentials || []).forEach((c) => { c.id = ub64u(c.id); });
+        let cred;
+        try { cred = await navigator.credentials.get({ publicKey: pk }); }
+        catch (e) {
+          if (e && e.name === 'SecurityError') throw new Error(passkeyOriginError() || 'The browser refused this passkey for this origin.');
+          throw new Error('Passkey check was cancelled or failed.');
+        }
+        await api('auth/stepup/passkey/finish', 'POST', {
+          id: cred.id, rawId: b64u(cred.rawId), type: cred.type,
+          response: {
+            clientDataJSON: b64u(cred.response.clientDataJSON),
+            authenticatorData: b64u(cred.response.authenticatorData),
+            signature: b64u(cred.response.signature),
+            userHandle: cred.response.userHandle ? b64u(cred.response.userHandle) : null,
+          },
+          clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
+        });
+      }
+      async function stepUpNostr() {
+        if (!window.nostr) throw new Error('This browser has no nostr signer (install a NIP-07 extension).');
+        const ch = await api('auth/stepup/nostr/begin', 'POST', {});
+        const signed = await window.nostr.signEvent({
+          kind: ch.kind, created_at: Math.floor(Date.now() / 1000), content: '',
+          tags: [['challenge', ch.challenge], ['domain', ch.domain]],
+        });
+        await api('auth/stepup/nostr/finish', 'POST', { event: signed });
+      }
+      // ensureStepUp re-authenticates with a credential the person already has.
+      // It prefers the kind this session was created with, then falls back.
+      async function ensureStepUp() {
+        const sec = data.security || {};
+        const kinds = new Set((sec.credentials || []).map((c) => c.kind));
+        const sessionKind = sec.session && sec.session.kind;
+        const order = sessionKind === 'nostr' ? ['nostr', 'passkey'] : ['passkey', 'nostr'];
+        for (const kind of order) {
+          if (!kinds.has(kind)) continue;
+          if (kind === 'passkey') return stepUpPasskey();
+          if (window.nostr) return stepUpNostr();
+        }
+        if (kinds.has('nostr')) throw new Error('This browser has no nostr signer (install a NIP-07 extension).');
+        throw new Error('No credential is registered to verify with.');
+      }
+      async function addPasskey() {
+        const originError = passkeyOriginError();
+        if (originError) throw new Error(originError);
+        await ensureStepUp();
+        notify('Waiting for your authenticator…');
+        const opts = await api('auth/passkey/add/begin', 'POST', {});
+        const pk = opts.publicKey || opts;
+        pk.challenge = ub64u(pk.challenge);
+        pk.user.id = ub64u(pk.user.id);
+        (pk.excludeCredentials || []).forEach((c) => { c.id = ub64u(c.id); });
+        let cred;
+        try { cred = await navigator.credentials.create({ publicKey: pk }); }
+        catch (e) {
+          if (e && e.name === 'SecurityError') throw new Error(passkeyOriginError() || 'The browser refused this passkey for this origin.');
+          throw new Error('Passkey registration was cancelled or failed.');
+        }
+        await api('auth/passkey/add/finish', 'POST', {
+          id: cred.id, rawId: b64u(cred.rawId), type: cred.type,
+          response: {
+            clientDataJSON: b64u(cred.response.clientDataJSON),
+            attestationObject: b64u(cred.response.attestationObject),
+            transports: cred.response.getTransports ? cred.response.getTransports() : [],
+          },
+          clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
+        });
+        await changed(['security']);
+        notify('Passkey added.');
+      }
+      async function addNostrKey() {
+        if (!window.nostr) throw new Error('This browser has no nostr signer (install a NIP-07 extension).');
+        await ensureStepUp();
+        notify('Waiting for your signer…');
+        const ch = await publicAuthJSON('/auth/nostr/challenge?purpose=enroll');
+        const signed = await window.nostr.signEvent({
+          kind: ch.kind, created_at: Math.floor(Date.now() / 1000), content: '',
+          tags: [['challenge', ch.challenge], ['domain', ch.domain]],
+        });
+        await api('auth/nostr/add', 'POST', { event: signed });
+        await changed(['security']);
+        notify('Nostr key added.');
+      }
+      function removeCredential(id) {
+        const cred = (data.security?.credentials || []).find((c) => c.id === id);
+        formDialog(
+          'Remove credential?',
+          (cred && cred.label ? cred.label : 'This credential') + ' will no longer be able to sign in. This cannot be undone.',
+          '',
+          'Remove',
+          async () => {
+            await ensureStepUp();
+            await api('auth/credentials/' + enc(id), 'DELETE');
+            await changed(['security']);
+            return 'Credential removed.';
+          },
+        );
+      }
+      async function logoutEverywhere() {
+        await ensureStepUp();
+        await api('auth/logout-all', 'POST', {});
+        location.reload();
+      }
+      function renderSecurity(intro) {
+        const sec = data.security;
+        if (!sec || failures.has('security')) {
+          count(0);
+          return replaceContent(intro + `<p class="notice" role="status">${esc(failures.get('security') || 'Loading dashboard access…')}</p>`);
+        }
+        const creds = Array.isArray(sec.credentials) ? sec.credentials : [];
+        count(creds.length, creds.length === 1 ? 'credential' : 'credentials');
+        const rows = creds.map((c) => {
+          const current = sec.session && c.id === sec.session.cred;
+          const kind = c.kind === 'passkey' ? 'Passkey' : 'Nostr key';
+          // A never-used credential marshals as Go's zero time; age() would call
+          // that "unknown". Say "never" instead.
+          const lastUsed = c.lastUsed && new Date(c.lastUsed).getTime() >= Date.UTC(2000, 0, 1) ? age(c.lastUsed) : 'never';
+          return `<section class="record git-record" aria-label="${esc(c.label || kind)}" data-key="cred-${esc(c.id)}">
+            <header class="git-record-head"><h3>${esc(c.label || kind)}</h3>${badge(c.kind === 'passkey' ? 'Passkey' : 'Nostr')}${current ? badge('This session', 'good') : ''}</header>
+            <dl class="git-record-meta">
+              <div><dt>Added</dt><dd>${esc(c.createdAt ? age(c.createdAt) : 'unknown')}</dd></div>
+              <div><dt>Last used</dt><dd>${esc(lastUsed)}</dd></div>
+              ${c.pubkey ? `<div><dt>Public key</dt><dd><code>${esc(c.pubkey)}</code></dd></div>` : ''}
+            </dl>
+            <div class="git-record-tools"><div class="actions">${button('Remove', 'credential-remove', c.id, 'quiet danger')}</div></div>
+          </section>`;
+        }).join('');
+        const actions = `<div class="actions security-actions">${button('Add a passkey', 'passkey-add', '', 'primary')}${button('Add a nostr key', 'nostr-add')}${button('Sign out everywhere', 'logout-all', '', 'quiet danger')}</div>`;
+        const note = sec.required
+          ? '<p class="muted">Adding or removing a credential asks you to sign in again with one you already have. A stolen session cannot add its own.</p>'
+          : '<p class="notice" role="status">This gateway does not require a dashboard login, so there is no session to manage credentials with. Passkeys need a public HTTPS hostname — run <code>piso gateway auth enroll --host …</code> on the gateway host.</p>';
+        replaceContent(intro + actions + note + (rows ? `<div class="provider-stack">${rows}</div>` : empty('No credentials', 'Register a passkey or a nostr key to sign in.')));
+      }
 function renderGit(intro) {
   // Refreshes must never replace a panel containing an unsaved token or hint.
   if (gitDraft && $('#git-wizard')) return;
@@ -6289,6 +6482,10 @@ function gitBindInputs() {
           "Set domain policy",
           "domain-add",
         ],
+        security: [
+          "Dashboard access",
+          "Credentials that can sign in to this gateway. Adding or removing one needs a fresh sign-in with an existing credential.",
+        ],
       };
       // Account-wide connection reports are independent of this gateway's poller.
       function renderTelegram(intro) {
@@ -6578,6 +6775,7 @@ function gitBindInputs() {
           return replaceContent(intro + `<section class="secret-selection-empty"><h3>Select a ${scope.mode} to view secrets</h3><p>Choose a ${scope.mode} above to see its secrets and add a scoped credential.</p></section>`);
         }
         if (group) rows = rows.filter(r => r.groupId === group.id || (group.secretIds || []).includes(r.technocoreId));
+        if (sub === "security") return renderSecurity(intro);
         if (sub === "git") return renderGit(intro);
         if (sub === "coolify") return renderCoolify(intro);
         if (sub === "aiBoost") return renderBoostReview(intro);
@@ -8798,6 +8996,10 @@ function gitBindInputs() {
         if (name === "git-save") return gitSave();
         if (name === "git-probe") return gitProbe(id);
         if (name === "git-remove") return gitRemove(id);
+        if (name === "passkey-add") return addPasskey();
+        if (name === "nostr-add") return addNostrKey();
+        if (name === "credential-remove") return removeCredential(id);
+        if (name === "logout-all") return logoutEverywhere();
         if (name === "host-copy") return copyHostPanel(source);
         if (name === "task-new" || name === "directive-new" || name === "directive-edit") {
           // The controls are disabled, so this is only reachable from a stale
@@ -9285,8 +9487,9 @@ function gitBindInputs() {
       })();
     </script>
     <script>
-      // Dashboard sign-out. Only shown when this gateway actually requires a
-      // login; a local gateway never asks, so the button stays out of the way.
+      // Dashboard profile menu. Only shown when this gateway actually requires a
+      // login; a local gateway never asks, so it stays out of the way. It carries
+      // the signed-in identity, a link to credential management, and sign-out.
       (async () => {
         let st;
         try {
@@ -9297,22 +9500,56 @@ function gitBindInputs() {
           return;
         }
         if (!st || !st.required || !st.authenticated) return;
-        const b = document.createElement('button');
-        b.textContent = 'Sign out';
-        b.title = st.kind ? 'signed in with ' + st.kind : 'sign out';
-        b.style.cssText = 'position:fixed;right:14px;bottom:12px;z-index:9999;' +
-          'padding:7px 12px;border-radius:8px;border:1px solid #2c3742;' +
-          'background:#11161dcc;color:#9aa7b4;font:12px/1.2 ui-sans-serif,system-ui,sans-serif;' +
-          'cursor:pointer;opacity:.55;transition:opacity .15s';
-        b.onmouseenter = () => { b.style.opacity = '1'; };
-        b.onmouseleave = () => { b.style.opacity = '.55'; };
-        b.onclick = async () => {
-          b.disabled = true;
-          b.textContent = 'Signing out…';
-          try { await fetch('/auth/logout', { method: 'POST', credentials: 'same-origin' }); } catch (e) {}
-          location.reload();
+
+        const wrap = document.createElement('div');
+        wrap.className = 'profile-menu';
+
+        const trigger = document.createElement('button');
+        trigger.type = 'button';
+        trigger.className = 'profile-trigger';
+        trigger.setAttribute('aria-haspopup', 'menu');
+        trigger.setAttribute('aria-expanded', 'false');
+        trigger.title = st.kind ? 'Signed in with ' + st.kind : 'Account';
+        trigger.setAttribute('aria-label', trigger.title);
+        trigger.textContent = st.kind === 'passkey' ? '\uD83D\uDD11' : st.kind === 'nostr' ? '\u26A1' : '\u25CD';
+
+        const menu = document.createElement('div');
+        menu.className = 'profile-popover';
+        menu.setAttribute('role', 'menu');
+        menu.hidden = true;
+        menu.innerHTML =
+          '<p class="profile-who">Signed in with <strong>' + (st.kind === 'passkey' ? 'a passkey' : st.kind === 'nostr' ? 'a nostr key' : 'a credential') + '</strong></p>' +
+          '<button type="button" role="menuitem" data-profile="access">Dashboard access</button>' +
+          '<button type="button" role="menuitem" data-profile="signout">Sign out</button>';
+
+        trigger.onclick = (e) => {
+          e.stopPropagation();
+          const open = menu.hidden;
+          menu.hidden = !open;
+          trigger.setAttribute('aria-expanded', String(open));
         };
-        document.body.appendChild(b);
+        document.addEventListener('click', () => {
+          menu.hidden = true;
+          trigger.setAttribute('aria-expanded', 'false');
+        });
+        menu.addEventListener('click', async (e) => {
+          const b = e.target.closest('button[data-profile]');
+          if (!b) return;
+          if (b.dataset.profile === 'access') {
+            location.hash = '#/access/security';
+            return;
+          }
+          if (b.dataset.profile === 'signout') {
+            b.disabled = true;
+            b.textContent = 'Signing out…';
+            try { await fetch('/auth/logout', { method: 'POST', credentials: 'same-origin' }); } catch (err) {}
+            location.reload();
+          }
+        });
+
+        wrap.appendChild(trigger);
+        wrap.appendChild(menu);
+        document.body.appendChild(wrap);
       })();
     </script>
   </body>

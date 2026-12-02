@@ -1295,3 +1295,177 @@ func npubFor(pubHex string) (string, error) {
 	}
 	return string(out), nil
 }
+
+// --- dashboard credential management (session + step-up) --------------------
+
+func cookieFrom(t *testing.T, w *httptest.ResponseRecorder, name string) *http.Cookie {
+	t.Helper()
+	for _, c := range w.Result().Cookies() {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("no %s cookie in the response", name)
+	return nil
+}
+
+// A credential change is authorised by a session *and* a fresh step-up. The
+// session cookie alone must not be enough, the proof is bound to the session
+// that minted it, and it cannot be replayed.
+func TestStepUpGate(t *testing.T) {
+	s := testAuthServer(t)
+	pass := addTestPasskey(t, s, "laptop", []byte{0x01, 0x02, 0x03, 0x04})
+	other := addTestCred(t, s, "phone")
+
+	sess := dashSession{Cred: pass.ID, Kind: store.CredentialPasskey, Epoch: s.Store.SessionEpoch(), Exp: time.Now().Add(time.Hour).Unix()}
+	otherSess := dashSession{Cred: other.ID, Kind: store.CredentialNostr, Epoch: s.Store.SessionEpoch(), Exp: time.Now().Add(time.Hour).Unix()}
+
+	request := func() *http.Request {
+		return httptest.NewRequest(http.MethodPost, "https://dash.example/api/v1/auth/passkey/add/begin", nil)
+	}
+	mint := func(cred string) *http.Cookie {
+		w := httptest.NewRecorder()
+		if err := s.setStepUp(w, cred); err != nil {
+			t.Fatal(err)
+		}
+		return cookieFrom(t, w, stepUpCookie)
+	}
+
+	if _, ok := s.takeStepUp(httptest.NewRecorder(), request(), sess); ok {
+		t.Fatal("a session alone must not satisfy a step-up")
+	}
+
+	// A fresh proof verifies exactly once.
+	r := request()
+	r.AddCookie(mint(pass.ID))
+	if _, ok := s.takeStepUp(httptest.NewRecorder(), r, sess); !ok {
+		t.Fatal("a fresh step-up for this session must verify")
+	}
+	if _, ok := s.takeStepUp(httptest.NewRecorder(), r, sess); ok {
+		t.Fatal("a step-up must not be replayable")
+	}
+
+	// Bound to the session that minted it.
+	r = request()
+	r.AddCookie(mint(pass.ID))
+	if _, ok := s.takeStepUp(httptest.NewRecorder(), r, otherSess); ok {
+		t.Fatal("a step-up must not be usable from another session")
+	}
+
+	// logout-all invalidates a pending proof through the epoch.
+	r = request()
+	r.AddCookie(mint(pass.ID))
+	if _, err := s.Store.BumpSessionEpoch(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.takeStepUp(httptest.NewRecorder(), r, sess); ok {
+		t.Fatal("logout-all must invalidate a pending step-up")
+	}
+}
+
+// The dashboard add endpoint refuses a signed-in session that has not stepped
+// up, and proceeds once it has.
+func TestPasskeyAddRequiresStepUp(t *testing.T) {
+	s := testAuthServer(t)
+	pass := addTestPasskey(t, s, "laptop", []byte{0x0a, 0x0b, 0x0c, 0x0d})
+	sess := dashSession{Cred: pass.ID, Kind: store.CredentialPasskey, Epoch: s.Store.SessionEpoch(), Exp: time.Now().Add(time.Hour).Unix()}
+
+	call := func(stepUp *http.Cookie) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "https://dash.example/api/v1/auth/passkey/add/begin", nil)
+		r.Host = "dash.example"
+		r = r.WithContext(withSession(r.Context(), sess))
+		if stepUp != nil {
+			r.AddCookie(stepUp)
+		}
+		w := httptest.NewRecorder()
+		s.handlePasskeyAddBegin(w, r)
+		return w
+	}
+
+	if w := call(nil); w.Code != http.StatusForbidden {
+		t.Fatalf("adding a passkey without a step-up must be refused, got %d: %s", w.Code, w.Body)
+	}
+	w := httptest.NewRecorder()
+	if err := s.setStepUp(w, pass.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := call(cookieFrom(t, w, stepUpCookie)); got.Code != http.StatusOK {
+		t.Fatalf("a fresh step-up must allow the ceremony, got %d: %s", got.Code, got.Body)
+	}
+}
+
+// The dashboard reads credentials with a session; an anonymous request is
+// refused.
+func TestAuthCredentialsNeedsSessionOrHost(t *testing.T) {
+	s := testAuthServer(t)
+	rec := addTestCred(t, s, "phone")
+
+	read := func(withSess bool) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "https://dash.example/api/v1/auth/credentials", nil)
+		r.Host = "dash.example"
+		if withSess {
+			sess := dashSession{Cred: rec.ID, Kind: store.CredentialNostr, Epoch: s.Store.SessionEpoch(), Exp: time.Now().Add(time.Hour).Unix()}
+			r = r.WithContext(withSession(r.Context(), sess))
+		}
+		w := httptest.NewRecorder()
+		s.handleAuthCredentials(w, r)
+		return w
+	}
+
+	if w := read(false); w.Code != http.StatusUnauthorized {
+		t.Fatalf("an anonymous credentials read must be refused, got %d: %s", w.Code, w.Body)
+	}
+	if w := read(true); w.Code != http.StatusOK {
+		t.Fatalf("a session must be able to read credentials, got %d: %s", w.Code, w.Body)
+	}
+}
+
+// A __Host- cookie is only stored when Path=/ ; a narrower path would be
+// dropped by the browser and the ceremony would never complete.
+func TestCeremonyCookieIsHostScoped(t *testing.T) {
+	s := testAuthServer(t)
+	w := httptest.NewRecorder()
+	if err := s.setCeremony(w, ceremony{Purpose: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	c := cookieFrom(t, w, ceremonyCookie)
+	if c.Path != "/" {
+		t.Fatalf("a __Host- cookie must use Path=/, got %q", c.Path)
+	}
+	if !c.Secure || !c.HttpOnly {
+		t.Fatal("the ceremony cookie must stay Secure and HttpOnly")
+	}
+}
+
+// The CLI path stays open: a host-signed request changes dashboard access with
+// no step-up, and an unsigned one is refused.
+func TestHostSignedCredentialMutations(t *testing.T) {
+	s := testAuthServer(t)
+	t.Setenv("PISO_DASHBOARD_AUTH", "off")
+	t.Setenv("PISO_DASHBOARD_HOST", "")
+	id := s.testIdentity(t)
+	rec := addTestCred(t, s, "phone")
+
+	call := func(signed bool, method, path string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "http://127.0.0.1:8080"+path, nil)
+		r.RemoteAddr = "127.0.0.1:5555"
+		if signed {
+			if err := hostauth.Apply(r, id.SigningPrivateKey, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w := httptest.NewRecorder()
+		s.WebHandler().ServeHTTP(w, r)
+		return w
+	}
+
+	if w := call(false, http.MethodDelete, "/api/v1/auth/credentials/"+rec.ID); w.Code != http.StatusUnauthorized {
+		t.Fatalf("an unsigned credential delete must be refused, got %d: %s", w.Code, w.Body)
+	}
+	if w := call(true, http.MethodDelete, "/api/v1/auth/credentials/"+rec.ID); w.Code != http.StatusOK {
+		t.Fatalf("a host-signed delete must succeed, got %d: %s", w.Code, w.Body)
+	}
+	if w := call(true, http.MethodPost, "/api/v1/auth/logout-all"); w.Code != http.StatusOK {
+		t.Fatalf("a host-signed logout-all must succeed, got %d: %s", w.Code, w.Body)
+	}
+}

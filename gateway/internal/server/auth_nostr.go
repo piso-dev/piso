@@ -103,6 +103,13 @@ func (s *Server) handleNostrChallenge(w http.ResponseWriter, r *http.Request) {
 	if purpose != "enroll" {
 		purpose = "login"
 	}
+	s.mintNostrChallenge(w, r, purpose)
+}
+
+// mintNostrChallenge records an outstanding challenge for a purpose and
+// returns it. The step-up endpoint calls this directly with purpose "stepup",
+// which the public challenge endpoint never offers.
+func (s *Server) mintNostrChallenge(w http.ResponseWriter, r *http.Request, purpose string) {
 	challenge, err := randomURLToken(24)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -161,19 +168,23 @@ func (s *Server) handleNostrVerify(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "kind": store.CredentialNostr})
 }
 
+// nostrEnrollBody is the enrollment payload: a signed event plus, on the
+// public flow, the enrollment link that authorises it.
+type nostrEnrollBody struct {
+	Event nostrEvent `json:"event"`
+	Nonce string     `json:"n"`
+	Exp   int64      `json:"e"`
+	Sig   string     `json:"s"`
+	Label string     `json:"label"`
+}
+
 // POST /auth/nostr/enroll -> registers a pubkey against a valid enroll link
 func (s *Server) handleNostrEnroll(w http.ResponseWriter, r *http.Request) {
 	if !sameOrigin(r) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
 		return
 	}
-	var body struct {
-		Event nostrEvent `json:"event"`
-		Nonce string     `json:"n"`
-		Exp   int64      `json:"e"`
-		Sig   string     `json:"s"`
-		Label string     `json:"label"`
-	}
+	var body nostrEnrollBody
 	if err := jsonBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -190,6 +201,91 @@ func (s *Server) handleNostrEnroll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 		return
 	}
+	s.addNostrFromEvent(w, r, body, "enroll")
+}
+
+// POST /api/v1/auth/nostr/add -> registers a pubkey from a signed-in dashboard
+// that has just re-authenticated with an existing credential. The signature
+// still proves possession of the key being added; the step-up proves the
+// operator already controls a credential on this gateway.
+func (s *Server) handleNostrAdd(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
+		return
+	}
+	sess, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	var body nostrEnrollBody
+	if err := jsonBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if _, ok := s.takeStepUp(w, r, sess); !ok {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error":  "re-authenticate with an existing credential before adding a nostr key",
+			"stepup": "required",
+		})
+		return
+	}
+	s.addNostrFromEvent(w, r, body, "enroll")
+}
+
+// POST /api/v1/auth/stepup/nostr/begin -> a challenge an existing nostr key signs
+func (s *Server) handleStepUpNostrBegin(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireSession(w, r); !ok {
+		return
+	}
+	s.mintNostrChallenge(w, r, "stepup")
+}
+
+// POST /api/v1/auth/stepup/nostr/finish -> step-up cookie
+func (s *Server) handleStepUpNostrFinish(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
+		return
+	}
+	sess, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	ev, err := decodeNostrEvent(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	challenge, ok := challengeTag(ev)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "event carries no challenge tag"})
+		return
+	}
+	ch, ok := s.nostrChallenges.take(challenge)
+	if !ok || ch.Purpose != "stepup" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown or expired challenge; start again"})
+		return
+	}
+	if err := verifyNostrEvent(ev, ch, time.Now()); err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+		return
+	}
+	rec, ok := s.Store.CredentialByPubkey(ev.PubKey)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "this nostr key is not registered with this gateway"})
+		return
+	}
+	_ = s.Store.TouchCredential(rec.ID, time.Now())
+	if err := s.setStepUp(w, sess.Cred); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"verified": true, "kind": store.CredentialNostr})
+}
+
+// addNostrFromEvent verifies the signed challenge and stores the pubkey. The
+// caller has already authorised the request: an enrollment link for the public
+// flow, or a session with a fresh step-up for the dashboard flow.
+func (s *Server) addNostrFromEvent(w http.ResponseWriter, r *http.Request, body nostrEnrollBody, purpose string) {
 	ev := body.Event
 	challenge, ok := challengeTag(ev)
 	if !ok {
@@ -197,7 +293,7 @@ func (s *Server) handleNostrEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ch, ok := s.nostrChallenges.take(challenge)
-	if !ok {
+	if !ok || ch.Purpose != purpose {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown or expired challenge; start again"})
 		return
 	}
