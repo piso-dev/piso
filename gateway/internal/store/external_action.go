@@ -1,0 +1,708 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// External action statuses. A provider may add its own terminal labels for
+// success, but these are the shared phases the store orchestrates.
+const (
+	ActionStatusProposed = "proposed"
+	ActionStatusReady    = "ready"
+	ActionStatusApproved = "approved"
+	ActionStatusRejected = "rejected"
+	ActionStatusFailed   = "failed"
+	ActionStatusUnknown  = "unknown"
+)
+
+// Provider and action identifiers for the connectors that expose external
+// actions. The MCP tools and the control-plane routes reference these rather
+// than repeating the strings.
+const (
+	ProviderGit     = "git"
+	ProviderCoolify = "coolify"
+
+	ActionCreateRepo = "create_repo"
+	ActionDeploy     = "deploy"
+	ActionRestart    = "restart"
+	ActionCancel     = "cancel"
+	ActionSetCommit  = "set_commit"
+	ActionSetEnv     = "set_env"
+	ActionDeleteEnv  = "delete_env"
+	ActionCreateApp  = "create_app"
+	ActionDeleteApp  = "delete_app"
+	ActionCreateDB   = "create_db"
+	ActionDeleteDB   = "delete_db"
+)
+
+// ExternalActionRec is one durable proposal for a mutation against an
+// external service. A provider pins the exact target at submission, a human
+// approves that revision, and the gateway is the only thing that executes it.
+type ExternalActionRec struct {
+	ID           string `json:"id"`
+	RequestID    string `json:"requestId"`
+	Worker       string `json:"worker"`
+	Slug         string `json:"slug"`
+	ConnectionID string `json:"connectionId"`
+	Provider     string `json:"provider"`
+	Action       string `json:"action"`
+	// OwnerGatewayID pins execution to the gateway that holds the connection,
+	// so a replicated copy on a peer never runs the same approval.
+	OwnerGatewayID string          `json:"ownerGatewayId,omitempty"`
+	Target         json.RawMessage `json:"target"`
+	Rationale      string          `json:"rationale"`
+	Revision       int             `json:"revision"`
+	Status         string          `json:"status"`
+	Automatic      bool            `json:"automatic,omitempty"`
+	Approved       bool            `json:"approved,omitempty"`
+	Retryable      bool            `json:"retryable,omitempty"`
+	Error          string          `json:"error,omitempty"`
+	Result         json.RawMessage `json:"result,omitempty"`
+	CreatedAt      time.Time       `json:"createdAt"`
+	UpdatedAt      time.Time       `json:"updatedAt"`
+	// StartedAt is when execution began. Unlike UpdatedAt it does not move on
+	// each poll, so it is what the stuck-action timeout measures.
+	StartedAt time.Time `json:"startedAt,omitempty"`
+}
+
+// ActionError classifies a provider failure. Retryable says a repeated attempt
+// can succeed; Ambiguous says the mutation may already have happened, so the
+// record becomes unknown and is never replayed.
+type ActionError struct {
+	Retryable bool
+	Ambiguous bool
+	Err       error
+}
+
+func (e *ActionError) Error() string { return e.Err.Error() }
+func (e *ActionError) Unwrap() error { return e.Err }
+
+// ActionProvider is the pluggable half of an external mutation. It is
+// stateless; the store owns the record, the revision fence, and the human
+// decision.
+type ActionProvider interface {
+	// Kind is the connector id ("git", "coolify").
+	Kind() string
+	// Action is the action id within that connector ("create_repo", "deploy").
+	Action() string
+	// ConnectionKind is the SecretRec.Kind a connection must have.
+	ConnectionKind() string
+	// Inline is true when execution is fast enough to run inside the approval
+	// request. False means a human approval only queues the action.
+	Inline() bool
+	// Validate checks the pinned target at proposal time.
+	Validate(target json.RawMessage) error
+	// Revalidate re-checks the connection and the pinned target immediately
+	// before execution.
+	Revalidate(secret SecretRec, rec ExternalActionRec, human bool) error
+	// Execute performs the mutation and returns the provider result.
+	Execute(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, resolve func(secretID string) (string, bool)) (json.RawMessage, error)
+	// Automatic reports whether this connection allows execution without a
+	// human approval.
+	Automatic(secret SecretRec) bool
+	// InProgressStatus and SuccessStatus are the provider's own status labels
+	// for an in-flight execution and a terminal success.
+	InProgressStatus() string
+	SuccessStatus() string
+	// MaxDuration bounds how long an in-progress operation may run before it
+	// is declared unknown. Zero means no bound (inline actions).
+	MaxDuration() time.Duration
+}
+
+// AsyncActionProvider is a provider whose operation is submitted and then
+// polled. The executor drives Submit once and Poll repeatedly, persisting the
+// handle between steps so a restart resumes instead of guessing.
+//
+// A provider must not implement both this and Inline()==true.
+type AsyncActionProvider interface {
+	ActionProvider
+	// Submit starts the operation and returns an opaque handle to persist.
+	Submit(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec) (json.RawMessage, error)
+	// Poll reports the operation's progress. A non-nil error is a transient
+	// read failure and leaves the record unchanged for the next tick.
+	Poll(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, handle json.RawMessage) (PollState, error)
+}
+
+// PollState is the progress of a submitted operation.
+type PollState struct {
+	Running bool   // still in progress
+	Failed  bool   // terminal failure
+	Detail  string // human-readable outcome
+}
+
+var actionProviders = map[string]ActionProvider{}
+
+func registerActionProvider(p ActionProvider) {
+	actionProviders[p.Kind()+"/"+p.Action()] = p
+}
+
+func lookupActionProvider(kind, action string) (ActionProvider, bool) {
+	p, ok := actionProviders[kind+"/"+action]
+	return p, ok
+}
+
+func (s *Store) ExternalActions() []ExternalActionRec {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]ExternalActionRec{}, s.state.ExternalActions...)
+}
+
+func (s *Store) ExternalAction(id string) (ExternalActionRec, bool) {
+	for _, r := range s.ExternalActions() {
+		if r.ID == id {
+			return r, true
+		}
+	}
+	return ExternalActionRec{}, false
+}
+
+// ExternalActionsByProvider lists every action for one connector, oldest
+// first. The dashboard uses it to render a provider's proposal column.
+func (s *Store) ExternalActionsByProvider(kind string) []ExternalActionRec {
+	out := []ExternalActionRec{}
+	for _, r := range s.ExternalActions() {
+		if r.Provider == kind {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// ProposeExternalAction records an immutable proposal. It performs no provider
+// I/O: the caller has already read the provider and pinned the target. A
+// repeated requestId with the same payload returns the stored proposal instead
+// of creating a second one.
+func (s *Store) ProposeExternalAction(caller WorkerRec, kind, action, requestID, connectionID string, target json.RawMessage, rationale string) (ExternalActionRec, bool, error) {
+	provider, ok := lookupActionProvider(kind, action)
+	if !ok {
+		return ExternalActionRec{}, false, fmt.Errorf("unknown external action")
+	}
+	requestID = strings.TrimSpace(requestID)
+	rationale = strings.TrimSpace(rationale)
+	if requestID == "" || len(requestID) > 128 || strings.ContainsAny(requestID, "\x00\r\n") {
+		return ExternalActionRec{}, false, fmt.Errorf("requestId is required (maximum 128 characters)")
+	}
+	if rationale == "" || len(rationale) > 10000 {
+		return ExternalActionRec{}, false, fmt.Errorf("rationale is required (maximum 10000 characters)")
+	}
+	if err := provider.Validate(target); err != nil {
+		return ExternalActionRec{}, false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range s.state.ExternalActions {
+		if r.Worker != caller.Name || r.RequestID != requestID {
+			continue
+		}
+		if r.Provider != kind || r.Action != action || r.ConnectionID != connectionID || !bytes.Equal(r.Target, target) || r.Rationale != rationale {
+			return ExternalActionRec{}, false, fmt.Errorf("requestId already belongs to a different %s payload", kind)
+		}
+		return r, false, nil
+	}
+	if caller.InternetDisabled {
+		return ExternalActionRec{}, false, fmt.Errorf("internet access is disabled for this worker")
+	}
+	var secret SecretRec
+	for _, r := range s.state.Secrets {
+		if r.ID == connectionID {
+			secret = r
+			break
+		}
+	}
+	if secret.ID == "" || secret.Kind != provider.ConnectionKind() || !s.secretAssignedLocked(secret, caller.Slug) {
+		return ExternalActionRec{}, false, fmt.Errorf("%s connection is unavailable to this worker", kind)
+	}
+	now := time.Now().UTC()
+	rec := ExternalActionRec{
+		ID:             kind + "_" + randID(),
+		RequestID:      requestID,
+		Worker:         caller.Name,
+		Slug:           caller.Slug,
+		ConnectionID:   connectionID,
+		Provider:       kind,
+		Action:         action,
+		OwnerGatewayID: s.state.GatewayID,
+		Target:         append(json.RawMessage(nil), target...),
+		Rationale:      rationale,
+		Revision:       1,
+		Status:         ActionStatusProposed,
+		Automatic:      provider.Automatic(secret),
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	if rec.Automatic {
+		rec.Status = ActionStatusReady
+	}
+	s.state.ExternalActions = append(s.state.ExternalActions, rec)
+	if err := s.save(); err != nil {
+		s.state.ExternalActions = s.state.ExternalActions[:len(s.state.ExternalActions)-1]
+		return ExternalActionRec{}, false, fmt.Errorf("could not persist %s proposal", kind)
+	}
+	return rec, true, nil
+}
+
+// ApproveExternalAction records a human approval. An inline provider executes
+// within the request; a tracked provider is only queued, because the operation
+// outlives an HTTP request.
+func (s *Store) ApproveExternalAction(ctx context.Context, client *http.Client, id string, revision int) (ExternalActionRec, error) {
+	rec, ok := s.ExternalAction(id)
+	if !ok {
+		return ExternalActionRec{}, fmt.Errorf("request not found")
+	}
+	provider, ok := lookupActionProvider(rec.Provider, rec.Action)
+	if !ok {
+		return rec, fmt.Errorf("unknown external action")
+	}
+	if provider.Inline() {
+		return s.ExecuteExternalAction(ctx, client, id, revision, true)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := s.actionIndexLocked(id)
+	if idx < 0 {
+		return ExternalActionRec{}, fmt.Errorf("request not found")
+	}
+	rec = s.state.ExternalActions[idx]
+	if rec.Revision != revision {
+		return rec, fmt.Errorf("request revision changed; reopen the card")
+	}
+	if !(rec.Status == ActionStatusProposed || rec.Status == ActionStatusFailed && rec.Retryable) {
+		return rec, fmt.Errorf("request cannot be approved in its current state")
+	}
+	rec.Approved = true
+	rec.Status = ActionStatusApproved
+	rec.Error = ""
+	rec.Retryable = false
+	rec.Revision++
+	rec.UpdatedAt = time.Now().UTC()
+	previous := s.state.ExternalActions[idx]
+	s.state.ExternalActions[idx] = rec
+	if err := s.save(); err != nil {
+		s.state.ExternalActions[idx] = previous
+		return previous, fmt.Errorf("could not persist approval")
+	}
+	return rec, nil
+}
+
+func (s *Store) RejectExternalAction(id string, revision int) (ExternalActionRec, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := s.actionIndexLocked(id)
+	if idx < 0 {
+		return ExternalActionRec{}, fmt.Errorf("request not found")
+	}
+	rec := s.state.ExternalActions[idx]
+	if rec.Revision != revision || rec.Status != ActionStatusProposed {
+		return rec, fmt.Errorf("request is no longer undecided; reopen the card")
+	}
+	previous := rec
+	rec.Status = ActionStatusRejected
+	rec.Revision++
+	rec.UpdatedAt = time.Now().UTC()
+	s.state.ExternalActions[idx] = rec
+	if err := s.save(); err != nil {
+		s.state.ExternalActions[idx] = previous
+		return previous, err
+	}
+	return rec, nil
+}
+
+// ExecuteExternalAction runs one approved or automatic action. Revalidation and
+// the provider call happen outside the store lock; the record is marked in
+// progress and persisted before the side effect, so a restart is recoverable.
+func (s *Store) ExecuteExternalAction(ctx context.Context, client *http.Client, id string, revision int, human bool) (ExternalActionRec, error) {
+	rec, provider, secret, err := s.prepareExecution(id, revision, human)
+	if err != nil {
+		return rec, err
+	}
+	if err := provider.Revalidate(secret, rec, human); err != nil {
+		return rec, err
+	}
+	rec, err = s.markInProgress(id, revision, human)
+	if err != nil {
+		return rec, err
+	}
+	result, execErr := provider.Execute(ctx, client, secret, rec, func(secretID string) (string, bool) {
+		return s.ResolveSecretValue(secretID, rec.Slug)
+	})
+	return s.persistOutcome(id, rec, result, execErr)
+}
+
+// SubmitExternalAction starts a tracked operation and persists its handle. It
+// is the executor's first step; a restart after this point resumes polling
+// instead of declaring the outcome unknown.
+func (s *Store) SubmitExternalAction(ctx context.Context, client *http.Client, id string) (ExternalActionRec, error) {
+	cur, ok := s.ExternalAction(id)
+	if !ok {
+		return ExternalActionRec{}, fmt.Errorf("request not found")
+	}
+	rec, provider, secret, err := s.prepareExecution(id, cur.Revision, false)
+	if err != nil {
+		return rec, err
+	}
+	async, ok := provider.(AsyncActionProvider)
+	if !ok {
+		return rec, fmt.Errorf("action is not submitted asynchronously")
+	}
+	if err := provider.Revalidate(secret, rec, false); err != nil {
+		return rec, err
+	}
+	// One in-flight operation per connection: a second deployment on the same
+	// instance waits for the first to finish.
+	if s.connectionBusy(rec.ConnectionID, provider.InProgressStatus(), rec.ID) {
+		return rec, fmt.Errorf("another action on this connection is in progress")
+	}
+	rec, err = s.markInProgress(id, cur.Revision, false)
+	if err != nil {
+		return rec, err
+	}
+	handle, err := async.Submit(ctx, client, secret, rec)
+	if err != nil {
+		return s.persistOutcome(id, rec, nil, err)
+	}
+	rec.Result = handle
+	rec.UpdatedAt = time.Now().UTC()
+	return s.persistHandle(id, rec)
+}
+
+// PollExternalAction advances one tracked operation. The boolean reports
+// whether the record reached a terminal state; a transient read error returns
+// (running, false, err) and leaves the record for the next tick.
+func (s *Store) PollExternalAction(ctx context.Context, client *http.Client, id string) (ExternalActionRec, bool, error) {
+	s.mu.RLock()
+	idx := s.actionIndexLocked(id)
+	if idx < 0 {
+		s.mu.RUnlock()
+		return ExternalActionRec{}, true, fmt.Errorf("request not found")
+	}
+	rec := s.state.ExternalActions[idx]
+	provider, ok := lookupActionProvider(rec.Provider, rec.Action)
+	secret, _ := s.secretByIDLocked(rec.ConnectionID)
+	s.mu.RUnlock()
+	if !ok {
+		return rec, true, fmt.Errorf("unknown external action")
+	}
+	async, ok := provider.(AsyncActionProvider)
+	if !ok {
+		return rec, true, fmt.Errorf("action is not polled")
+	}
+	if rec.Status != provider.InProgressStatus() || len(rec.Result) == 0 {
+		return rec, true, nil
+	}
+	// A connection can be deleted or repointed while the operation runs. The
+	// provider's Revalidate tolerates a missing secret, which Poll does not (it
+	// dereferences the connection config), and a vanished connection makes the
+	// outcome unknowable, so stop polling and record that instead of crashing.
+	if err := provider.Revalidate(secret, rec, false); err != nil {
+		saved, perr := s.persistOutcome(id, rec, nil, &ActionError{Ambiguous: true, Err: fmt.Errorf("the connection changed while the action was running: %w", err)})
+		return saved, true, perr
+	}
+	state, err := async.Poll(ctx, client, secret, rec, rec.Result)
+	if err != nil {
+		return rec, false, err
+	}
+	if state.Running {
+		rec.UpdatedAt = time.Now().UTC()
+		saved, _ := s.persistHandle(id, rec)
+		return saved, false, nil
+	}
+	if state.Failed {
+		saved, perr := s.persistOutcome(id, rec, nil, &ActionError{Retryable: false, Err: fmt.Errorf("%s", state.Detail)})
+		return saved, true, perr
+	}
+	saved, perr := s.persistOutcome(id, rec, rec.Result, nil)
+	return saved, true, perr
+}
+
+func (s *Store) persistHandle(id string, rec ExternalActionRec) (ExternalActionRec, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := s.actionIndexLocked(id)
+	if idx < 0 {
+		return rec, fmt.Errorf("request disappeared before its handle was stored")
+	}
+	previous := s.state.ExternalActions[idx]
+	s.state.ExternalActions[idx] = rec
+	if err := s.save(); err != nil {
+		s.state.ExternalActions[idx] = previous
+		return previous, fmt.Errorf("could not persist the submitted handle; inspect the provider before retrying")
+	}
+	return rec, nil
+}
+
+// connectionBusy reports whether another action on the same connection is in
+// progress. It is the per-target serialization the executor relies on.
+func (s *Store) connectionBusy(connectionID, inProgress, exceptID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, r := range s.state.ExternalActions {
+		if r.ID != exceptID && r.ConnectionID == connectionID && r.Status == inProgress {
+			return true
+		}
+	}
+	return false
+}
+
+// AdvanceExternalAction takes one step for a tracked action: submit if it is
+// approved, poll if it has been submitted. It is a no-op for any other state,
+// so the executor can call it for every record without branching.
+func (s *Store) AdvanceExternalAction(ctx context.Context, client *http.Client, id string) (bool, error) {
+	rec, ok := s.ExternalAction(id)
+	if !ok {
+		return true, fmt.Errorf("request not found")
+	}
+	provider, ok := lookupActionProvider(rec.Provider, rec.Action)
+	if !ok {
+		return true, fmt.Errorf("unknown external action")
+	}
+	if _, async := provider.(AsyncActionProvider); !async {
+		return true, nil
+	}
+	switch {
+	case rec.Status == ActionStatusApproved:
+		_, err := s.SubmitExternalAction(ctx, client, id)
+		return false, err
+	case rec.Status == provider.InProgressStatus() && len(rec.Result) > 0:
+		_, done, err := s.PollExternalAction(ctx, client, id)
+		return done, err
+	default:
+		return true, nil
+	}
+}
+
+// GatewayID is the gateway's stable identity, used to pin execution to the
+// gateway that holds a connection.
+func (s *Store) GatewayID() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.state.GatewayID
+}
+
+// ResolveSecretValue returns the plaintext of a local credential by id for a
+// provider that must inject it into a request (an environment variable value).
+// The credential must still be in the scope of the worker the action runs for:
+// a proposal pins the reference at submission, and a scope change before
+// approval must revoke the gateway's willingness to inject it. It is
+// gateway-only: the value never reaches a worker or a proposal card.
+func (s *Store) ResolveSecretValue(id, slug string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.secretByIDLocked(id)
+	if !ok || rec.Value == "" || !s.secretAssignedLocked(rec, slug) {
+		return "", false
+	}
+	return rec.Value, true
+}
+
+func (s *Store) secretByIDLocked(id string) (SecretRec, bool) {
+	for _, r := range s.state.Secrets {
+		if r.ID == id {
+			return r, true
+		}
+	}
+	return SecretRec{}, false
+}
+
+// prepareExecution does the lock-guarded checks and returns a snapshot. It
+// performs no provider I/O.
+func (s *Store) prepareExecution(id string, revision int, human bool) (ExternalActionRec, ActionProvider, SecretRec, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	idx := s.actionIndexLocked(id)
+	if idx < 0 {
+		return ExternalActionRec{}, nil, SecretRec{}, fmt.Errorf("request not found")
+	}
+	rec := s.state.ExternalActions[idx]
+	provider, ok := lookupActionProvider(rec.Provider, rec.Action)
+	if !ok {
+		return rec, nil, SecretRec{}, fmt.Errorf("unknown external action")
+	}
+	if rec.Revision != revision {
+		return rec, provider, SecretRec{}, fmt.Errorf("request revision changed; reopen the card")
+	}
+	if rec.Status == provider.SuccessStatus() {
+		return rec, provider, SecretRec{}, nil
+	}
+	allowed := (human && (rec.Status == ActionStatusProposed || rec.Status == ActionStatusFailed && rec.Retryable)) ||
+		rec.Status == ActionStatusApproved ||
+		(!human && rec.Automatic && rec.Status == ActionStatusReady)
+	if !allowed {
+		return rec, provider, SecretRec{}, fmt.Errorf("request cannot execute in its current state")
+	}
+	var secret SecretRec
+	for _, sr := range s.state.Secrets {
+		if sr.ID == rec.ConnectionID {
+			secret = sr
+			break
+		}
+	}
+	valid := secret.ID != "" && secret.Kind == provider.ConnectionKind() && s.secretAssignedLocked(secret, rec.Slug)
+	for _, w := range s.state.Workers {
+		if w.Name == rec.Worker && w.InternetDisabled {
+			valid = false
+		}
+	}
+	if !valid {
+		return rec, provider, SecretRec{}, fmt.Errorf("connection or worker access changed; the action was not attempted")
+	}
+	return rec, provider, secret, nil
+}
+
+// markInProgress durably records the execution start. It re-checks the revision
+// because prepareExecution ran outside the write lock.
+func (s *Store) markInProgress(id string, revision int, human bool) (ExternalActionRec, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := s.actionIndexLocked(id)
+	if idx < 0 {
+		return ExternalActionRec{}, fmt.Errorf("request not found")
+	}
+	rec := s.state.ExternalActions[idx]
+	provider, ok := lookupActionProvider(rec.Provider, rec.Action)
+	if !ok {
+		return rec, fmt.Errorf("unknown external action")
+	}
+	if rec.Revision != revision {
+		return rec, fmt.Errorf("request revision changed; reopen the card")
+	}
+	if rec.Status == provider.SuccessStatus() {
+		return rec, nil
+	}
+	previous := rec
+	rec.Approved = human || rec.Approved
+	rec.Status = provider.InProgressStatus()
+	rec.Error = ""
+	rec.Retryable = false
+	rec.Revision++
+	rec.UpdatedAt = time.Now().UTC()
+	rec.StartedAt = rec.UpdatedAt
+	s.state.ExternalActions[idx] = rec
+	if err := s.save(); err != nil {
+		s.state.ExternalActions[idx] = previous
+		return previous, fmt.Errorf("could not persist execution; the action was not attempted")
+	}
+	return rec, nil
+}
+
+func (s *Store) persistOutcome(id string, rec ExternalActionRec, result json.RawMessage, execErr error) (ExternalActionRec, error) {
+	provider, _ := lookupActionProvider(rec.Provider, rec.Action)
+	rec.Result = nil
+	if execErr == nil {
+		rec.Status = provider.SuccessStatus()
+		rec.Result = result
+	} else {
+		rec.Status = ActionStatusFailed
+		rec.Error = execErr.Error()
+		var ae *ActionError
+		switch {
+		case errors.As(execErr, &ae):
+			rec.Retryable = ae.Retryable
+			if ae.Ambiguous {
+				rec.Status = ActionStatusUnknown
+			}
+		case errors.Is(execErr, context.DeadlineExceeded), errors.Is(execErr, context.Canceled):
+			// The request was cut off, not rejected. It may have been applied.
+			rec.Status = ActionStatusUnknown
+			rec.Error = "the request did not complete; the provider may have applied it"
+		}
+	}
+	rec.Revision++
+	rec.UpdatedAt = time.Now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := s.actionIndexLocked(id)
+	if idx < 0 {
+		return rec, fmt.Errorf("request disappeared before its outcome was stored")
+	}
+	previous := s.state.ExternalActions[idx]
+	s.state.ExternalActions[idx] = rec
+	if err := s.save(); err != nil {
+		s.state.ExternalActions[idx] = previous
+		return previous, fmt.Errorf("could not persist the outcome; inspect the provider before taking further action")
+	}
+	kind, text := ActivityKindMilestone, "External action succeeded"
+	if execErr != nil {
+		kind, text = ActivityKindNote, "External action failed; inspect the request result"
+	}
+	if s.activitiesDB != nil {
+		_, _ = s.InsertActivity(Activity{Worker: rec.Worker, Slug: rec.Slug, Kind: kind, Text: text})
+	}
+	return rec, nil
+}
+
+func (s *Store) actionIndexLocked(id string) int {
+	for i, r := range s.state.ExternalActions {
+		if r.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// ExpireExternalActions marks an in-progress operation whose provider-declared
+// bound has passed as unknown. It is not a failure: the provider may still be
+// running, so the record stops being polled and says so instead.
+func (s *Store) ExpireExternalActions(now time.Time) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	expired := 0
+	for i, rec := range s.state.ExternalActions {
+		provider, ok := lookupActionProvider(rec.Provider, rec.Action)
+		if !ok || rec.Status != provider.InProgressStatus() {
+			continue
+		}
+		max := provider.MaxDuration()
+		if max <= 0 || rec.StartedAt.IsZero() || now.Sub(rec.StartedAt) < max {
+			continue
+		}
+		rec.Status = ActionStatusUnknown
+		rec.Error = fmt.Sprintf("no terminal status within %s; inspect the provider before retrying", max)
+		rec.Retryable = false
+		rec.Revision++
+		rec.UpdatedAt = now
+		s.state.ExternalActions[i] = rec
+		expired++
+	}
+	if expired == 0 {
+		return 0, nil
+	}
+	if err := s.save(); err != nil {
+		return 0, err
+	}
+	return expired, nil
+}
+
+// recoverExternalActions never replays a mutation after a restart. A provider
+// that can identify its in-flight operation resumes it in a later slice; until
+// then any in-progress record becomes unknown.
+func (s *Store) recoverExternalActions() error {
+	changed := false
+	for i, rec := range s.state.ExternalActions {
+		provider, ok := lookupActionProvider(rec.Provider, rec.Action)
+		if !ok || rec.Status != provider.InProgressStatus() {
+			continue
+		}
+		// A submitted operation carries a handle the executor can poll, so a
+		// restart resumes it instead of declaring the outcome unknown.
+		if _, async := provider.(AsyncActionProvider); async && len(rec.Result) > 0 {
+			continue
+		}
+		rec.Status = ActionStatusUnknown
+		rec.Error = "Gateway restarted during execution. Inspect the provider; this request will not be retried."
+		rec.Retryable = false
+		rec.Revision++
+		s.state.ExternalActions[i] = rec
+		changed = true
+	}
+	if changed {
+		return s.save()
+	}
+	return nil
+}

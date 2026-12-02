@@ -195,6 +195,18 @@ func applyMigrations(st *State) bool {
 		st.Version = 14
 		changed = true
 	}
+	// v14→v15: repo creation moved onto the shared ExternalActionRec frame.
+	// Convert legacy rows in place; the Git routes still project them back.
+	if st.Version < 15 {
+		for _, legacy := range st.RepoCreations {
+			if action, ok := legacy.toExternalAction(); ok {
+				st.ExternalActions = append(st.ExternalActions, action)
+			}
+		}
+		st.RepoCreations = nil
+		st.Version = 15
+		changed = true
+	}
 	return changed
 }
 

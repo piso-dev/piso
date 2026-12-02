@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"piso/gateway/internal/coolify"
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/store"
 	tc "piso/internal/technocore"
@@ -423,8 +424,8 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 	if v, ok := obj.Metadata["scopeVersion"].(int); ok {
 		scopeVersion = v
 	}
-	if kind == gitaccess.Kind {
-		// Sealed Git bundles carry their own worker scope and version, so the
+	if kind == gitaccess.Kind || kind == coolify.Kind {
+		// Sealed bundles carry their own worker scope and version, so the
 		// envelope metadata cannot make them ambiguous.
 		scopeVersion = 1
 	}
@@ -446,6 +447,18 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 		}
 		gitConfig, gitWorkers, plain = &bundle.Config, bundle.Workers, bundle.Token
 		_, hosts, _ = bundle.Config.Normalize()
+	}
+	var coolifyConfig *coolify.Config
+	var coolifyWorkers []string
+	if kind == coolify.Kind && obj.Status != statusRevoked {
+		bundle, err := coolify.Decode(plain)
+		if err != nil {
+			return appliedEnvelope{}, err
+		}
+		coolifyConfig, coolifyWorkers, plain = &bundle.Config, bundle.Workers, bundle.Token
+		if hosts == nil || len(hosts) == 0 {
+			hosts = []string{bundle.Config.AllowedHost()}
+		}
 	}
 	local, found := matchLocalSecret(st, obj.ResourceID, secretID, placeholder, plain)
 	if found {
@@ -516,6 +529,10 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 			local.Git = gitConfig
 			local.Workers = gitWorkers
 		}
+		if kind == coolify.Kind {
+			local.Coolify = coolifyConfig
+			local.Workers = coolifyWorkers
+		}
 		if len(hosts) > 0 || len(local.AllowedHosts) == 0 {
 			// An envelope with no host list must not erase a binding this
 			// gateway already knows: destination binding is now mandatory, and
@@ -539,7 +556,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 			// A present workers key is authoritative for non-Git secrets: it
 			// sets or clears scope. For Git bundles the sealed config wins, so
 			// metadata is only adopted when the sealed side carries none.
-			if kind != gitaccess.Kind || len(local.Workers) == 0 {
+			if (kind != gitaccess.Kind && kind != coolify.Kind) || len(local.Workers) == 0 {
 				local.Workers = scopeWorkers
 			}
 		}
@@ -581,6 +598,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 		ScopeVersion: scopeVersion, ScopeUnresolved: scopeVersion != 1,
 		ID:          secretID,
 		Git:         gitConfig,
+		Coolify:     coolifyConfig,
 		Workers:     gitWorkers,
 		Name:        obj.Name,
 		Kind:        kind,
@@ -597,10 +615,13 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 		PublishedHash:   hash,
 		ContentVersion:  obj.ContentVersion,
 	}
-	if scopePresent && (kind != gitaccess.Kind || len(gitWorkers) == 0) {
-		// Metadata scope for ordinary secrets; fallback for Git bundles whose
-		// sealed config predates worker scoping.
+	if scopePresent && (kind != gitaccess.Kind && kind != coolify.Kind || len(gitWorkers) == 0 && len(coolifyWorkers) == 0) {
+		// Metadata scope for ordinary secrets; fallback for sealed bundles
+		// whose config predates worker scoping.
 		rec.Workers = scopeWorkers
+	}
+	if kind == coolify.Kind && len(coolifyWorkers) > 0 {
+		rec.Workers = coolifyWorkers
 	}
 	rec.PublishedScopeRev = store.SecretScopeRevision(rec)
 	if obj.Status == statusRevoked {

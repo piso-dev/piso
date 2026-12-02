@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"piso/gateway/internal/coolify"
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/store"
 	tc "piso/internal/technocore"
@@ -241,6 +242,12 @@ func sharePlaintext(st *store.Store, rec store.SecretRec) (string, bool) {
 			return "", false
 		}
 		plain, err := gitaccess.Encode(*rec.Git, rec.Value, rec.Workers)
+		return plain, err == nil
+	case coolify.Kind:
+		if rec.Coolify == nil || rec.Value == "" {
+			return "", false
+		}
+		plain, err := coolify.Encode(*rec.Coolify, rec.Value, rec.Workers)
 		return plain, err == nil
 	}
 	return rec.Value, rec.Value != ""
