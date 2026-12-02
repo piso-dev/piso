@@ -93,10 +93,22 @@ const (
 // caller's resolved identities (Access). It never touches the store, so it is
 // safe under the store lock. The result is secretRankInvisible when the secret
 // is not visible to the caller.
+//
+// This is the substitution and env path, so a record that carries no
+// worker-facing material (an env key and a placeholder) is not a secret a
+// worker can hold.
 func secretWorkerRank(rec SecretRec, acc Access) int {
 	if rec.ScopeUnresolved || rec.GatewayOnly || rec.Revoked || rec.EnvKey == "" || rec.Placeholder == "" {
 		return secretRankInvisible
 	}
+	return secretScopeRank(rec, acc)
+}
+
+// secretScopeRank resolves only worker, group, and global scope. The assigned
+// path uses it because a gateway-only credential carries no worker-facing
+// material, yet a tool acting for a worker still has to know whether that
+// worker may use the connection.
+func secretScopeRank(rec SecretRec, acc Access) int {
 	rank := secretRankInvisible
 	if rec.GroupID != "" && slices.Contains(acc.Groups, rec.GroupID) {
 		rank = secretRankGroup
@@ -140,6 +152,19 @@ func secretMatchesWorker(rec SecretRec, slug string, refs []model.WorkerRef, gro
 		acc.Groups = []string{groupID}
 	}
 	return secretWorkerRank(rec, acc) != secretRankInvisible
+}
+
+// secretAssignedMatchesWorker is secretMatchesWorker without the env-material
+// gate, for a secret a gateway tool uses on a worker's behalf.
+func secretAssignedMatchesWorker(rec SecretRec, slug string, refs []model.WorkerRef, groupID string) bool {
+	if rec.ScopeUnresolved || rec.Revoked {
+		return false
+	}
+	acc := Access{Workers: []string{slug}, Refs: refs}
+	if groupID != "" {
+		acc.Groups = []string{groupID}
+	}
+	return secretScopeRank(rec, acc) != secretRankInvisible
 }
 
 // RenderPlaceholdersEnvForWorker writes KEY=piso_… lines visible to slug.

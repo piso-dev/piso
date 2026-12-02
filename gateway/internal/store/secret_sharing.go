@@ -208,6 +208,25 @@ func (s *Store) SecretVisibleOnGateway(rec SecretRec) bool {
 	}
 	return false
 }
+
+// SecretAssignedToWorker reports whether a worker is in the secret's scope,
+// ignoring GatewayOnly and the worker-facing env material. A gateway-only
+// credential is never substituted into worker traffic and renders no
+// placeholder, but a gateway tool acting for an assigned worker still needs to
+// know whether that worker may use the connection. Scope semantics are
+// otherwise identical to SecretVisibleToWorker.
+func (s *Store) SecretAssignedToWorker(rec SecretRec, slug string) bool {
+	if rec.ScopeUnresolved || rec.Revoked {
+		return false
+	}
+	if s == nil {
+		return secretAssignedMatchesWorker(rec, slug, nil, "")
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return secretScopeRank(rec, s.accessLocked(slug)) != secretRankInvisible
+}
+
 func (s *Store) DisplaySecretWorkers(workers []string) []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

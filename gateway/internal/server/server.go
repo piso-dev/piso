@@ -208,6 +208,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	})
 	s.registerTechnocore(mux)
 	s.registerGit(mux)
+	s.registerCoolify(mux)
 	s.registerRepoCreation(mux)
 	s.registerAIBoost(mux)
 	s.registerTelegram(mux)
