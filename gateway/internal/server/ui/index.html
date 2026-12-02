@@ -2754,9 +2754,13 @@
          for a login. */
       .profile-menu { position: fixed; right: 14px; bottom: 12px; z-index: 9999; }
       .profile-trigger { width: 38px; height: 38px; border-radius: 50%;
-        border: 1px solid #2c3742; background: #11161dcc; color: #e6edf3;
+        display: flex; align-items: center; justify-content: center;
+        padding: 0; border: 1px solid #2c3742; background: #11161dcc; color: #e6edf3;
         font-size: 16px; line-height: 1; cursor: pointer; opacity: .78;
         transition: opacity .15s; }
+      /* The add/remove row sits directly under the section intro, so it needs
+         its own breathing room before the explanatory note. */
+      .security-actions { margin: 2px 0 20px; }
       .profile-trigger:hover, .profile-trigger[aria-expanded="true"] { opacity: 1; }
       .profile-popover { position: absolute; right: 0; bottom: 46px; min-width: 200px;
         padding: 6px; border-radius: 10px; border: 1px solid #2c3742;
@@ -5980,14 +5984,32 @@ function gitShowCapabilities(id) {
         if (!r.ok) throw new Error('Request failed (' + r.status + ')');
         return r.json();
       }
+      // A passkey is bound to one origin (the relying party), which the gateway
+      // pins to its dashboard hostname. If the page is open on any other name —
+      // an IP, a piso.local route, the apex — the browser will probe the real RP
+      // origin for a related-origin document and refuse the ceremony. Say so
+      // before the browser throws something opaque.
+      function passkeyOriginError() {
+        const host = data.security && data.security.host;
+        if (host && location.hostname.toLowerCase() !== String(host).toLowerCase()) {
+          return 'Passkeys are bound to ' + host + ', but this page is on ' + location.hostname +
+            '. Open https://' + host + ' to use or add a passkey (or use your nostr key here).';
+        }
+        return '';
+      }
       async function stepUpPasskey() {
+        const originError = passkeyOriginError();
+        if (originError) throw new Error(originError);
         const opts = await api('auth/stepup/passkey/begin', 'POST', {});
         const pk = opts.publicKey || opts;
         pk.challenge = ub64u(pk.challenge);
         (pk.allowCredentials || []).forEach((c) => { c.id = ub64u(c.id); });
         let cred;
         try { cred = await navigator.credentials.get({ publicKey: pk }); }
-        catch (e) { throw new Error('Passkey check was cancelled or failed.'); }
+        catch (e) {
+          if (e && e.name === 'SecurityError') throw new Error(passkeyOriginError() || 'The browser refused this passkey for this origin.');
+          throw new Error('Passkey check was cancelled or failed.');
+        }
         await api('auth/stepup/passkey/finish', 'POST', {
           id: cred.id, rawId: b64u(cred.rawId), type: cred.type,
           response: {
@@ -6024,6 +6046,8 @@ function gitShowCapabilities(id) {
         throw new Error('No credential is registered to verify with.');
       }
       async function addPasskey() {
+        const originError = passkeyOriginError();
+        if (originError) throw new Error(originError);
         await ensureStepUp();
         notify('Waiting for your authenticator…');
         const opts = await api('auth/passkey/add/begin', 'POST', {});
@@ -6033,7 +6057,10 @@ function gitShowCapabilities(id) {
         (pk.excludeCredentials || []).forEach((c) => { c.id = ub64u(c.id); });
         let cred;
         try { cred = await navigator.credentials.create({ publicKey: pk }); }
-        catch (e) { throw new Error('Passkey registration was cancelled or failed.'); }
+        catch (e) {
+          if (e && e.name === 'SecurityError') throw new Error(passkeyOriginError() || 'The browser refused this passkey for this origin.');
+          throw new Error('Passkey registration was cancelled or failed.');
+        }
         await api('auth/passkey/add/finish', 'POST', {
           id: cred.id, rawId: b64u(cred.rawId), type: cred.type,
           response: {
@@ -6103,7 +6130,7 @@ function gitShowCapabilities(id) {
             <div class="git-record-tools"><div class="actions">${button('Remove', 'credential-remove', c.id, 'quiet danger')}</div></div>
           </section>`;
         }).join('');
-        const actions = `<div class="actions">${button('Add a passkey', 'passkey-add', '', 'primary')}${button('Add a nostr key', 'nostr-add')}${button('Sign out everywhere', 'logout-all', '', 'quiet danger')}</div>`;
+        const actions = `<div class="actions security-actions">${button('Add a passkey', 'passkey-add', '', 'primary')}${button('Add a nostr key', 'nostr-add')}${button('Sign out everywhere', 'logout-all', '', 'quiet danger')}</div>`;
         const note = sec.required
           ? '<p class="muted">Adding or removing a credential asks you to sign in again with one you already have. A stolen session cannot add its own.</p>'
           : '<p class="notice" role="status">This gateway does not require a dashboard login, so there is no session to manage credentials with. Passkeys need a public HTTPS hostname — run <code>piso gateway auth enroll --host …</code> on the gateway host.</p>';
