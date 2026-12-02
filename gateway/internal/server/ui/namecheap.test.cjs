@@ -35,13 +35,27 @@ function harness(t) {
   slice('function empty(', 'function record('),
   slice('function replaceContent(', 'function count('),
   slice('const gitCapabilities =', '      const intros = {'),
+  slice('function domainRegistrationCard(', '      const domainDecisionBusy'),
  ].join('\n'), ctx);
- const run = (s) => vm.runInContext(s, ctx);
- const field = (name, value) => {
+ const run = (s) => vm.runInContext(s, ctx); const field = (name, value) => {
   const el = dom.window.document.querySelector(`[data-namecheap-field="${name}"]`);
   assert.ok(el, `field ${name} rendered`);
   if (el.type === 'checkbox') el.checked = value; else el.value = value;
   el.dispatchEvent(new dom.window.Event('input', {bubbles: true}));
+  el.dispatchEvent(new dom.window.Event('change', {bubbles: true}));
+ };
+ // The registrant profile is captured by a separate attribute, because it is
+ // saved on the connection rather than sent to the proposal.
+ const regField = (name, value) => {
+  const el = dom.window.document.querySelector(`[data-namecheap-registrant="${name}"]`);
+  assert.ok(el, `registrant field ${name} rendered`);
+  el.value = value;
+  el.dispatchEvent(new dom.window.Event('input', {bubbles: true}));
+ };
+ const allow = (key, value) => {
+  const el = dom.window.document.querySelector(`[data-namecheap-allow="${key}"]`);
+  assert.ok(el, `operation ${key} rendered`);
+  el.checked = value;
   el.dispatchEvent(new dom.window.Event('change', {bubbles: true}));
  };
  const fillCredential = (extra = {}) => {
@@ -51,13 +65,16 @@ function harness(t) {
   field('clientIP', IP);
   for (const [k, v] of Object.entries(extra)) field(k, v);
  };
- return {dom, run, field, fillCredential, calls, sandbox};
+ return {dom, run, field, regField, allow, fillCredential, calls, sandbox};
 }
 test('Namecheap wizard traverses all panels, preserves the draft and saves', async (t) => {
  const h = harness(t);
  h.run('namecheapStart()');
  h.fillCredential();
  h.field('workers', 'alpha, beta');
+ // The grant is on the credential step, so it is checked here and must
+ // survive the walk to the last step.
+ h.allow('dnsWrite', true);
  const key = h.dom.window.document.querySelector('[data-namecheap-field="apiKey"]');
  h.run('renderNamecheap("")');
  assert.equal(h.dom.window.document.querySelector('[data-namecheap-field="apiKey"]'), key, 'a redraw keeps the unsaved key');
@@ -65,6 +82,8 @@ test('Namecheap wizard traverses all panels, preserves the draft and saves', asy
  assert.equal(h.dom.window.document.querySelector('#namecheap-step-title').textContent, 'Destination');
  h.field('confirmHost', true);
  h.run('namecheapGo(2)');
+ assert.equal(h.dom.window.document.querySelector('#namecheap-step-title').textContent, 'Registrant');
+ h.run('namecheapGo(3)');
  assert.equal(h.dom.window.document.querySelector('#namecheap-step-title').textContent, 'Capability hints');
  const hint = h.dom.window.document.querySelector('[data-namecheap-hint="dnsWrite"]');
  hint.value = 'denied';
@@ -77,6 +96,8 @@ test('Namecheap wizard traverses all panels, preserves the draft and saves', asy
  assert.equal(h.calls[0].body.config.apiUser, 'acct');
  assert.equal(h.calls[0].body.config.clientIP, IP);
  assert.equal(h.calls[0].body.config.hints.dnsWrite, 'denied');
+ assert.deepEqual([...h.calls[0].body.config.allow], ['read', 'dnsWrite'], 'the checked operations are the grant');
+ assert.equal(h.calls[0].body.config.registrant, undefined, 'a DNS-only connection carries no registrant profile');
  assert.deepEqual([...h.calls[0].body.workers], ['alpha', 'beta']);
  assert.equal(h.run('namecheapDraft'), null);
 });
@@ -103,6 +124,8 @@ test('Namecheap wizard validates the name, the account and the client IP', async
  assert.match(h.dom.window.document.body.textContent, /Confirm the credential destination/);
  h.field('confirmHost', true);
  h.run('namecheapGo(2)');
+ assert.equal(h.dom.window.document.querySelector('#namecheap-step-title').textContent, 'Registrant');
+ h.run('namecheapGo(3)');
  assert.equal(h.dom.window.document.querySelector('#namecheap-step-title').textContent, 'Capability hints');
 });
 test('Namecheap wizard requires a key on a new connection but not on an edit', async (t) => {
@@ -143,7 +166,7 @@ test('Namecheap rows separate metadata and actions and open capability hints in 
  const doc = h.dom.window.document;
  assert.equal(doc.querySelector('.git-record-head h3').textContent, 'Production');
  assert.equal(doc.querySelector('.git-record-head').textContent.includes('Gateway only'), true);
- assert.deepEqual([...doc.querySelectorAll('.git-record-meta dt')].map((el) => el.textContent), ['API user', 'Client IP', 'Worker scope']);
+ assert.deepEqual([...doc.querySelectorAll('.git-record-meta dt')].map((el) => el.textContent), ['API user', 'Client IP', 'Operations', 'Worker scope']);
  assert.equal(doc.querySelectorAll('.git-record-workers span').length, 1);
  assert.equal(doc.querySelector('[data-action="namecheap-probe"]').textContent, 'Test connection');
  assert.equal(doc.querySelector('[data-action="namecheap-capabilities"]').getAttribute('aria-haspopup'), 'dialog');
@@ -182,6 +205,52 @@ test('dashboard scripts parse and expose the Namecheap tab', () => {
  assert.match(html, /parts\[1\] === "namecheap"[\s\S]*?namecheapDraft = null/);
  assert.match(html, /\[\"namecheap\", \"Namecheap\",/);
  assert.match(html, /if \(sub === "namecheap"\) return renderNamecheap\(intro\)/);
+});
+
+test('the registrant step is gated on the buy grant and validates the profile', (t) => {
+ const h = harness(t);
+ h.run('namecheapStart()');
+ h.fillCredential();
+ h.run('namecheapGo(1)');
+ h.field('confirmHost', true);
+ h.run('namecheapGo(2)');
+ // Without the grant the step explains itself and asks for nothing.
+ assert.match(h.dom.window.document.body.textContent, /cannot buy domains/);
+ h.run('namecheapGo(0)');
+ const buy = h.dom.window.document.querySelector('[data-namecheap-allow="register"]');
+ buy.checked = true;
+ buy.dispatchEvent(new h.dom.window.Event('change', {bubbles: true}));
+ h.run('namecheapGo(2)');
+ assert.ok(h.dom.window.document.querySelector('[data-namecheap-registrant="name"]'), 'the profile is asked for once buying is granted');
+ // Advancing off the step refuses an incomplete profile before saving.
+ h.run('namecheapGo(3)');
+ assert.match(h.dom.window.document.body.textContent, /Enter the most one registration may cost/);
+ h.field('maxPriceUsd', '25');
+ h.run('namecheapGo(3)');
+ assert.match(h.dom.window.document.body.textContent, /Enter the registrant name/);
+ for (const [key, value] of Object.entries({name:'Ada Lovelace', address1:'1 Analytical Way', city:'Austin', state:'TX', postalCode:'78701', country:'USA', phone:'555 555 5555', email:'ada@example.com'})) h.regField(key, value);
+ h.run('namecheapGo(3)');
+ assert.match(h.dom.window.document.body.textContent, /two-letter ISO code/);
+ h.regField('country', 'US');
+ h.run('namecheapGo(3)');
+ assert.match(h.dom.window.document.body.textContent, /Namecheap\u2019s format/);
+ h.regField('phone', '+1.5555555555');
+ h.run('namecheapGo(3)');
+ assert.equal(h.dom.window.document.querySelector('#namecheap-step-title').textContent, 'Capability hints');
+});
+test('a registration proposal card shows the pinned price and never the registrant', (t) => {
+ const h = harness(t);
+ const card = h.run('domainRegistrationCard({id:"dr-1", domain:"newdomain.com", slug:"demo", status:"proposed", revision:1, years:2, priceAmount:"10.87", priceCurrency:"USD", nameservers:["kate.ns.cloudflare.com"], rationale:"Sell widgets"})');
+ assert.match(card, /Register newdomain\.com/);
+ assert.match(card, /2 years/);
+ assert.match(card, /10\.87 USD/);
+ assert.match(card, /billable and cannot be undone/);
+ assert.match(card, /kate\.ns\.cloudflare\.com/);
+ assert.match(card, /domain-approve/);
+ assert.doesNotMatch(card, /address|phone|email/i, 'personal details never reach a card');
+ const registered = h.run('domainRegistrationCard({id:"dr-1", domain:"newdomain.com", slug:"demo", status:"registered", revision:2, years:1, priceAmount:"10.87"})');
+ assert.match(registered, /ICANN emails the registrant a verification link/);
+ assert.doesNotMatch(registered, /domain-approve/, 'a registered card offers no further verbs');
 });
 
 // Full-page smoke test: the real script, real markup, stubbed transport.

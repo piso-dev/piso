@@ -42,6 +42,8 @@ const (
 	ActionCreateDB   = "create_db"
 	ActionDeleteDB   = "delete_db"
 	ActionSetHosts   = "dns_set_hosts"
+
+	ActionRegisterDomain = "register_domain"
 )
 
 // ExternalActionRec is one durable proposal for a mutation against an

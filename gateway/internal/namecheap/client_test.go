@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -374,5 +375,211 @@ func TestVerifyReadsTheBalanceAndProvesTheKey(t *testing.T) {
 	}
 	if balance.Currency != "USD" || balance.Available != "12.34" || balance.Account != "12.34" {
 		t.Fatalf("balance not parsed: %+v", balance)
+	}
+}
+
+const checkReply = `<?xml version="1.0" encoding="utf-8"?>
+<ApiResponse Status="OK" xmlns="http://api.namecheap.com/xml.response">
+  <Errors />
+  <RequestedCommand>namecheap.domains.check</RequestedCommand>
+  <CommandResponse Type="namecheap.domains.check">
+    <DomainCheckResult Domain="newdomain.com" Available="true" ErrorNo="0" IsPremiumName="false" PremiumRegistrationPrice="0" />
+    <DomainCheckResult Domain="taken.com" Available="false" ErrorNo="0" Description="Domain is not available" IsPremiumName="false" PremiumRegistrationPrice="0" />
+    <DomainCheckResult Domain="premium.com" Available="true" ErrorNo="0" Description="" IsPremiumName="true" PremiumRegistrationPrice="499.00" />
+  </CommandResponse>
+</ApiResponse>`
+
+const pricingReply = `<?xml version="1.0" encoding="utf-8"?>
+<ApiResponse Status="OK" xmlns="http://api.namecheap.com/xml.response">
+  <Errors />
+  <RequestedCommand>namecheap.users.getPricing</RequestedCommand>
+  <CommandResponse Type="namecheap.users.getPricing">
+    <UserGetPricingResult xmlns="http://api.namecheap.com/xml.response">
+      <ProductType Name="DOMAIN">
+        <ProductCategory Name="REGISTER">
+          <Product Name="com">
+            <Price Duration="1" DurationType="YEAR" Price="12.98" YourPrice="10.87" Currency="USD" />
+            <Price Duration="2" DurationType="YEAR" Price="25.96" YourPrice="21.74" Currency="USD" />
+          </Product>
+        </ProductCategory>
+      </ProductType>
+    </UserGetPricingResult>
+  </CommandResponse>
+</ApiResponse>`
+
+const createReply = `<?xml version="1.0" encoding="utf-8"?>
+<ApiResponse Status="OK" xmlns="http://api.namecheap.com/xml.response">
+  <Errors />
+  <RequestedCommand>namecheap.domains.create</RequestedCommand>
+  <CommandResponse Type="namecheap.domains.create">
+    <DomainCreateResult Domain="newdomain.com" Registered="true" ChargedAmount="10.8700" DomainID="123456" OrderID="7890" TransactionID="4321" WhoisguardEnable="true" />
+  </CommandResponse>
+</ApiResponse>`
+
+func registrantProfile() Contact {
+	return Contact{
+		Name: "Ada Lovelace", Address1: "1 Analytical Way", City: "Austin",
+		State: "TX", PostalCode: "78701", Country: "us",
+		Phone: "+1.5555555555", Email: "ada@example.com",
+	}
+}
+
+func TestCheckDomainsReportsAvailability(t *testing.T) {
+	client := &http.Client{Transport: reply(200, checkReply)}
+	out, err := CheckDomains(context.Background(), client, testConfig(t), "key", []string{"newdomain.com", "taken.com", "premium.com"})
+	if err != nil {
+		t.Fatalf("CheckDomains: %v", err)
+	}
+	if len(out) != 3 {
+		t.Fatalf("want 3 results, got %d", len(out))
+	}
+	if !out[0].Available || out[0].Premium {
+		t.Fatalf("available standard name misread: %+v", out[0])
+	}
+	if out[1].Available || out[1].Description != "Domain is not available" {
+		t.Fatalf("unavailable name misread: %+v", out[1])
+	}
+	if !out[2].Premium || out[2].PremiumPrice != "499.00" {
+		t.Fatalf("premium name misread: %+v", out[2])
+	}
+}
+
+func TestCheckDomainsValidatesTheList(t *testing.T) {
+	client := &http.Client{Transport: reply(200, checkReply)}
+	if _, err := CheckDomains(context.Background(), client, testConfig(t), "key", nil); err == nil {
+		t.Fatal("an empty list must be refused before any request")
+	}
+	if _, err := CheckDomains(context.Background(), client, testConfig(t), "key", []string{"not-a-domain"}); err == nil {
+		t.Fatal("a name without a label must be refused before any request")
+	}
+}
+
+func TestRegistrationPricePrefersTheAccountPriceAndOneYear(t *testing.T) {
+	client := &http.Client{Transport: reply(200, pricingReply)}
+	price, err := RegistrationPrice(context.Background(), client, testConfig(t), "key", "com")
+	if err != nil {
+		t.Fatalf("RegistrationPrice: %v", err)
+	}
+	if price.Duration != 1 || price.DurationType != "YEAR" {
+		t.Fatalf("wrong term: %+v", price)
+	}
+	if price.Amount != "10.87" {
+		t.Fatalf("YourPrice should win over list price: %+v", price)
+	}
+	amount, err := RegistrationAmount(price)
+	if err != nil || amount != 10.87 {
+		t.Fatalf("amount: %v %v", amount, err)
+	}
+}
+
+const failureReply = `<?xml version="1.0" encoding="utf-8"?>
+<ApiResponse Status="ERROR" xmlns="http://api.namecheap.com/xml.response">
+  <Errors><Error Number="2030166">Domain is not available</Error></Errors>
+  <CommandResponse Type="namecheap.domains.create" />
+</ApiResponse>`
+
+func TestRegisterSendsFourContactsAndNameservers(t *testing.T) {
+	var got map[string][]string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(r.Body)
+		got, _ = url.ParseQuery(string(body))
+		return reply(200, createReply)(r)
+	})}
+	reg, err := Register(context.Background(), client, testConfig(t), "key", RegisterRequest{
+		Domain:      "NewDomain.com",
+		Years:       2,
+		Nameservers: []string{"kate.ns.cloudflare.com", "rob.ns.cloudflare.com"},
+		Registrant:  registrantProfile(),
+		Whoisguard:  true,
+	})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if !reg.Registered || reg.Domain != "newdomain.com" || reg.ChargedAmount != "10.8700" {
+		t.Fatalf("registration not parsed: %+v", reg)
+	}
+	if got["Years"][0] != "2" || got["DomainName"][0] != "newdomain.com" {
+		t.Fatalf("term or domain wrong: %v", got)
+	}
+	// The single legal name is split for every role Namecheap requires.
+	for _, role := range []string{"Registrant", "Admin", "Tech", "AuxBilling"} {
+		if got[role+"FirstName"][0] != "Ada" || got[role+"LastName"][0] != "Lovelace" {
+			t.Fatalf("%s name not split: %v", role, got[role+"FirstName"])
+		}
+		if got[role+"Country"][0] != "US" {
+			t.Fatalf("%s country not uppercased: %v", role, got[role+"Country"])
+		}
+	}
+	if len(got["Nameservers"]) != 2 {
+		t.Fatalf("nameservers not sent: %v", got["Nameservers"])
+	}
+	if got["AddFreeWhoisguard"][0] != "yes" || got["WGEnabled"][0] != "yes" {
+		t.Fatalf("whoisguard flags wrong: %v", got)
+	}
+}
+
+func TestRegisterRefusesAnInvalidProfileBeforeCalling(t *testing.T) {
+	calls := 0
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return reply(200, createReply)(r)
+	})}
+	bad := registrantProfile()
+	bad.Phone = "555 555 5555"
+	if _, err := Register(context.Background(), client, testConfig(t), "key", RegisterRequest{Domain: "newdomain.com", Years: 1, Registrant: bad}); err == nil {
+		t.Fatal("a phone outside Namecheap's format must be refused")
+	}
+	if _, err := Register(context.Background(), client, testConfig(t), "key", RegisterRequest{Domain: "newdomain.com", Years: 11, Registrant: registrantProfile()}); err == nil {
+		t.Fatal("a term over ten years must be refused")
+	}
+	if calls != 0 {
+		t.Fatalf("validation must not spend a request, got %d", calls)
+	}
+}
+
+func TestRegistrationErrorsAreClassified(t *testing.T) {
+	// Namecheap answering with an error is a definite refusal: nothing was
+	// charged, and repeating it would be refused identically.
+	_, err := Register(context.Background(), &http.Client{Transport: reply(200, failureReply)}, testConfig(t), "key",
+		RegisterRequest{Domain: "taken.com", Years: 1, Registrant: registrantProfile()})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || errors.Is(err, ErrUnconfirmed) {
+		t.Fatalf("an API error must stay definite: %v", err)
+	}
+	// A server error may have been applied, so it is reported as unconfirmed
+	// and must never be retried blindly.
+	_, err = Register(context.Background(), &http.Client{Transport: reply(500, "")}, testConfig(t), "key",
+		RegisterRequest{Domain: "newdomain.com", Years: 1, Registrant: registrantProfile()})
+	if !errors.Is(err, ErrUnconfirmed) {
+		t.Fatalf("a 5xx must be unconfirmed, got %v", err)
+	}
+}
+
+func TestConfigGrantsAndRegistrantValidation(t *testing.T) {
+	cfg, err := Config{ApiUser: "acct", ClientIP: "203.0.113.10", Allow: []string{"register", "register"}}.Normalize()
+	if err != nil {
+		t.Fatalf("Normalize: %v", err)
+	}
+	if len(cfg.Allow) != 1 || !cfg.Permits(OpRegister) {
+		t.Fatalf("grant not normalized: %+v", cfg.Allow)
+	}
+	// Reading is always permitted; everything else is denied by default.
+	if !cfg.Permits(OpRead) {
+		t.Fatal("read must always be permitted")
+	}
+	plain := testConfig(t)
+	if plain.Permits(OpDNSWrite) || plain.Permits(OpRegister) {
+		t.Fatal("a connection with no grants must deny writes")
+	}
+	if _, err := (Config{ApiUser: "acct", ClientIP: "203.0.113.10", Allow: []string{"purchase"}}).Normalize(); err == nil {
+		t.Fatal("an unknown operation must be refused, not ignored")
+	}
+	bad := registrantProfile()
+	bad.Country = "USA"
+	if _, err := (Config{ApiUser: "acct", ClientIP: "203.0.113.10", Registrant: &bad}).Normalize(); err == nil {
+		t.Fatal("a country that is not a two-letter code must be refused")
+	}
+	if _, err := (Config{ApiUser: "acct", ClientIP: "203.0.113.10", MaxPriceUSD: -1}).Normalize(); err == nil {
+		t.Fatal("a negative price cap must be refused")
 	}
 }

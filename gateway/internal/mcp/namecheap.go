@@ -71,6 +71,52 @@ func (h *Handler) registerNamecheap() {
 		},
 		Call: h.toolNamecheapDNSStatus,
 	})
+	h.Register(Tool{
+		Name:        "namecheap_domain_check",
+		Description: "Check whether a domain can be registered through a Namecheap connection, and what one year of it costs this account. Returns availability, whether the name is premium, the quoted price, and whether the connection is allowed to buy it (a grant plus a price limit must both be present). Read-only: nothing is reserved or charged.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"domain":       map[string]any{"type": "string", "description": "The domain to check, for example example.com"},
+				"connectionId": map[string]any{"type": "string", "description": "Optional Namecheap connection id. Required only when more than one connection is assigned."},
+			},
+			"required":             []string{"domain"},
+			"additionalProperties": false,
+		},
+		Call: h.toolNamecheapDomainCheck,
+	})
+	h.Register(Tool{
+		Name:        "namecheap_domain_propose",
+		Description: "Propose registering a new domain, for a human to approve in the dashboard. Registration is billable and cannot be undone, so it always needs an approval, the connection must grant registrations, a registrant profile must be saved on the connection (it is never sent by the worker), and the quoted price must be within the connection's price limit. Confirm availability with namecheap_domain_check first. This does not buy anything.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"domain":       map[string]any{"type": "string", "description": "The domain to register, for example example.com"},
+				"years":        map[string]any{"type": "integer", "description": "Registration term, 1 to 10 years. Defaults to 1."},
+				"nameservers":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional nameservers to set at registration, for example Cloudflare's. Omit to use Namecheap's own DNS."},
+				"whoisguard":   map[string]any{"type": "boolean", "description": "Request Namecheap's free WHOIS privacy where the extension allows it. Defaults to true."},
+				"rationale":    map[string]any{"type": "string", "description": "Why the domain is wanted, in one or two plain sentences"},
+				"requestId":    map[string]any{"type": "string", "description": "Idempotency key. Repeating it with the same payload returns the same proposal."},
+				"connectionId": map[string]any{"type": "string", "description": "Optional Namecheap connection id. Required only when more than one connection is assigned."},
+			},
+			"required":             []string{"domain", "rationale", "requestId"},
+			"additionalProperties": false,
+		},
+		Call: h.toolNamecheapDomainPropose,
+	})
+	h.Register(Tool{
+		Name:        "namecheap_domain_status",
+		Description: "Read the state of domain registrations this worker proposed: proposed, registering, registered, failed, unknown, or rejected, with the pinned price and any error. Pass id or requestId for one, or neither to list the worker's own proposals, newest first. Read-only.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":        map[string]any{"type": "string", "description": "Proposal id returned by namecheap_domain_propose"},
+				"requestId": map[string]any{"type": "string", "description": "The requestId the proposal was made with"},
+			},
+			"additionalProperties": false,
+		},
+		Call: h.toolNamecheapDomainStatus,
+	})
 }
 
 func recordSchema() map[string]any {
@@ -346,4 +392,235 @@ func (h *Handler) toolNamecheapDNSStatus(caller store.WorkerRec, args json.RawMe
 		return nil, &rpcError{Code: codeInvalidParams, Message: "no DNS change with that id belongs to this worker"}
 	}
 	return map[string]any{"changes": out}, nil
+}
+
+// NamecheapDomainCheck is the answer to "can I register this, and what will it
+// cost". It reports the connection's verdict too, so a worker can tell a human
+// exactly what is missing rather than guessing from a refused proposal.
+type NamecheapDomainCheck struct {
+	ConnectionID string           `json:"connectionId"`
+	Domain       string           `json:"domain"`
+	Available    bool             `json:"available"`
+	Premium      bool             `json:"premium,omitempty"`
+	PremiumPrice string           `json:"premiumPrice,omitempty"`
+	Price        *namecheap.Price `json:"price,omitempty"`
+	PriceAmount  float64          `json:"priceAmount,omitempty"`
+	CanRegister  bool             `json:"canRegister"`
+	MaxPrice     float64          `json:"maxPrice,omitempty"`
+	Reason       string           `json:"reason,omitempty"`
+}
+
+func (h *Handler) toolNamecheapDomainCheck(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	in, rpcErr := h.namecheapReadArgs(args)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	rec, rpcErr := h.namecheapConnectionFor(caller, in.connectionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	cfg, err := rec.Namecheap.Normalize()
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	out := NamecheapDomainCheck{ConnectionID: rec.ID, Domain: strings.ToLower(strings.TrimSpace(in.domain)), MaxPrice: cfg.MaxPriceUSD}
+	// The connection's own verdict is reported whether or not the domain is
+	// free: a missing grant or profile is the usual reason a human never sees
+	// the proposal at all.
+	switch {
+	case !cfg.Permits(namecheap.OpRegister):
+		out.Reason = "this Namecheap connection does not permit registrations"
+	case cfg.Registrant == nil:
+		out.Reason = "the Namecheap connection has no registrant profile"
+	case cfg.MaxPriceUSD <= 0:
+		out.Reason = "the Namecheap connection has no registration price limit, so registration is disabled"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), namecheap.Timeout)
+	defer cancel()
+	live, err := namecheap.CheckDomains(ctx, h.NamecheapHTTPClient, cfg, rec.Value, []string{in.domain})
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	if len(live) > 0 {
+		out.Available = live[0].Available
+		out.Premium = live[0].Premium
+		out.PremiumPrice = live[0].PremiumPrice
+		if !out.Available && out.Reason == "" {
+			out.Reason = live[0].Description
+			if strings.TrimSpace(out.Reason) == "" {
+				out.Reason = "the domain is not available"
+			}
+		}
+	}
+	if !out.Available {
+		return out, nil
+	}
+	price, err := namecheap.RegistrationPrice(ctx, h.NamecheapHTTPClient, cfg, rec.Value, tldOfDomain(in.domain))
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	out.Price = &price
+	if amount, err := namecheap.RegistrationAmount(price); err == nil {
+		out.PriceAmount = amount
+		if out.Reason == "" && cfg.MaxPriceUSD > 0 && amount > cfg.MaxPriceUSD {
+			out.Reason = "the quoted price is above this connection's limit"
+		}
+	}
+	out.CanRegister = out.Reason == ""
+	return out, nil
+}
+
+// NamecheapRegistrationProposal is the worker's view of a proposed
+// registration. It carries the pinned price, never the registrant details.
+type NamecheapRegistrationProposal struct {
+	ID            string    `json:"id"`
+	Status        string    `json:"status"`
+	Domain        string    `json:"domain"`
+	ConnectionID  string    `json:"connectionId"`
+	Years         int       `json:"years"`
+	Nameservers   []string  `json:"nameservers,omitempty"`
+	Whoisguard    bool      `json:"whoisguard"`
+	PriceAmount   string    `json:"priceAmount"`
+	Price         float64   `json:"price"`
+	PriceCurrency string    `json:"priceCurrency,omitempty"`
+	Rationale     string    `json:"rationale"`
+	Revision      int       `json:"revision"`
+	Retryable     bool      `json:"retryable,omitempty"`
+	Error         string    `json:"error,omitempty"`
+	CreatedAt     time.Time `json:"createdAt"`
+	UpdatedAt     time.Time `json:"updatedAt"`
+}
+
+func namecheapRegistrationView(r store.DomainRegistrationRec) NamecheapRegistrationProposal {
+	return NamecheapRegistrationProposal{
+		ID: r.ID, Status: r.Status, Domain: r.Domain, ConnectionID: r.ConnectionID,
+		Years: r.Years, Nameservers: r.Nameservers, Whoisguard: r.Whoisguard,
+		PriceAmount: r.PriceAmount, Price: r.Price, PriceCurrency: r.PriceCurrency,
+		Rationale: r.Rationale, Revision: r.Revision, Retryable: r.Retryable,
+		Error: r.Error, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+	}
+}
+
+func (h *Handler) toolNamecheapDomainPropose(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		Domain       string   `json:"domain"`
+		Years        int      `json:"years"`
+		Nameservers  []string `json:"nameservers"`
+		Whoisguard   *bool    `json:"whoisguard"`
+		Rationale    string   `json:"rationale"`
+		RequestID    string   `json:"requestId"`
+		ConnectionID string   `json:"connectionId"`
+	}
+	if err := namecheapArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(in.Domain) == "" || strings.TrimSpace(in.RequestID) == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "domain and requestId are required"}
+	}
+	if in.Years == 0 {
+		in.Years = 1
+	}
+	if in.Years < 1 || in.Years > 10 {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "years must be between 1 and 10"}
+	}
+	whoisguard := true
+	if in.Whoisguard != nil {
+		whoisguard = *in.Whoisguard
+	}
+	if caller.InternetDisabled {
+		return nil, &rpcError{Code: codeServer, Message: "internet access is disabled for this worker"}
+	}
+	if h.Store == nil {
+		return nil, &rpcError{Code: codeInternal, Message: "Namecheap access unavailable"}
+	}
+	rec, rpcErr := h.namecheapConnectionFor(caller, in.ConnectionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	cfg, err := rec.Namecheap.Normalize()
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	if !cfg.Permits(namecheap.OpRegister) {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "this Namecheap connection does not permit registrations"}
+	}
+	if cfg.Registrant == nil {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "the Namecheap connection has no registrant profile; add one on the connection before registering a domain"}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), namecheap.Timeout)
+	defer cancel()
+	live, err := namecheap.CheckDomains(ctx, h.NamecheapHTTPClient, cfg, rec.Value, []string{in.Domain})
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	if len(live) == 0 || !live[0].Available {
+		return nil, &rpcError{Code: codeInvalidParams, Message: in.Domain + " is not available for registration"}
+	}
+	price, err := namecheap.RegistrationPrice(ctx, h.NamecheapHTTPClient, cfg, rec.Value, tldOfDomain(in.Domain))
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	proposal, _, err := h.Store.ProposeDomainRegistration(caller, in.RequestID, rec.ID, in.Domain, in.Years, in.Nameservers, whoisguard, price, in.Rationale)
+	if err != nil {
+		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
+	}
+	return namecheapRegistrationView(proposal), nil
+}
+
+func (h *Handler) toolNamecheapDomainStatus(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		ID        string `json:"id"`
+		RequestID string `json:"requestId"`
+	}
+	if len(bytes.TrimSpace(args)) > 0 && !bytes.Equal(bytes.TrimSpace(args), []byte("null")) {
+		if err := namecheapArgs(args, &in); err != nil {
+			return nil, err
+		}
+	}
+	if h.Store == nil {
+		return nil, &rpcError{Code: codeInternal, Message: "Namecheap access unavailable"}
+	}
+	out := []NamecheapRegistrationProposal{}
+	for _, r := range h.Store.DomainRegistrations() {
+		if r.Worker != caller.Name && r.Slug != caller.Slug {
+			continue
+		}
+		if in.ID != "" && r.ID != in.ID || in.RequestID != "" && r.RequestID != in.RequestID {
+			continue
+		}
+		out = append(out, namecheapRegistrationView(r))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	if (in.ID != "" || in.RequestID != "") && len(out) == 0 {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "no registration with that id belongs to this worker"}
+	}
+	return map[string]any{"registrations": out}, nil
+}
+
+// namecheapReadArgs is the shared shape of a read that names one domain.
+type namecheapReadArgsIn struct {
+	domain       string
+	connectionID string
+}
+
+func (h *Handler) namecheapReadArgs(raw json.RawMessage) (namecheapReadArgsIn, *rpcError) {
+	var in struct {
+		Domain       string `json:"domain"`
+		ConnectionID string `json:"connectionId"`
+	}
+	if err := namecheapArgs(raw, &in); err != nil {
+		return namecheapReadArgsIn{}, err
+	}
+	if strings.TrimSpace(in.Domain) == "" {
+		return namecheapReadArgsIn{}, &rpcError{Code: codeInvalidParams, Message: "domain is required"}
+	}
+	return namecheapReadArgsIn{domain: in.Domain, connectionID: in.ConnectionID}, nil
+}
+
+// tldOfDomain returns the last label, the product Namecheap quotes a price for.
+func tldOfDomain(domain string) string {
+	if _, tld, err := namecheap.SplitDomain(domain); err == nil {
+		return tld
+	}
+	return domain
 }

@@ -4,11 +4,16 @@
 // everything else lives in Config so the key is never copied into the record.
 // The key is gateway-only: it is never substituted into worker traffic and no
 // placeholder or environment key is minted for it. Workers reach Namecheap
-// through the tools in the MCP registry, and a DNS write is proposed and then
-// approved by a human.
-// The package never contacts anything but the two documented API endpoints,
+// through the tools in the MCP registry, and a DNS write or a registration is
+// proposed and then approved by a human.
+// The package never contacts anything but the documented XML API endpoint,
 // never follows redirects, and never returns the key or a response body
 // verbatim in an error.
+//
+// A connection also carries an explicit list of the operations it permits.
+// That list is enforcement, not a hint: a mutation the connection does not
+// grant cannot even be proposed, whatever the API key itself would allow, and
+// a registration additionally needs a price cap and a registrant profile.
 //
 // DNS records are edited by replacing the complete host list: Namecheap's
 // setHosts is not incremental. Callers must therefore read the live set, apply
@@ -19,6 +24,7 @@ package namecheap
 import (
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -26,9 +32,18 @@ import (
 // Kind identifies a Namecheap connection secret.
 const Kind = "namecheap"
 
-// Capabilities are operator-provided intent hints, exactly like gitaccess
-// hints. Only Namecheap authorizes an operation; a hint is never enforcement.
-var Capabilities = []string{"read", "dnsWrite", "nameservers"}
+// Operations are the actions a connection can be granted. Reading is always
+// permitted and is listed only so the dashboard can show the full vocabulary.
+const (
+	OpRead     = "read"
+	OpDNSWrite = "dnsWrite"
+	OpRegister = "register"
+)
+
+// Operations is the complete vocabulary, in the order the dashboard offers it.
+// The list is enforcement, not a hint: an operation a connection does not grant
+// cannot even be proposed, whatever the API key itself would allow.
+var Operations = []string{OpRead, OpDNSWrite, OpRegister}
 
 const (
 	prodEndpoint    = "https://api.namecheap.com/xml.response"
@@ -49,8 +64,39 @@ type Config struct {
 	ClientIP string `json:"clientIP"`
 	// Sandbox selects api.sandbox.namecheap.com. Intended for verification runs.
 	Sandbox bool `json:"sandbox,omitempty"`
+	// Allow lists the mutations this connection permits. A mutation that is not
+	// listed is refused before a proposal exists. Reads are always allowed.
+	Allow []string `json:"allow,omitempty"`
+	// Registrant is the profile a new registration is submitted with. It is part
+	// of the connection, not of a proposal, so the personal details never reach
+	// a worker, a proposal card, or a replicated task record.
+	Registrant *Contact `json:"registrant,omitempty"`
+	// MaxPriceUSD is the most one registration may cost, in the account's
+	// billing currency. Zero disables registration on this connection whatever
+	// Allow says, so a DNS-only connection cannot spend money by accident.
+	MaxPriceUSD float64 `json:"maxPriceUsd,omitempty"`
 	// Hints are operator-provided capability notes, unverified by piso.
 	Hints map[string]string `json:"hints,omitempty"`
+}
+
+// Contact is the registrant profile a registration is submitted with. A
+// Namecheap registration needs the same person in four roles; this adapter
+// uses one profile for all four, which is what a single-owner domain wants.
+//
+// Phone must be in Namecheap's own format: a plus sign, the country code, a
+// dot, then the number, for example +1.5555555555. The country must be the
+// two-letter ISO code.
+type Contact struct {
+	Name         string `json:"name"`
+	Organization string `json:"organization,omitempty"`
+	Address1     string `json:"address1"`
+	Address2     string `json:"address2,omitempty"`
+	City         string `json:"city"`
+	State        string `json:"state"`
+	PostalCode   string `json:"postalCode"`
+	Country      string `json:"country"`
+	Phone        string `json:"phone"`
+	Email        string `json:"email"`
 }
 
 // Normalize validates the configuration without contacting Namecheap.
@@ -67,7 +113,106 @@ func (c Config) Normalize() (Config, error) {
 	if ip := net.ParseIP(c.ClientIP); ip == nil || ip.To4() == nil {
 		return c, fmt.Errorf("client IP must be an IPv4 address that Namecheap has allowlisted, exactly as it sees the gateway's egress")
 	}
+	allow := make([]string, 0, len(c.Allow))
+	seen := map[string]bool{}
+	for _, op := range c.Allow {
+		op = strings.TrimSpace(op)
+		if op == "" {
+			continue
+		}
+		if !knownOperation(op) {
+			return c, fmt.Errorf("unknown operation %q; known operations are %s", op, strings.Join(Operations, ", "))
+		}
+		if seen[op] {
+			continue
+		}
+		seen[op] = true
+		allow = append(allow, op)
+	}
+	c.Allow = allow
+	if c.Registrant != nil {
+		contact := *c.Registrant
+		contact.Name = strings.TrimSpace(contact.Name)
+		contact.Email = strings.TrimSpace(contact.Email)
+		contact.Country = strings.ToUpper(strings.TrimSpace(contact.Country))
+		if err := contact.Validate(); err != nil {
+			return c, err
+		}
+		c.Registrant = &contact
+	}
+	if c.MaxPriceUSD < 0 {
+		return c, fmt.Errorf("the registration price cap cannot be negative")
+	}
 	return c, nil
+}
+
+// Permits reports whether this connection may perform an operation. Reading is
+// always permitted; everything else must be granted explicitly.
+func (c Config) Permits(operation string) bool {
+	if operation == OpRead {
+		return true
+	}
+	for _, op := range c.Allow {
+		if op == operation {
+			return true
+		}
+	}
+	return false
+}
+
+func knownOperation(op string) bool {
+	for _, known := range Operations {
+		if op == known {
+			return true
+		}
+	}
+	return false
+}
+
+// Validate checks the profile without contacting Namecheap: a missing field is
+// caught while the operator is still on the connection form, not after a human
+// has approved a billable registration.
+func (c Contact) Validate() error {
+	required := []struct {
+		name  string
+		value string
+	}{
+		{"registrant name", c.Name},
+		{"registrant street address", c.Address1},
+		{"registrant city", c.City},
+		{"registrant state or province", c.State},
+		{"registrant postal code", c.PostalCode},
+		{"registrant country", c.Country},
+		{"registrant phone", c.Phone},
+		{"registrant email", c.Email},
+	}
+	for _, field := range required {
+		if strings.TrimSpace(field.value) == "" {
+			return fmt.Errorf("%s is required to register a domain", field.name)
+		}
+	}
+	if len(strings.TrimSpace(c.Country)) != 2 {
+		return fmt.Errorf("registrant country must be the two-letter ISO code, for example US")
+	}
+	if !phoneRe.MatchString(strings.TrimSpace(c.Phone)) {
+		return fmt.Errorf("registrant phone must be in Namecheap's format: +<country code>.<number>, for example +1.5555555555")
+	}
+	if !strings.Contains(strings.TrimSpace(c.Email), "@") {
+		return fmt.Errorf("registrant email must be an email address")
+	}
+	return nil
+}
+
+// NameParts splits a complete legal name into the two fields Namecheap's API
+// takes. Everything before the last space is the first name, the last word is
+// the last name, and a single word is sent as both.
+func (c Contact) NameParts() (first, last string) {
+	name := strings.Join(strings.Fields(c.Name), " ")
+	i := strings.LastIndex(name, " ")
+	if i < 0 {
+		return name, name
+	}
+	return strings.TrimSpace(name[:i]), strings.TrimSpace(name[i+1:])
 }
 
 // Endpoint returns the API origin this configuration pins to.
@@ -89,8 +234,15 @@ func (c Config) AllowedHost() string {
 	return "api.namecheap.com"
 }
 
-// Timeout bounds one API call.
+// Timeout bounds one API call. A registration is one call to Namecheap and is
+// billed on success, so it is given more room than a read.
 const Timeout = 30 * time.Second
+
+// RegisterTimeout bounds a single namecheap.domains.create call.
+const RegisterTimeout = 2 * time.Minute
+
+// phoneRe is Namecheap's phone format: +<country code>.<number>.
+var phoneRe = regexp.MustCompile(`^\+\d{1,3}\.\d{5,15}$`)
 
 // MaxRecords is Namecheap's documented cap on the host list of one domain.
 // setHosts replaces the whole list, so a domain already at the cap cannot

@@ -2889,6 +2889,7 @@
         observability: "observability",
         repoCreations: "git/repo-creations",
         dnsChanges: "namecheap/dns-changes",
+        domainRegistrations: "namecheap/domain-registrations",
         connections: "connections",
         aiBoost: "ai-boost",
         whitenoise: "whitenoise",
@@ -3737,7 +3738,8 @@
           list("mcpPending").length +
           list("repoCreations").filter(r => ["proposed", "failed", "unknown", "creating"].includes(r.status)).length +
           list("coolifyDeployments").filter(r => deployOpen(r.status)).length +
-          list("dnsChanges").filter(r => ["proposed", "failed", "unknown", "applying"].includes(r.status)).length;
+          list("dnsChanges").filter(r => ["proposed", "failed", "unknown", "applying"].includes(r.status)).length +
+          list("domainRegistrations").filter(r => ["proposed", "failed", "unknown", "registering"].includes(r.status)).length;
         $("#attentionCount").textContent = n || "";
         $("#blockedCount").textContent =
           list("requests").filter((r) => r.action === "block").length || "";
@@ -4430,6 +4432,47 @@
           <div class="card-actions">${verbs}</div></article>`;
       }
       const dnsDecisionBusy = new Set();
+      // Registering a domain spends money and cannot be undone, so the card
+      // shows the pinned price the human is approving, never the registrant
+      // details: those live on the connection and are never sent to a browser
+      // row here.
+      function domainRegistrationCard(r) {
+        const status = r.status === "failed" ? "Approved \u00b7 Registration failed" : r.status === "unknown" ? "Registration outcome unknown" : r.status === "registering" ? "Approved \u00b7 Registering" : r.status;
+        const verbs = r.status === "proposed" ? button("Approve and buy", "domain-approve", r.id, "primary") + button("Reject", "domain-reject", r.id) : "";
+        const price = r.priceAmount ? `${esc(r.priceAmount)}${r.priceCurrency ? ` ${esc(r.priceCurrency)}` : ""}` : r.price ? String(r.price) : "\u2014";
+        const term = `${r.years || 1} year${(r.years || 1) === 1 ? "" : "s"}`;
+        return `<article class="card inbox" data-type="proposal" data-key="domain-${esc(r.id)}">
+          <div class="card-top"><span class="card-title">Register ${esc(r.domain)}</span></div>
+          <div class="card-kicker"><span class="type-chip">Domain registration</span>${badge(status, r.error ? "bad" : "info")}<span>${esc(r.slug)}</span><span>${esc(term)}</span><span>${price}</span></div>
+          <p class="card-note">Registering is billable and cannot be undone. The price above was quoted when this was proposed; the write still checks availability and refuses if the price has risen.</p>
+          ${(r.nameservers || []).length ? `<p class="card-note">Nameservers: ${r.nameservers.map((n) => `<code>${esc(n)}</code>`).join(" ")}</p>` : ""}
+          <p class="card-note">${esc(r.rationale)}</p>
+          ${r.error ? `<p class="notice error" role="alert">${esc(r.error)}</p>` : ""}
+          ${r.status === "registering" ? '<p class="card-note">Registration was started. Do not resubmit; wait for the gateway result.</p>' : ""}
+          ${r.status === "registered" ? `<p class="card-note">Registered. ICANN emails the registrant a verification link; the domain is suspended if it is not confirmed within 15 days.</p>` : ""}
+          ${r.status === "unknown" ? '<p class="card-note">The outcome is unknown and this card cannot be retried, because a second attempt could buy the name twice. Check the domain in Namecheap, then propose it again if it was not registered.</p>' : ""}
+          <div class="card-actions">${verbs}</div></article>`;
+      }
+      const domainDecisionBusy = new Set();
+      async function domainRegistrationDecision(name, id, source) {
+        if (domainDecisionBusy.has(id)) return;
+        const r = list("domainRegistrations").find(r => r.id === id);
+        if (!r) return;
+        // The approval itself costs money, so it is not a stray click.
+        if (name === "approve" && !window.confirm(`Buy ${r.domain} for ${r.priceAmount || r.price}? This charges the account and cannot be undone.`)) return;
+        domainDecisionBusy.add(id);
+        if (source) source.disabled = true;
+        try {
+          await api("namecheap/domain-registrations/" + enc(id) + "/" + name, "POST", {expectedRevision: r.revision}, 35000);
+          notify(name === "reject" ? "Registration rejected." : "Registration approved. The gateway will buy the domain and report the result on this card.");
+        } catch (error) {
+          if (error.body?.request) data.domainRegistrations = list("domainRegistrations").map(r => r.id === id ? error.body.request : r);
+          notify(error.message);
+        } finally {
+          domainDecisionBusy.delete(id);
+          await changed(["domainRegistrations", "activities"]);
+        }
+      }
       async function dnsDecision(name, id, source) {
         if (dnsDecisionBusy.has(id)) return;
         const r = list("dnsChanges").find(r => r.id === id);
@@ -4456,6 +4499,8 @@
           if (deployOpen(r.status)) cards.push(deploymentCard(r));
         for (const r of list("dnsChanges"))
           if (["proposed", "failed", "unknown"].includes(r.status)) cards.push(dnsChangeCard(r));
+        for (const r of list("domainRegistrations"))
+          if (["proposed", "failed", "unknown"].includes(r.status)) cards.push(domainRegistrationCard(r));
         for (const a of list("asks")) {
           const task = a.taskId ? allBoardTasks().find((t) => t.id === a.taskId) : null;
           if (task && !seen.has(task.id)) {
@@ -4495,9 +4540,9 @@
           {def: BOARD[0], cards: inboxCards()},
           {def: BOARD[1], cards: queued.map((t) => taskCard(t))},
           {def: BOARD[2], cards: taskUI.active.filter(paused).map((t) => taskCard(t))},
-          {def: BOARD[3], cards: [...byStatus("working"), ...list("repoCreations").filter(r => r.status === "creating").map(repoCreationCard), ...list("coolifyDeployments").filter(r => deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => r.status === "applying").map(dnsChangeCard)]},
+          {def: BOARD[3], cards: [...byStatus("working"), ...list("repoCreations").filter(r => r.status === "creating").map(repoCreationCard), ...list("coolifyDeployments").filter(r => deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => r.status === "applying").map(dnsChangeCard), ...list("domainRegistrations").filter(r => r.status === "registering").map(domainRegistrationCard)]},
           {def: BOARD[4], cards: byStatus("waiting")},
-          {def: BOARD[5], cards: [...taskUI.finished.map((t) => taskCard(t)), ...list("repoCreations").filter(r => ["created", "rejected"].includes(r.status)).map(repoCreationCard), ...list("coolifyDeployments").filter(r => !deployOpen(r.status) && !deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => ["applied", "rejected"].includes(r.status)).map(dnsChangeCard)]},
+          {def: BOARD[5], cards: [...taskUI.finished.map((t) => taskCard(t)), ...list("repoCreations").filter(r => ["created", "rejected"].includes(r.status)).map(repoCreationCard), ...list("coolifyDeployments").filter(r => !deployOpen(r.status) && !deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => ["applied", "rejected"].includes(r.status)).map(dnsChangeCard), ...list("domainRegistrations").filter(r => ["registered", "rejected"].includes(r.status)).map(domainRegistrationCard)]},
         ];
       }
       function boardMarkup() {
@@ -6812,22 +6857,34 @@ function gitBindInputs() {
       // connection tab looks and behaves the same. The API key is gateway-only:
       // it is never read back and no worker value is rendered for it, because
       // every Namecheap call runs in the gateway.
-      const namecheapHints = [
-        ['read', 'Read zones and domains'],
-        ['dnsWrite', 'Propose a DNS write'],
-        ['nameservers', 'Propose a nameserver change'],
+      // The operations a Namecheap connection can be granted. Reading is always
+      // permitted; every mutation must be granted here or it cannot even be
+      // proposed. The API key's own scope at Namecheap is defence in depth, not
+      // the control.
+      const namecheapOperations = [
+        ['read', 'Read domains and DNS records', true],
+        ['dnsWrite', 'Propose replacing a domain\u2019s DNS records', false],
+        ['register', 'Buy a new domain', false],
       ];
+      // These are operator notes, not enforcement: the checkboxes above are the
+      // grant. Registering also needs a registrant profile and a price limit.
+      const namecheapHints = namecheapOperations.map(([key, label]) => [key, label]);
       let namecheapDraft = null;
       const namecheapProbes = new Map();
-      const namecheapStepTitles = ['Credential', 'Destination', 'Capability hints'];
+      const namecheapStepTitles = ['Credential', 'Destination', 'Registrant', 'Capability hints'];
       function namecheapStart(id = '') {
         const connection = list('namecheap').find(x => x.id === id);
         const config = connection?.config || {};
+        const allow = config.allow || [];
+        const r = config.registrant || {};
         namecheapDraft = {
           id, step: 0, name: connection?.name || '',
           apiKey: '', apiUser: config.apiUser || '', clientIP: config.clientIP || '',
           sandbox: !!config.sandbox, userName: config.userName || '',
           workers: (connection?.workers || []).join(', '),
+          allow: {read: true, dnsWrite: allow.includes('dnsWrite'), register: allow.includes('register')},
+          registrant: {name: r.name || '', organization: r.organization || '', address1: r.address1 || '', address2: r.address2 || '', city: r.city || '', state: r.state || '', postalCode: r.postalCode || '', country: r.country || '', phone: r.phone || '', email: r.email || ''},
+          maxPriceUsd: config.maxPriceUsd ?? '',
           hints: {...(config.hints || {})}, confirmHost: false,
           error: '', busy: false, check: null,
         };
@@ -6839,9 +6896,18 @@ function gitBindInputs() {
         document.querySelectorAll('#namecheap-wizard [data-namecheap-field]').forEach(el => {
           namecheapDraft[el.dataset.namecheapField] = el.type === 'checkbox' ? el.checked : el.value;
         });
+        document.querySelectorAll('#namecheap-wizard [data-namecheap-allow]').forEach(el => {
+          namecheapDraft.allow[el.dataset.namecheapAllow] = el.checked;
+        });
+        document.querySelectorAll('#namecheap-wizard [data-namecheap-registrant]').forEach(el => {
+          namecheapDraft.registrant[el.dataset.namecheapRegistrant] = el.value;
+        });
         document.querySelectorAll('#namecheap-wizard [data-namecheap-hint]').forEach(el => {
           namecheapDraft.hints[el.dataset.namecheapHint] = el.value;
         });
+      }
+      function namecheapAllowList(d) {
+        return namecheapOperations.filter(([key]) => d.allow[key]).map(([key]) => key);
       }
       // The two documented API origins. The sandbox is a separate host, never
       // implied by the production one, so it is shown as its own destination.
@@ -6861,6 +6927,26 @@ function gitBindInputs() {
         }
         if (step === 1) {
           if (!d.confirmHost) return 'Confirm the credential destination before saving.';
+        }
+        if (step === 2 && d.allow.register) {
+          // A registration is billable and irreversible, so the profile and the
+          // limit are refused here, while the operator is still on the form.
+          const max = Number(String(d.maxPriceUsd).trim());
+          if (!(max > 0)) return 'Enter the most one registration may cost. A connection without a price limit cannot register.';
+          const missing = [
+            ['name', 'Enter the registrant name.'],
+            ['address1', 'Enter the registrant street address.'],
+            ['city', 'Enter the registrant city.'],
+            ['state', 'Enter the registrant state or province.'],
+            ['postalCode', 'Enter the registrant postal code.'],
+            ['country', 'Enter the registrant country.'],
+            ['phone', 'Enter the registrant phone.'],
+            ['email', 'Enter the registrant email.'],
+          ].find(([key]) => !String(d.registrant[key] || '').trim());
+          if (missing) return missing[1];
+          if (!/^[A-Za-z]{2}$/.test(String(d.registrant.country).trim())) return 'The registrant country must be the two-letter ISO code, for example US.';
+          if (!/^\+\d{1,3}\.\d{5,15}$/.test(String(d.registrant.phone).trim())) return 'The registrant phone must be in Namecheap\u2019s format: +<country code>.<number>, for example +1.5555555555.';
+          if (!String(d.registrant.email).includes('@')) return 'Enter a registrant email address.';
         }
         return '';
       }
@@ -6907,12 +6993,13 @@ function gitBindInputs() {
         const spine = namecheapStepTitles.map((title, i) => `<li class="git-step" data-state="${i < d.step ? 'passed' : i === d.step ? 'active' : 'todo'}"${i === d.step ? ' aria-current="step"' : ''}><button type="button" class="git-step-link" data-action="namecheap-goto" data-id="${i}" ${d.busy ? 'disabled' : ''}><span class="git-step-mark" aria-hidden="true">${i < d.step ? '✓' : i + 1}</span><span>${esc(title)}</span></button></li>`).join('');
         let body = '';
         if (d.step === 0) {
-          body = `<p>The real key stays in the gateway. Workers read through Piso tools and never receive it; a DNS write is proposed and a human approves it.</p>
+          body = `<p>The real key stays in the gateway. Workers read through Piso tools and never receive it; a DNS write or a domain registration is proposed and a human approves it.</p>
             <label class="field full">Connection name<input data-namecheap-field="name" value="${esc(d.name)}" autocomplete="off"></label>
             <label class="field full">${d.id ? 'Replacement API key (leave blank to keep)' : 'API key'}<input data-namecheap-field="apiKey" type="password" value="${esc(d.apiKey)}" autocomplete="new-password"></label>
             <label class="field full">API user<input data-namecheap-field="apiUser" value="${esc(d.apiUser)}" placeholder="the Namecheap account the key belongs to" autocomplete="off"></label>
             <label class="field full">Client IP<input data-namecheap-field="clientIP" value="${esc(d.clientIP)}" placeholder="203.0.113.10" autocomplete="off"><small>The IPv4 address Namecheap sees this gateway call from. It must be allowlisted in the Namecheap account, or every call is refused.</small></label>
             <label class="field full">Managed account<input data-namecheap-field="userName" value="${esc(d.userName)}" placeholder="defaults to the API user" autocomplete="off"></label>
+            <label class="field full">Permitted operations<span class="git-hints">${namecheapOperations.map(([key, label, locked]) => `<label><input type="checkbox" data-namecheap-allow="${esc(key)}" ${d.allow[key] ? 'checked' : ''} ${locked ? 'disabled checked' : ''}> ${esc(label)}</label>`).join('')}</span><small>A mutation the connection does not grant cannot even be proposed. Buying a domain additionally needs a registrant profile and a price limit, on the next steps.</small></label>
             <label class="field full"><span><input type="checkbox" data-namecheap-field="sandbox" ${d.sandbox ? 'checked' : ''}> Use the Namecheap sandbox instead of production</span><small>A separate host with its own API key and its own allowlisted IP.</small></label>
             <label class="field full">Worker scope<input data-namecheap-field="workers" value="${esc(d.workers)}" autocomplete="off"><small>Comma-separated worker slugs. Leave empty for every worker. The key is gateway-only, so no worker value is rendered at all.</small></label>`;
         }
@@ -6923,6 +7010,22 @@ function gitBindInputs() {
             ${namecheapCheckPanel(d)}`;
         }
         if (d.step === 2) {
+          body = d.allow.register
+            ? `<p>Namecheap needs one person as registrant, admin, technical and billing contact. The profile is saved on the connection, so it is never sent to a worker and never appears on a proposal card: approving a registration does not put personal details on the board.</p>
+            <label class="field full">Registrant name<input data-namecheap-registrant="name" value="${esc(d.registrant.name)}" autocomplete="off"><small>The full legal name. It is split into the first and last name Namecheap requires.</small></label>
+            <label class="field full">Organization (optional)<input data-namecheap-registrant="organization" value="${esc(d.registrant.organization)}" autocomplete="off"></label>
+            <label class="field full">Street address<input data-namecheap-registrant="address1" value="${esc(d.registrant.address1)}" autocomplete="off"></label>
+            <label class="field full">Address line 2 (optional)<input data-namecheap-registrant="address2" value="${esc(d.registrant.address2)}" autocomplete="off"></label>
+            <label class="field full">City<input data-namecheap-registrant="city" value="${esc(d.registrant.city)}" autocomplete="off"></label>
+            <label class="field full">State or province<input data-namecheap-registrant="state" value="${esc(d.registrant.state)}" autocomplete="off"></label>
+            <label class="field full">Postal code<input data-namecheap-registrant="postalCode" value="${esc(d.registrant.postalCode)}" autocomplete="off"></label>
+            <label class="field full">Country<input data-namecheap-registrant="country" value="${esc(d.registrant.country)}" placeholder="US" autocomplete="off"><small>Two-letter ISO code.</small></label>
+            <label class="field full">Phone<input data-namecheap-registrant="phone" value="${esc(d.registrant.phone)}" placeholder="+1.5555555555" autocomplete="off"><small>Namecheap\u2019s own format: a plus sign, the country code, a dot, then the number.</small></label>
+            <label class="field full">Email<input data-namecheap-registrant="email" value="${esc(d.registrant.email)}" autocomplete="off"><small>ICANN sends the registrant verification link here. The domain is suspended if it is not confirmed within 15 days.</small></label>
+            <label class="field full">Registration price limit (USD)<input data-namecheap-field="maxPriceUsd" value="${esc(String(d.maxPriceUsd))}" placeholder="25" autocomplete="off"><small>A registration that quotes above this is refused, even after a human approves it. Zero or blank disables registering on this connection.</small></label>`
+            : `<p class="notice">This connection cannot buy domains. Go back and grant "Buy a new domain" if it should; a registration is billable and cannot be undone, so it also needs a registrant profile and a price limit.</p>`;
+        }
+        if (d.step === 3) {
           body = `<p class="notice">Operator-provided guidance; not verified or enforced by Piso. Namecheap authorizes every operation. Unknown means no guidance was provided.</p>
             <div class="git-hints">${namecheapHints.map(([key, label]) => `<label>${esc(label)}<select data-namecheap-hint="${esc(key)}">${[['unknown', 'Unknown'], ['allowed', 'Allowed'], ['denied', 'Not allowed']].map(([value, text]) => `<option value="${value}" ${(d.hints[key] || 'unknown') === value ? 'selected' : ''}>${text}</option>`).join('')}</select></label>`).join('')}</div>`;
         }
@@ -6943,14 +7046,22 @@ function gitBindInputs() {
         namecheapCapture();
         if (!namecheapDraft || namecheapDraft.busy) return;
         const d = namecheapDraft;
-        d.error = [0, 1].map(namecheapValidateStep).find(Boolean) || '';
+        d.error = [0, 1, 2].map(namecheapValidateStep).find(Boolean) || '';
         if (d.error) { namecheapRedraw(); return; }
         d.busy = true; namecheapRedraw();
         try {
+          const config = {
+            apiUser: d.apiUser.trim(), userName: d.userName.trim(), clientIP: d.clientIP.trim(),
+            sandbox: d.sandbox, allow: namecheapAllowList(d), hints: d.hints,
+          };
+          if (d.allow.register) {
+            config.maxPriceUsd = Number(d.maxPriceUsd);
+            config.registrant = {...d.registrant};
+          }
           await api('namecheap' + (d.id ? '/' + enc(d.id) : ''), d.id ? 'PUT' : 'POST', {
             name: d.name.trim(), apiKey: d.apiKey,
             workers: d.workers.split(',').map(x => x.trim()).filter(Boolean), confirmHost: d.confirmHost,
-            config: {apiUser: d.apiUser.trim(), userName: d.userName.trim(), clientIP: d.clientIP.trim(), sandbox: d.sandbox, hints: d.hints},
+            config,
           });
           if (d.id) namecheapProbes.delete(d.id);
           namecheapDraft = null;
@@ -6994,6 +7105,7 @@ function gitBindInputs() {
         <dl class="git-record-meta">
           <div><dt>API user</dt><dd><code>${esc(c.config?.apiUser || '')}</code></dd></div>
           <div><dt>Client IP</dt><dd><code>${esc(c.config?.clientIP || '')}</code></dd></div>
+          <div><dt>Operations</dt><dd>${(c.config?.allow || []).length ? (c.config.allow || []).map(a => `<span>${esc(a)}</span>`).join('') : 'Read only'}</dd></div>
           <div><dt>Worker scope</dt><dd class="git-record-workers">${c.workers?.length ? c.workers.map(w => `<span>${esc(w)}</span>`).join('') : 'All workers'}</dd></div>
         </dl>
         <div class="git-record-tools"><div class="actions">

@@ -212,6 +212,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	s.registerObservability(mux)
 	s.registerNamecheap(mux)
 	s.registerDNSChanges(mux)
+	s.registerDomainRegistrations(mux)
 	s.registerRepoCreation(mux)
 	s.registerAIBoost(mux)
 	s.registerTelegram(mux)
