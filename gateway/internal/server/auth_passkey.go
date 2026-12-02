@@ -269,26 +269,10 @@ type enrollBody struct {
 	Label string `json:"label,omitempty"`
 }
 
-// POST /auth/passkey/register/begin -> creation options
-func (s *Server) handlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Request) {
-	if !sameOrigin(r) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
-		return
-	}
-	var body enrollBody
-	if err := jsonBody(r, &body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	link, err := enrollFromRequest(r, &body)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	if err := s.verifyEnrollLink(link); err != nil {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
-		return
-	}
+// passkeyRegisterBegin builds the creation options and seals the ceremony. The
+// caller has already authorised the request: an enrollment link for the public
+// flow, or a session with a fresh step-up for the dashboard flow.
+func (s *Server) passkeyRegisterBegin(w http.ResponseWriter, r *http.Request, purpose string, link enrollLink, stepUp bool) {
 	rp, err := s.passkeyRelyingParty(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -312,38 +296,16 @@ func (s *Server) handlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	data, _ := json.Marshal(session)
-	if err := s.setCeremony(w, ceremony{Purpose: "passkey-register", Link: link, Data: data}); err != nil {
+	if err := s.setCeremony(w, ceremony{Purpose: purpose, Link: link, StepUp: stepUp, Data: data}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, creation)
 }
 
-// POST /auth/passkey/register/finish -> credential stored + session cookie
-func (s *Server) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Request) {
-	if !sameOrigin(r) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
-		return
-	}
-	// The request body is the attestation, so the link is read from the sealed
-	// ceremony cookie written by the begin half.
-	ce, ok := s.takeCeremony(w, r, "passkey-register")
-	if !ok {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no registration in progress; start again"})
-		return
-	}
-	// Second verification: registration must be authorised by the link, not by
-	// the cookie alone. The nonce was already consumed, so re-verify the
-	// signature and expiry without consuming again.
-	id, err := s.identity()
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	if err := verifyLinkSignature(id.SigningPublicKey, ce.Link); err != nil {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
-		return
-	}
+// finishPasskeyRegistration completes a ceremony the caller has authorised and
+// stores the new credential, then signs the browser in.
+func (s *Server) finishPasskeyRegistration(w http.ResponseWriter, r *http.Request, ce ceremony) {
 	rp, err := s.passkeyRelyingParty(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -376,6 +338,195 @@ func (s *Server) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Requ
 		"kind":       rec.Kind,
 		"label":      rec.Label,
 	})
+}
+
+// POST /auth/passkey/register/begin -> creation options
+func (s *Server) handlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
+		return
+	}
+	var body enrollBody
+	if err := jsonBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	link, err := enrollFromRequest(r, &body)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.verifyEnrollLink(link); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		return
+	}
+	s.passkeyRegisterBegin(w, r, "passkey-register", link, false)
+}
+
+// POST /auth/passkey/register/finish -> credential stored + session cookie
+func (s *Server) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
+		return
+	}
+	// The request body is the attestation, so the link is read from the sealed
+	// ceremony cookie written by the begin half.
+	ce, ok := s.takeCeremony(w, r, "passkey-register")
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no registration in progress; start again"})
+		return
+	}
+	// Second verification: registration must be authorised by the link, not by
+	// the cookie alone. The nonce was already consumed, so re-verify the
+	// signature and expiry without consuming again.
+	id, err := s.identity()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := verifyLinkSignature(id.SigningPublicKey, ce.Link); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		return
+	}
+	s.finishPasskeyRegistration(w, r, ce)
+}
+
+// --- dashboard add (session + step-up) --------------------------------------
+
+// POST /api/v1/auth/passkey/add/begin -> creation options for a signed-in
+// operator who has just re-authenticated with an existing credential.
+func (s *Server) handlePasskeyAddBegin(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
+		return
+	}
+	sess, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if _, ok := s.takeStepUp(w, r, sess); !ok {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error":  "re-authenticate with an existing credential before adding a passkey",
+			"stepup": "required",
+		})
+		return
+	}
+	s.passkeyRegisterBegin(w, r, "passkey-add", enrollLink{}, true)
+}
+
+// POST /api/v1/auth/passkey/add/finish -> credential stored + session cookie
+func (s *Server) handlePasskeyAddFinish(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
+		return
+	}
+	if _, ok := s.requireSession(w, r); !ok {
+		return
+	}
+	ce, ok := s.takeCeremony(w, r, "passkey-add")
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no registration in progress; start again"})
+		return
+	}
+	if !ce.StepUp {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "registration was not authorised by a step-up"})
+		return
+	}
+	s.finishPasskeyRegistration(w, r, ce)
+}
+
+// --- step-up (prove an existing credential) ---------------------------------
+
+// POST /api/v1/auth/stepup/passkey/begin -> assertion options
+func (s *Server) handleStepUpPasskeyBegin(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
+		return
+	}
+	if _, ok := s.requireSession(w, r); !ok {
+		return
+	}
+	rp, err := s.passkeyRelyingParty(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	user, err := s.webauthnUser()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if len(user.creds) == 0 {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error":  "no passkey is registered to verify with",
+			"stepup": "nostr",
+		})
+		return
+	}
+	assertion, session, err := rp.BeginLogin(user)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	data, _ := json.Marshal(session)
+	if err := s.setCeremony(w, ceremony{Purpose: "stepup-passkey", Data: data}); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, assertion)
+}
+
+// POST /api/v1/auth/stepup/passkey/finish -> step-up cookie
+func (s *Server) handleStepUpPasskeyFinish(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
+		return
+	}
+	sess, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	rp, err := s.passkeyRelyingParty(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	ce, ok := s.takeCeremony(w, r, "stepup-passkey")
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no verification in progress; start again"})
+		return
+	}
+	var session webauthn.SessionData
+	if err := json.Unmarshal(ce.Data, &session); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "corrupt ceremony"})
+		return
+	}
+	user, err := s.webauthnUser()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	cred, err := rp.FinishLogin(user, session, r)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "passkey rejected: " + err.Error()})
+		return
+	}
+	// FinishLogin advances the authenticator counter; persist it or the next
+	// login looks like a cloned authenticator and is refused.
+	rec, err := s.findPasskey(cred.ID)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+		return
+	}
+	if _, err := s.storePasskey(cred, rec.Label, rec.ID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.setStepUp(w, sess.Cred); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"verified": true, "kind": store.CredentialPasskey})
 }
 
 // labelFor turns a UA string into a short default label, so `piso gateway auth
