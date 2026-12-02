@@ -47,9 +47,11 @@ const (
 
 	sessionCookie  = "__Host-piso_sess"
 	ceremonyCookie = "__Host-piso_ceremony"
+	stepUpCookie   = "__Host-piso_stepup"
 
 	sessionTTL  = 12 * time.Hour
 	ceremonyTTL = 5 * time.Minute
+	stepUpTTL   = 5 * time.Minute
 )
 
 // ctxSessionKey carries the authenticated dashboard session to handlers.
@@ -404,6 +406,121 @@ func (s *Server) clearSession(w http.ResponseWriter) {
 	})
 }
 
+// sessionFromRequest returns the session the gate attached, or a valid session
+// cookie the caller presented directly. The second path matters on a gateway
+// that is not gated (no public host, no proxy): the gate attaches nothing, but
+// a browser that already holds a session can still manage its credentials.
+func (s *Server) sessionFromRequest(r *http.Request) (dashSession, bool) {
+	if sess, ok := sessionFrom(r.Context()); ok {
+		return sess, true
+	}
+	return s.readSession(r)
+}
+
+// requireSession guards the dashboard credential endpoints. Host-signed CLI
+// callers use the /api/v1/auth/* host plane instead.
+func (s *Server) requireSession(w http.ResponseWriter, r *http.Request) (dashSession, bool) {
+	sess, ok := s.sessionFromRequest(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "a dashboard session is required"})
+		return dashSession{}, false
+	}
+	return sess, true
+}
+
+// --- step-up ----------------------------------------------------------------
+
+// stepUp is the short-lived proof that the holder re-authenticated with an
+// existing credential during the current session. It authorizes adding or
+// revoking a credential; a session cookie alone deliberately does not, so a
+// stolen cookie cannot mint durable access.
+type stepUp struct {
+	Cred  string `json:"c"`
+	Jti   string `json:"j"`
+	Epoch int    `json:"e"`
+	Exp   int64  `json:"x"`
+}
+
+// setStepUp seals a fresh proof bound to the session's credential.
+func (s *Server) setStepUp(w http.ResponseWriter, cred string) error {
+	jti, err := randomURLToken(16)
+	if err != nil {
+		return err
+	}
+	proof := stepUp{Cred: cred, Jti: jti, Epoch: s.Store.SessionEpoch(), Exp: time.Now().Add(stepUpTTL).Unix()}
+	value, err := s.seal("stepup", proof)
+	if err != nil {
+		return err
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     stepUpCookie,
+		Value:    value,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(stepUpTTL.Seconds()),
+	})
+	return nil
+}
+
+func (s *Server) clearStepUp(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name: stepUpCookie, Value: "", Path: "/",
+		HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: -1,
+	})
+}
+
+// takeStepUp verifies and consumes a proof. It is single-use: the cookie is
+// cleared before the caller acts, so one re-authentication authorizes exactly
+// one change. A proof is bound to the session that minted it, and the epoch
+// check means a logout-all invalidates any pending proof too.
+func (s *Server) takeStepUp(w http.ResponseWriter, r *http.Request, sess dashSession) (stepUp, bool) {
+	c, err := r.Cookie(stepUpCookie)
+	if err != nil || c.Value == "" {
+		return stepUp{}, false
+	}
+	var proof stepUp
+	if err := s.open("stepup", c.Value, &proof); err != nil {
+		return stepUp{}, false
+	}
+	s.clearStepUp(w)
+	if time.Now().Unix() >= proof.Exp || proof.Epoch != s.Store.SessionEpoch() {
+		return stepUp{}, false
+	}
+	if proof.Cred == "" || proof.Cred != sess.Cred {
+		return stepUp{}, false
+	}
+	// Single use against replay too, not just against a browser that drops the
+	// cookie: the id is consumed here, so the same sealed value cannot be
+	// presented twice within its lifetime.
+	if proof.Jti == "" || !s.consumeNonce("stepup:"+proof.Jti, time.Unix(proof.Exp, 0)) {
+		return stepUp{}, false
+	}
+	return proof, true
+}
+
+// requireHostOrStepUp authorizes a credential change by either a host signature
+// (the CLI) or a signed-in session that re-authenticated with an existing
+// credential. The session alone is not enough.
+func (s *Server) requireHostOrStepUp(w http.ResponseWriter, r *http.Request) bool {
+	if hostAuthedFromContext(r.Context()) || s.hostAuthed(r) {
+		return true
+	}
+	sess, ok := s.requireSession(w, r)
+	if !ok {
+		return false
+	}
+	if _, ok := s.takeStepUp(w, r, sess); !ok {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error":  "re-authenticate with an existing credential to change dashboard access",
+			"stepup": "required",
+		})
+		return false
+	}
+	return true
+}
+
 // --- ceremony state ---------------------------------------------------------
 
 // ceremony is the short-lived state between the two halves of a WebAuthn
@@ -411,6 +528,7 @@ func (s *Server) clearSession(w http.ResponseWriter) {
 type ceremony struct {
 	Purpose string          `json:"p"`
 	Link    enrollLink      `json:"l,omitempty"`
+	StepUp  bool            `json:"u,omitempty"`
 	Data    json.RawMessage `json:"d,omitempty"`
 	Exp     int64           `json:"x"`
 }
@@ -429,10 +547,14 @@ func (s *Server) setCeremony(w http.ResponseWriter, c ceremony) error {
 	if err != nil {
 		return err
 	}
+	// Path is / because the same ceremony serves both the public /auth/ flow
+	// and the session-gated /api/v1/auth/ flow. It is also required: a __Host-
+	// cookie is only stored when Path=/ , and a /auth/-scoped one would be
+	// dropped by the browser.
 	http.SetCookie(w, &http.Cookie{
 		Name:     ceremonyCookie,
 		Value:    value,
-		Path:     "/auth/",
+		Path:     "/",
 		HttpOnly: true,
 		Secure:   true,
 		SameSite: http.SameSiteLaxMode,
@@ -452,7 +574,7 @@ func (s *Server) takeCeremony(w http.ResponseWriter, r *http.Request, purpose st
 	}
 	// Single use: clear before the caller acts on it.
 	http.SetCookie(w, &http.Cookie{
-		Name: ceremonyCookie, Value: "", Path: "/auth/",
+		Name: ceremonyCookie, Value: "", Path: "/",
 		HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: -1,
 	})
 	if ce.Purpose != purpose || time.Now().Unix() >= ce.Exp {
@@ -549,6 +671,22 @@ func (s *Server) authRoutes(mux *http.ServeMux) {
 	// and never leaves it.
 	mux.HandleFunc("POST /api/v1/auth/nostr-keys", s.handleAddNostrKey)
 	mux.HandleFunc("DELETE /api/v1/auth/credentials/{id}", s.handleAuthDeleteCredential)
+
+	// The dashboard's read side. Session-or-host, never key material.
+	mux.HandleFunc("GET /api/v1/auth/credentials", s.handleAuthCredentials)
+
+	// Step-up: re-authenticate with an existing credential. Only then may the
+	// dashboard add or revoke one (requireHostOrStepUp).
+	mux.HandleFunc("POST /api/v1/auth/stepup/passkey/begin", s.handleStepUpPasskeyBegin)
+	mux.HandleFunc("POST /api/v1/auth/stepup/passkey/finish", s.handleStepUpPasskeyFinish)
+	mux.HandleFunc("POST /api/v1/auth/stepup/nostr/begin", s.handleStepUpNostrBegin)
+	mux.HandleFunc("POST /api/v1/auth/stepup/nostr/finish", s.handleStepUpNostrFinish)
+
+	// Add a credential from a signed-in dashboard. The step-up above, carried in
+	// the sealed ceremony, replaces the host-minted enrollment link.
+	mux.HandleFunc("POST /api/v1/auth/passkey/add/begin", s.handlePasskeyAddBegin)
+	mux.HandleFunc("POST /api/v1/auth/passkey/add/finish", s.handlePasskeyAddFinish)
+	mux.HandleFunc("POST /api/v1/auth/nostr/add", s.handleNostrAdd)
 }
 
 func (s *Server) handleAuthState(w http.ResponseWriter, r *http.Request) {
@@ -577,8 +715,47 @@ func (s *Server) handleAuthState(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleAuthCredentials is the dashboard's read side: it lists the registered
+// credentials for the signed-in operator, or for the host CLI. It never returns
+// key material — a nostr pubkey is public, a passkey's key lives in its
+// authenticator.
+func (s *Server) handleAuthCredentials(w http.ResponseWriter, r *http.Request) {
+	sess, sessionOK := s.sessionFromRequest(r)
+	if !sessionOK && !(hostAuthedFromContext(r.Context()) || s.hostAuthed(r)) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "a dashboard session is required"})
+		return
+	}
+	required, reason := s.dashboardPolicy()
+	creds := s.Store.CredentialRecs()
+	out := make([]map[string]any, 0, len(creds))
+	for _, c := range creds {
+		out = append(out, map[string]any{
+			"id":        c.ID,
+			"kind":      c.Kind,
+			"label":     c.Label,
+			"pubkey":    c.Pubkey,
+			"createdAt": c.CreatedAt,
+			"lastUsed":  c.LastUsed,
+		})
+	}
+	resp := map[string]any{
+		"required":    required,
+		"reason":      reason,
+		"host":        s.dashboardHost(),
+		"credentials": out,
+	}
+	if sessionOK {
+		resp["session"] = map[string]any{"kind": sess.Kind, "cred": sess.Cred}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (s *Server) handleAuthLogoutAll(w http.ResponseWriter, r *http.Request) {
-	if !s.requireHost(w, r) {
+	if !sameOrigin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
+		return
+	}
+	if !s.requireHostOrStepUp(w, r) {
 		return
 	}
 	epoch, err := s.Store.BumpSessionEpoch()
@@ -590,7 +767,11 @@ func (s *Server) handleAuthLogoutAll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthDeleteCredential(w http.ResponseWriter, r *http.Request) {
-	if !s.requireHost(w, r) {
+	if !sameOrigin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
+		return
+	}
+	if !s.requireHostOrStepUp(w, r) {
 		return
 	}
 	id := r.PathValue("id")
