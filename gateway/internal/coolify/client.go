@@ -1,6 +1,7 @@
 package coolify
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -377,15 +378,32 @@ func safeSegment(value string) (string, error) {
 // call performs one API request against the pinned endpoint. Redirects are
 // never followed, the body is bounded, and errors are sanitized.
 func call(ctx context.Context, client *http.Client, cfg Config, token, method, path string, query url.Values, out any) error {
+	raw, err := request(ctx, client, cfg, token, method, path, query, nil)
+	if err != nil {
+		return err
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return &APIError{Method: method, Path: path, Message: "response was not valid JSON"}
+	}
+	return nil
+}
+
+// request performs one API request against the pinned endpoint and returns the
+// body. A non-nil body is sent as JSON. Redirects are never followed, the body
+// is bounded, and errors are sanitized.
+func request(ctx context.Context, client *http.Client, cfg Config, token, method, path string, query url.Values, body []byte) ([]byte, error) {
 	if client == nil {
 		client = http.DefaultClient
 	}
 	norm, err := cfg.Normalize()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if strings.TrimSpace(token) == "" {
-		return fmt.Errorf("coolify API token is missing")
+		return nil, fmt.Errorf("coolify API token is missing")
 	}
 	endpoint := norm.Endpoint() + path
 	if len(query) > 0 {
@@ -393,33 +411,84 @@ func call(ctx context.Context, client *http.Client, cfg Config, token, method, p
 	}
 	pinned := *client
 	pinned.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
-		return fmt.Errorf("could not build the Coolify request")
+		return nil, fmt.Errorf("could not build the Coolify request")
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "piso-coolify")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := pinned.Do(req)
 	if err != nil {
-		return fmt.Errorf("Coolify request failed: %s", TransportMessage(err))
+		return nil, fmt.Errorf("Coolify request failed: %s", TransportMessage(err))
 	}
 	defer resp.Body.Close()
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if readErr != nil || len(raw) > maxBody {
-		return &APIError{Method: method, Path: path, Message: "response could not be read"}
+		return nil, &APIError{Method: method, Path: path, Message: "response could not be read"}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return &APIError{Method: method, Path: path, Status: resp.StatusCode, Message: upstreamMessage(raw)}
+		return nil, &APIError{Method: method, Path: path, Status: resp.StatusCode, Message: upstreamMessage(raw)}
 	}
-	if out == nil {
-		return nil
+	return raw, nil
+}
+
+// RestartApplication restarts an application's containers without rebuilding.
+func RestartApplication(ctx context.Context, client *http.Client, cfg Config, token, uuid string) error {
+	seg, err := safeSegment(uuid)
+	if err != nil {
+		return err
 	}
-	if err := json.Unmarshal(raw, out); err != nil {
-		return &APIError{Method: method, Path: path, Status: resp.StatusCode, Message: "response was not valid JSON"}
+	_, err = request(ctx, client, cfg, token, http.MethodPost, "/applications/"+seg+"/restart", nil, nil)
+	return err
+}
+
+// CancelDeployment cancels a running deployment.
+func CancelDeployment(ctx context.Context, client *http.Client, cfg Config, token, uuid string) error {
+	seg, err := safeSegment(uuid)
+	if err != nil {
+		return err
 	}
-	return nil
+	_, err = request(ctx, client, cfg, token, http.MethodPost, "/deployments/"+seg+"/cancel", nil, nil)
+	return err
+}
+
+// SetCommit points an application at a commit. It is one step of the two-step
+// set-commit-then-deploy flow; the change is durable even if the deploy fails.
+func SetCommit(ctx context.Context, client *http.Client, cfg Config, token, uuid, commit string) error {
+	seg, err := safeSegment(uuid)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(commit) == "" {
+		return fmt.Errorf("commit is required")
+	}
+	body, err := json.Marshal(map[string]string{"git_commit_sha": strings.TrimSpace(commit)})
+	if err != nil {
+		return fmt.Errorf("invalid commit")
+	}
+	_, err = request(ctx, client, cfg, token, http.MethodPatch, "/applications/"+seg, nil, body)
+	return err
+}
+
+// DeploymentTerminal classifies a Coolify deployment status. done reports a
+// terminal state; failed distinguishes success from failure.
+func DeploymentTerminal(status string) (done, failed bool) {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "finished", "success", "succeeded":
+		return true, false
+	case "failed", "error", "cancelled", "canceled":
+		return true, true
+	default:
+		return false, false
+	}
 }
 
 // upstreamMessage extracts Coolify's own error message without echoing the

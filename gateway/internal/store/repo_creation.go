@@ -2,15 +2,18 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"piso/gateway/internal/gitaccess"
 )
 
+// RepoCreationRec is the repo-creation projection of a generic ExternalAction.
+// The dashboard, the MCP tool, and the Git routes still speak this shape; the
+// storage is the shared action record.
 type RepoCreationRec struct {
 	ID           string `json:"id"`
 	RequestID    string `json:"requestId"`
@@ -33,212 +36,197 @@ type RepoCreationRec struct {
 	UpdatedAt  time.Time             `json:"updatedAt"`
 }
 
-func (s *Store) RepoCreations() []RepoCreationRec {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return append([]RepoCreationRec{}, s.state.RepoCreations...)
+const (
+	gitActionKind   = ProviderGit
+	gitActionCreate = ActionCreateRepo
+)
+
+// repoCreationTarget is the pinned payload of a repo-creation action. The host
+// provider, base URL, and token type are snapshotted so a repointed connection
+// is caught before execution.
+type repoCreationTarget struct {
+	HostProvider string             `json:"hostProvider"`
+	BaseURL      string             `json:"baseURL"`
+	TokenType    string             `json:"tokenType"`
+	Creation     gitaccess.Creation `json:"creation"`
 }
-func (s *Store) RepoCreation(id string) (RepoCreationRec, bool) {
-	for _, r := range s.RepoCreations() {
-		if r.ID == id {
-			return r, true
+
+type gitRepoProvider struct{}
+
+func (gitRepoProvider) Kind() string             { return gitActionKind }
+func (gitRepoProvider) Action() string           { return gitActionCreate }
+func (gitRepoProvider) ConnectionKind() string   { return gitaccess.Kind }
+func (gitRepoProvider) Inline() bool             { return true }
+func (gitRepoProvider) InProgressStatus() string { return "creating" }
+func (gitRepoProvider) SuccessStatus() string    { return "created" }
+func (gitRepoProvider) Automatic(secret SecretRec) bool {
+	return secret.Git != nil && secret.Git.AllowRepoCreationWithoutApproval
+}
+
+func (gitRepoProvider) Validate(target json.RawMessage) error {
+	t, err := decodeRepoCreationTarget(target)
+	if err != nil {
+		return err
+	}
+	return t.Creation.Validate()
+}
+
+func (gitRepoProvider) Revalidate(secret SecretRec, rec ExternalActionRec, human bool) error {
+	t, err := decodeRepoCreationTarget(rec.Target)
+	if err != nil {
+		return err
+	}
+	if secret.Kind != gitaccess.Kind || secret.Git == nil {
+		return fmt.Errorf("Git connection is unavailable to this worker")
+	}
+	if secret.Git.Provider != t.HostProvider || secret.Git.BaseURL != t.BaseURL || secret.Git.TokenType != t.TokenType {
+		return fmt.Errorf("Git connection destination changed; creation was not attempted")
+	}
+	if !human && !secret.Git.AllowRepoCreationWithoutApproval {
+		return fmt.Errorf("Git connection no longer allows creation without approval")
+	}
+	return nil
+}
+
+func (gitRepoProvider) Execute(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec) (json.RawMessage, error) {
+	t, err := decodeRepoCreationTarget(rec.Target)
+	if err != nil {
+		return nil, err
+	}
+	repo, err := gitaccess.Create(ctx, client, *secret.Git, secret.Value, secret.ID, t.Creation)
+	if err != nil {
+		var ce *gitaccess.CreationError
+		if errors.As(err, &ce) {
+			return nil, &ActionError{Retryable: ce.Retryable, Ambiguous: ce.Ambiguous, Err: err}
+		}
+		return nil, err
+	}
+	return json.Marshal(repo)
+}
+
+func init() { registerActionProvider(gitRepoProvider{}) }
+
+func decodeRepoCreationTarget(target json.RawMessage) (repoCreationTarget, error) {
+	var t repoCreationTarget
+	if err := json.Unmarshal(target, &t); err != nil {
+		return t, fmt.Errorf("invalid repository creation target")
+	}
+	return t, nil
+}
+
+// repoCreationView projects an action back to the shape the Git surface
+// exposes. A record that is not a repo creation is dropped.
+func repoCreationView(rec ExternalActionRec) (RepoCreationRec, bool) {
+	if rec.Provider != gitActionKind || rec.Action != gitActionCreate {
+		return RepoCreationRec{}, false
+	}
+	t, err := decodeRepoCreationTarget(rec.Target)
+	if err != nil {
+		return RepoCreationRec{}, false
+	}
+	out := RepoCreationRec{
+		ID: rec.ID, RequestID: rec.RequestID, Worker: rec.Worker, Slug: rec.Slug,
+		ConnectionID: rec.ConnectionID, Provider: t.HostProvider, BaseURL: t.BaseURL,
+		TokenType: t.TokenType, Creation: t.Creation, Rationale: rec.Rationale,
+		Revision: rec.Revision, Status: rec.Status, Automatic: rec.Automatic,
+		Approved: rec.Approved, Retryable: rec.Retryable, Error: rec.Error,
+		CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt,
+	}
+	if len(rec.Result) > 0 {
+		var repo gitaccess.Repository
+		if json.Unmarshal(rec.Result, &repo) == nil {
+			out.Repository = &repo
 		}
 	}
-	return RepoCreationRec{}, false
+	return out, true
+}
+
+func (s *Store) RepoCreations() []RepoCreationRec {
+	out := []RepoCreationRec{}
+	for _, rec := range s.ExternalActions() {
+		if view, ok := repoCreationView(rec); ok {
+			out = append(out, view)
+		}
+	}
+	return out
+}
+
+func (s *Store) RepoCreation(id string) (RepoCreationRec, bool) {
+	rec, ok := s.ExternalAction(id)
+	if !ok {
+		return RepoCreationRec{}, false
+	}
+	return repoCreationView(rec)
 }
 
 // ProposeRepoCreation pins the destination at submission and namespaces retry
 // keys by caller. Identical retries are reads, never fresh execution attempts.
 func (s *Store) ProposeRepoCreation(caller WorkerRec, requestID, connectionID string, in gitaccess.Creation, rationale string) (RepoCreationRec, bool, error) {
-	if err := in.Validate(); err != nil {
-		return RepoCreationRec{}, false, err
-	}
-	if requestID == "" || len(requestID) > 128 || strings.ContainsAny(requestID, "\x00\r\n") || strings.TrimSpace(rationale) == "" || len(rationale) > 10000 {
-		return RepoCreationRec{}, false, fmt.Errorf("requestId (maximum 128 bytes) and rationale (maximum 10000 bytes) required")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, r := range s.state.RepoCreations {
-		if r.Worker != caller.Name || r.RequestID != requestID {
-			continue
-		}
-		if r.ConnectionID != connectionID || r.Creation != in || r.Rationale != rationale {
-			return RepoCreationRec{}, false, fmt.Errorf("requestId already belongs to a different repository creation payload")
-		}
-		return r, false, nil
-	}
-	if caller.InternetDisabled {
-		return RepoCreationRec{}, false, fmt.Errorf("internet access is disabled for this worker")
-	}
-	var secret SecretRec
-	found := false
-	for _, r := range s.state.Secrets {
-		if r.ID == connectionID {
-			secret = r
-			found = true
-			break
-		}
-	}
-	if !found || secret.Kind != gitaccess.Kind || secret.Git == nil || !s.secretVisibleLocked(secret, caller.Slug) {
+	secret, ok := s.SecretByID(connectionID)
+	if !ok || secret.Kind != gitaccess.Kind || secret.Git == nil {
 		return RepoCreationRec{}, false, fmt.Errorf("Git connection is unavailable to this worker")
 	}
-	now := time.Now().UTC()
-	r := RepoCreationRec{ID: "repo_" + randID(), RequestID: requestID, Worker: caller.Name, Slug: caller.Slug, ConnectionID: connectionID, Provider: secret.Git.Provider, BaseURL: secret.Git.BaseURL, TokenType: secret.Git.TokenType, Creation: in, Rationale: rationale, Revision: 1, Status: "proposed", Automatic: secret.Git.AllowRepoCreationWithoutApproval, CreatedAt: now, UpdatedAt: now}
-	if r.Automatic {
-		r.Status = "ready"
+	target, err := json.Marshal(repoCreationTarget{
+		HostProvider: secret.Git.Provider,
+		BaseURL:      secret.Git.BaseURL,
+		TokenType:    secret.Git.TokenType,
+		Creation:     in,
+	})
+	if err != nil {
+		return RepoCreationRec{}, false, fmt.Errorf("invalid repository creation target")
 	}
-	s.state.RepoCreations = append(s.state.RepoCreations, r)
-	if err := s.save(); err != nil {
-		s.state.RepoCreations = s.state.RepoCreations[:len(s.state.RepoCreations)-1]
-		return RepoCreationRec{}, false, fmt.Errorf("could not persist repository creation request")
+	rec, created, err := s.ProposeExternalAction(caller, gitActionKind, gitActionCreate, requestID, connectionID, target, rationale)
+	if err != nil {
+		return RepoCreationRec{}, false, err
 	}
-	return r, true, nil
+	view, ok := repoCreationView(rec)
+	if !ok {
+		return RepoCreationRec{}, false, fmt.Errorf("could not read the repository creation proposal")
+	}
+	return view, created, nil
 }
 
-// ExecuteRepoCreation durably marks execution before touching the provider.
-// The exact revision is approved by the host; workers cannot approve or retry.
 func (s *Store) ExecuteRepoCreation(ctx context.Context, client *http.Client, id string, revision int, human bool) (RepoCreationRec, error) {
-	s.mu.Lock()
-	idx := -1
-	for i, r := range s.state.RepoCreations {
-		if r.ID == id {
-			idx = i
-			break
-		}
+	rec, err := s.ExecuteExternalAction(ctx, client, id, revision, human)
+	view, ok := repoCreationView(rec)
+	if !ok {
+		return RepoCreationRec{}, err
 	}
-	if idx < 0 {
-		s.mu.Unlock()
-		return RepoCreationRec{}, fmt.Errorf("repository request not found")
-	}
-	r := s.state.RepoCreations[idx]
-	if r.Revision != revision {
-		s.mu.Unlock()
-		return r, fmt.Errorf("repository request revision changed; reopen the card")
-	}
-	if r.Status == "created" {
-		s.mu.Unlock()
-		return r, nil
-	}
-	allowed := human && (r.Status == "proposed" || r.Status == "failed" && r.Retryable) || !human && r.Automatic && r.Status == "ready"
-	if !allowed {
-		s.mu.Unlock()
-		return r, fmt.Errorf("repository request cannot execute in its current state")
-	}
-	var secret SecretRec
-	for _, sr := range s.state.Secrets {
-		if sr.ID == r.ConnectionID {
-			secret = sr
-			break
-		}
-	}
-	valid := secret.Kind == gitaccess.Kind && secret.Git != nil && s.secretVisibleLocked(secret, r.Slug)
-	if valid {
-		valid = secret.Git.Provider == r.Provider && secret.Git.BaseURL == r.BaseURL && secret.Git.TokenType == r.TokenType
-	}
-	if valid && !human {
-		valid = secret.Git.AllowRepoCreationWithoutApproval
-	}
-	for _, w := range s.state.Workers {
-		if w.Name == r.Worker && w.InternetDisabled {
-			valid = false
-		}
-	}
-	if !valid {
-		s.mu.Unlock()
-		return r, fmt.Errorf("Git connection, worker access, or destination changed; creation was not attempted")
-	}
-	old := r
-	r.Approved = human || r.Approved
-	r.Status = "creating"
-	r.Error = ""
-	r.Retryable = false
-	r.Revision++
-	r.UpdatedAt = time.Now().UTC()
-	s.state.RepoCreations[idx] = r
-	if err := s.save(); err != nil {
-		s.state.RepoCreations[idx] = old
-		s.mu.Unlock()
-		return old, fmt.Errorf("could not persist execution; creation was not attempted")
-	}
-	s.mu.Unlock()
-	repo, createErr := gitaccess.Create(ctx, client, *secret.Git, secret.Value, secret.ID, r.Creation)
-	r.Status = "created"
-	r.Repository = &repo
-	if createErr != nil {
-		r.Repository = nil
-		r.Status = "failed"
-		r.Error = createErr.Error()
-		var e *gitaccess.CreationError
-		if errors.As(createErr, &e) {
-			r.Retryable = e.Retryable
-			if e.Ambiguous {
-				r.Status = "unknown"
-			}
-		}
-	}
-	r.Revision++
-	r.UpdatedAt = time.Now().UTC()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	previous := s.state.RepoCreations[idx]
-	s.state.RepoCreations[idx] = r
-	if err := s.save(); err != nil {
-		s.state.RepoCreations[idx] = previous
-		return previous, fmt.Errorf("could not persist creation outcome; inspect the Git server before taking further action")
-	}
-	kind := ActivityKindMilestone
-	text := "Created Git repository"
-	if createErr != nil {
-		kind = ActivityKindNote
-		text = "Git repository creation failed; inspect the request result"
-	}
-	// InsertActivity has its own database/topic locks, not the store mutex.
-	if s.activitiesDB != nil {
-		_, _ = s.InsertActivity(Activity{Worker: r.Worker, Slug: r.Slug, Kind: kind, Text: text})
-	}
-	return r, nil
+	return view, err
 }
 
 func (s *Store) RejectRepoCreation(id string, revision int) (RepoCreationRec, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i, r := range s.state.RepoCreations {
-		if r.ID != id {
-			continue
-		}
-		if r.Revision != revision || r.Status != "proposed" {
-			return r, fmt.Errorf("repository request is no longer undecided; reopen the card")
-		}
-		old := r
-		r.Status = "rejected"
-		r.Revision++
-		r.UpdatedAt = time.Now().UTC()
-		s.state.RepoCreations[i] = r
-		if err := s.save(); err != nil {
-			s.state.RepoCreations[i] = old
-			return old, err
-		}
-		return r, nil
+	rec, err := s.RejectExternalAction(id, revision)
+	view, ok := repoCreationView(rec)
+	if !ok {
+		return RepoCreationRec{}, err
 	}
-	return RepoCreationRec{}, fmt.Errorf("repository request not found")
+	return view, err
 }
 
-// RecoverRepoCreations never replays a mutation after a gateway restart.
-func (s *Store) recoverRepoCreations() error {
-	changed := false
-	for i, r := range s.state.RepoCreations {
-		if r.Status != "creating" {
-			continue
+// toExternalAction converts a legacy repo-creation row. It is used only by the
+// v14→v15 migration.
+func (r RepoCreationRec) toExternalAction() (ExternalActionRec, bool) {
+	target, err := json.Marshal(repoCreationTarget{
+		HostProvider: r.Provider,
+		BaseURL:      r.BaseURL,
+		TokenType:    r.TokenType,
+		Creation:     r.Creation,
+	})
+	if err != nil {
+		return ExternalActionRec{}, false
+	}
+	out := ExternalActionRec{
+		ID: r.ID, RequestID: r.RequestID, Worker: r.Worker, Slug: r.Slug,
+		ConnectionID: r.ConnectionID, Provider: gitActionKind, Action: gitActionCreate,
+		Target: target, Rationale: r.Rationale, Revision: r.Revision, Status: r.Status,
+		Automatic: r.Automatic, Approved: r.Approved, Retryable: r.Retryable, Error: r.Error,
+		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+	}
+	if r.Repository != nil {
+		if raw, err := json.Marshal(r.Repository); err == nil {
+			out.Result = raw
 		}
-		r.Status = "unknown"
-		r.Error = "Gateway restarted during repository creation. Inspect the Git server; this request will not be retried."
-		r.Retryable = false
-		r.Revision++
-		s.state.RepoCreations[i] = r
-		changed = true
 	}
-	if changed {
-		return s.save()
-	}
-	return nil
+	return out, true
 }

@@ -224,6 +224,15 @@ func (s *Store) SecretAssignedToWorker(rec SecretRec, slug string) bool {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.secretAssignedLocked(rec, slug)
+}
+
+// secretAssignedLocked is SecretAssignedToWorker for a caller that already
+// holds the store lock.
+func (s *Store) secretAssignedLocked(rec SecretRec, slug string) bool {
+	if rec.ScopeUnresolved || rec.Revoked {
+		return false
+	}
 	return secretScopeRank(rec, s.accessLocked(slug)) != secretRankInvisible
 }
 

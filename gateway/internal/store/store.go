@@ -24,7 +24,7 @@ import (
 
 // CurrentStateVersion is written into state.json. Bump when adding a
 // migration in applyMigrations.
-const CurrentStateVersion = 14
+const CurrentStateVersion = 15
 
 // State is the persisted configuration.
 type State struct {
@@ -39,7 +39,8 @@ type State struct {
 	Domains          []DomainRec         `json:"domains"`
 	Exceptions       []ExceptionRec      `json:"exceptions"`
 	Routes           []RouteRec          `json:"routes"`
-	RepoCreations    []RepoCreationRec   `json:"repoCreations,omitempty"`
+	RepoCreations    []RepoCreationRec   `json:"repoCreations,omitempty"` // legacy: migrated into ExternalActions on load
+	ExternalActions  []ExternalActionRec `json:"externalActions,omitempty"`
 	IngressRequests  []IngressRequestRec `json:"ingressRequests,omitempty"`
 	Workers          []WorkerRec         `json:"workers,omitempty"`
 	// SecretLinks holds user-confirmed cross-gateway secret shares; see
@@ -463,7 +464,7 @@ func New(path, logPath, patternsPath, activitiesPath string, maxLog int) (*Store
 	if err := s.load(); err != nil {
 		return nil, err
 	}
-	if err := s.recoverRepoCreations(); err != nil {
+	if err := s.recoverExternalActions(); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {

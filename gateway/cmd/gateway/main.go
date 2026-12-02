@@ -123,6 +123,7 @@ func main() {
 	go technocore.Run(st, srv.DataDir)
 	go srv.RunAIBoostSharing(context.Background())
 	go srv.RunProviderPricing(context.Background())
+	go srv.RunExternalActions(context.Background())
 	// The Telegram front door polls only while a bot token is stored and this
 	// gateway holds the poller lease; with neither it idles, so this is
 	// unconditional.

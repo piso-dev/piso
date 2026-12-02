@@ -114,6 +114,97 @@ func (s *Server) registerCoolify(mux *http.ServeMux) {
 		}
 		w.WriteHeader(204)
 	})
+
+	// Deployment proposals. These are the human control plane only: a worker
+	// can propose and read its own request, never approve or execute one.
+	mux.HandleFunc("GET /api/v1/coolify/deployments", func(w http.ResponseWriter, r *http.Request) {
+		out := []coolifyDeployment{}
+		for _, rec := range s.Store.ExternalActionsByProvider(store.ProviderCoolify) {
+			out = append(out, coolifyDeploymentView(rec))
+		}
+		writeJSON(w, 200, out)
+	})
+	for _, decision := range []string{"approve", "retry", "reject"} {
+		mux.HandleFunc("POST /api/v1/coolify/deployments/{id}/"+decision, func(w http.ResponseWriter, r *http.Request) {
+			var in struct {
+				ExpectedRevision int `json:"expectedRevision"`
+			}
+			dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+			dec.DisallowUnknownFields()
+			if dec.Decode(&in) != nil || in.ExpectedRevision < 1 {
+				writeJSON(w, 400, map[string]string{"error": "expectedRevision required"})
+				return
+			}
+			row, ok := s.Store.ExternalAction(r.PathValue("id"))
+			if !ok || row.Provider != store.ProviderCoolify {
+				writeJSON(w, 404, map[string]string{"error": "deployment proposal not found"})
+				return
+			}
+			var err error
+			if decision == "reject" {
+				row, err = s.Store.RejectExternalAction(row.ID, in.ExpectedRevision)
+			} else {
+				ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+				defer cancel()
+				row, err = s.Store.ApproveExternalAction(ctx, s.httpClient(), row.ID, in.ExpectedRevision)
+			}
+			if err != nil {
+				writeJSON(w, 409, map[string]any{"error": err.Error(), "request": coolifyDeploymentView(row)})
+				return
+			}
+			if row.Error != "" {
+				writeJSON(w, 502, map[string]any{"error": row.Error, "request": coolifyDeploymentView(row)})
+				return
+			}
+			writeJSON(w, 200, coolifyDeploymentView(row))
+		})
+	}
+}
+
+// coolifyDeployment is the dashboard shape of a deployment proposal: the
+// pinned target, its state, and the provider result.
+func coolifyDeploymentView(rec store.ExternalActionRec) coolifyDeployment {
+	var target struct {
+		ApplicationUUID string `json:"applicationUuid"`
+		Commit          string `json:"commit"`
+		Revision        string `json:"revision"`
+		DeploymentUUID  string `json:"deploymentUuid"`
+	}
+	_ = json.Unmarshal(rec.Target, &target)
+	var result struct {
+		DeploymentUUID string `json:"deploymentUuid"`
+	}
+	_ = json.Unmarshal(rec.Result, &result)
+	deploymentUUID := result.DeploymentUUID
+	if deploymentUUID == "" {
+		deploymentUUID = target.DeploymentUUID
+	}
+	return coolifyDeployment{
+		ID: rec.ID, Action: rec.Action, Status: rec.Status, Worker: rec.Worker, Slug: rec.Slug,
+		Rationale: rec.Rationale, Revision: rec.Revision, Automatic: rec.Automatic,
+		Retryable: rec.Retryable, Error: rec.Error, ApplicationUUID: target.ApplicationUUID,
+		Commit: target.Commit, ObservedRevision: target.Revision, DeploymentUUID: deploymentUUID,
+		CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt,
+	}
+}
+
+type coolifyDeployment struct {
+	ID               string    `json:"id"`
+	Action           string    `json:"action"`
+	Status           string    `json:"status"`
+	Worker           string    `json:"worker"`
+	Slug             string    `json:"slug"`
+	Rationale        string    `json:"rationale"`
+	Revision         int       `json:"revision"`
+	Automatic        bool      `json:"automatic"`
+	Retryable        bool      `json:"retryable"`
+	Error            string    `json:"error,omitempty"`
+	ApplicationUUID  string    `json:"applicationUuid"`
+	Commit           string    `json:"commit"`
+	ObservedRevision string    `json:"observedRevision"`
+	DeploymentUUID   string    `json:"deploymentUuid,omitempty"`
+	CreatedAt        time.Time `json:"createdAt"`
+	UpdatedAt        time.Time `json:"updatedAt"`
 }
 
 func (s *Server) handleSaveCoolify(w http.ResponseWriter, r *http.Request) {

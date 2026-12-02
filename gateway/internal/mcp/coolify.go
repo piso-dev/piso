@@ -76,6 +76,88 @@ func (h *Handler) registerCoolify() {
 		Call: h.toolCoolifyDeploymentGet,
 	})
 	h.Register(Tool{
+		Name:        "coolify_propose_deploy",
+		Description: "Propose deploying one Coolify application at a pinned commit. This writes a durable proposal a human approves; it makes no Coolify mutation. The gateway reads the application to pin the exact revision and refuses if the application is not configured for the commit you name. Reuse requestId after a lost response: an identical retry reads the stored proposal and never creates a second one.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"requestId":       map[string]any{"type": "string"},
+				"applicationUuid": map[string]any{"type": "string"},
+				"commit":          map[string]any{"type": "string", "description": "The full commit the application is configured for."},
+				"rationale":       map[string]any{"type": "string"},
+				"force":           map[string]any{"type": "boolean"},
+				"connectionId":    connectionProp,
+			},
+			"required":             []string{"requestId", "applicationUuid", "commit", "rationale"},
+			"additionalProperties": false,
+		},
+		Write: true,
+		Call:  h.toolCoolifyProposeDeploy,
+	})
+	h.Register(Tool{
+		Name:        "coolify_propose_restart",
+		Description: "Propose restarting one Coolify application's containers. Writes a durable proposal a human approves; makes no Coolify mutation.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"requestId":       map[string]any{"type": "string"},
+				"applicationUuid": map[string]any{"type": "string"},
+				"rationale":       map[string]any{"type": "string"},
+				"connectionId":    connectionProp,
+			},
+			"required":             []string{"requestId", "applicationUuid", "rationale"},
+			"additionalProperties": false,
+		},
+		Write: true,
+		Call:  h.toolCoolifyProposeRestart,
+	})
+	h.Register(Tool{
+		Name:        "coolify_propose_cancel",
+		Description: "Propose cancelling a running Coolify deployment. Writes a durable proposal a human approves; makes no Coolify mutation.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"requestId":      map[string]any{"type": "string"},
+				"deploymentUuid": map[string]any{"type": "string"},
+				"rationale":      map[string]any{"type": "string"},
+				"connectionId":   connectionProp,
+			},
+			"required":             []string{"requestId", "deploymentUuid", "rationale"},
+			"additionalProperties": false,
+		},
+		Write: true,
+		Call:  h.toolCoolifyProposeCancel,
+	})
+	h.Register(Tool{
+		Name:        "coolify_propose_set_commit",
+		Description: "Propose pointing one Coolify application at a commit and deploying it. Writes a durable proposal a human approves; makes no Coolify mutation. The commit change is durable even if the deployment fails.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"requestId":       map[string]any{"type": "string"},
+				"applicationUuid": map[string]any{"type": "string"},
+				"commit":          map[string]any{"type": "string"},
+				"rationale":       map[string]any{"type": "string"},
+				"connectionId":    connectionProp,
+			},
+			"required":             []string{"requestId", "applicationUuid", "commit", "rationale"},
+			"additionalProperties": false,
+		},
+		Write: true,
+		Call:  h.toolCoolifyProposeSetCommit,
+	})
+	h.Register(Tool{
+		Name:        "coolify_deployment_status",
+		Description: "Read the durable state of your own deployment proposal. Cannot approve, retry, or see the token.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"properties":           map[string]any{"id": map[string]any{"type": "string"}},
+			"required":             []string{"id"},
+			"additionalProperties": false,
+		},
+		Call: h.toolCoolifyDeploymentStatus,
+	})
+	h.Register(Tool{
 		Name:        "coolify_logs_get",
 		Description: "Read the most recent log lines for one Coolify application. The line count is clamped to 1000. Bearer tokens and obvious password assignments are redacted on a best-effort basis, so the result is not guaranteed free of secrets. Read-only.",
 		InputSchema: map[string]any{
@@ -328,6 +410,204 @@ func (h *Handler) toolCoolifyLogsGet(caller store.WorkerRec, args json.RawMessag
 		return nil, &rpcError{Code: codeServer, Message: err.Error()}
 	}
 	return logs, nil
+}
+
+func (h *Handler) toolCoolifyProposeDeploy(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		RequestID       string `json:"requestId"`
+		ApplicationUUID string `json:"applicationUuid"`
+		Commit          string `json:"commit"`
+		Rationale       string `json:"rationale"`
+		Force           bool   `json:"force"`
+		ConnectionID    string `json:"connectionId"`
+	}
+	if err := coolifyArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(in.ApplicationUUID) == "" || strings.TrimSpace(in.Commit) == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "applicationUuid and commit are required"}
+	}
+	if rpcErr := h.coolifyCaller(caller); rpcErr != nil {
+		return nil, rpcErr
+	}
+	rec, rpcErr := h.coolifyConnectionFor(caller, in.ConnectionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	cfg, err := rec.Coolify.Normalize()
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), coolify.Timeout)
+	defer cancel()
+	// Read the application so the proposal pins verified state, not a
+	// worker-supplied revision.
+	app, err := coolify.GetApplication(ctx, h.CoolifyHTTPClient, cfg, rec.Value, in.ApplicationUUID)
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	if !strings.EqualFold(app.GitCommitSHA, strings.TrimSpace(in.Commit)) {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "the application is configured for a different commit; propose the deployed commit or set it first"}
+	}
+	target, err := json.Marshal(map[string]any{
+		"applicationUuid": app.UUID,
+		"commit":          app.GitCommitSHA,
+		"revision":        app.Revision,
+		"force":           in.Force,
+	})
+	if err != nil {
+		return nil, &rpcError{Code: codeInternal, Message: "could not build the deployment proposal"}
+	}
+	proposal, created, err := h.Store.ProposeExternalAction(caller, store.ProviderCoolify, store.ActionDeploy, in.RequestID, rec.ID, target, in.Rationale)
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	_ = created
+	return coolifyDeploymentView(proposal), nil
+}
+
+func (h *Handler) toolCoolifyDeploymentStatus(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		ID string `json:"id"`
+	}
+	if err := coolifyArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if h.Store == nil {
+		return nil, &rpcError{Code: codeInternal, Message: "Coolify access unavailable"}
+	}
+	rec, ok := h.Store.ExternalAction(in.ID)
+	if !ok || rec.Worker != caller.Name || rec.Provider != store.ProviderCoolify {
+		return nil, &rpcError{Code: codeServer, Message: "deployment request not found"}
+	}
+	return coolifyDeploymentView(rec), nil
+}
+
+func (h *Handler) toolCoolifyProposeRestart(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		RequestID       string `json:"requestId"`
+		ApplicationUUID string `json:"applicationUuid"`
+		Rationale       string `json:"rationale"`
+		ConnectionID    string `json:"connectionId"`
+	}
+	if err := coolifyArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(in.ApplicationUUID) == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "applicationUuid is required"}
+	}
+	return h.proposeCoolifyAction(caller, store.ActionRestart, in.RequestID, in.ConnectionID, in.Rationale, func(app coolify.Application) (map[string]any, error) {
+		return map[string]any{"applicationUuid": app.UUID}, nil
+	}, in.ApplicationUUID)
+}
+
+func (h *Handler) toolCoolifyProposeCancel(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		RequestID      string `json:"requestId"`
+		DeploymentUUID string `json:"deploymentUuid"`
+		Rationale      string `json:"rationale"`
+		ConnectionID   string `json:"connectionId"`
+	}
+	if err := coolifyArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(in.DeploymentUUID) == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "deploymentUuid is required"}
+	}
+	return h.proposeCoolifyAction(caller, store.ActionCancel, in.RequestID, in.ConnectionID, in.Rationale, func(coolify.Application) (map[string]any, error) {
+		return map[string]any{"deploymentUuid": in.DeploymentUUID}, nil
+	}, "")
+}
+
+func (h *Handler) toolCoolifyProposeSetCommit(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		RequestID       string `json:"requestId"`
+		ApplicationUUID string `json:"applicationUuid"`
+		Commit          string `json:"commit"`
+		Rationale       string `json:"rationale"`
+		ConnectionID    string `json:"connectionId"`
+	}
+	if err := coolifyArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(in.ApplicationUUID) == "" || strings.TrimSpace(in.Commit) == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "applicationUuid and commit are required"}
+	}
+	return h.proposeCoolifyAction(caller, store.ActionSetCommit, in.RequestID, in.ConnectionID, in.Rationale, func(app coolify.Application) (map[string]any, error) {
+		return map[string]any{"applicationUuid": app.UUID, "commit": strings.TrimSpace(in.Commit)}, nil
+	}, in.ApplicationUUID)
+}
+
+// proposeCoolifyAction resolves the connection, optionally reads the
+// application to pin verified state, builds the provider target, and stores a
+// proposal. It performs no mutation.
+func (h *Handler) proposeCoolifyAction(caller store.WorkerRec, action, requestID, connectionID, rationale string, target func(coolify.Application) (map[string]any, error), applicationUUID string) (any, *rpcError) {
+	if rpcErr := h.coolifyCaller(caller); rpcErr != nil {
+		return nil, rpcErr
+	}
+	rec, rpcErr := h.coolifyConnectionFor(caller, connectionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	cfg, err := rec.Coolify.Normalize()
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), coolify.Timeout)
+	defer cancel()
+	app := coolify.Application{}
+	if strings.TrimSpace(applicationUUID) != "" {
+		app, err = coolify.GetApplication(ctx, h.CoolifyHTTPClient, cfg, rec.Value, applicationUUID)
+		if err != nil {
+			return nil, &rpcError{Code: codeServer, Message: err.Error()}
+		}
+	}
+	fields, err := target(app)
+	if err != nil {
+		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
+	}
+	body, err := json.Marshal(fields)
+	if err != nil {
+		return nil, &rpcError{Code: codeInternal, Message: "could not build the proposal"}
+	}
+	proposal, _, err := h.Store.ProposeExternalAction(caller, store.ProviderCoolify, action, requestID, rec.ID, body, rationale)
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	return coolifyDeploymentView(proposal), nil
+}
+
+// coolifyDeploymentView is the worker-facing shape of a deployment proposal:
+// the pinned target, its state, and the provider result. No token, no raw
+// provider object.
+func coolifyDeploymentView(rec store.ExternalActionRec) map[string]any {
+	var target struct {
+		ApplicationUUID string `json:"applicationUuid"`
+		Commit          string `json:"commit"`
+		Revision        string `json:"revision"`
+		DeploymentUUID  string `json:"deploymentUuid"`
+	}
+	_ = json.Unmarshal(rec.Target, &target)
+	var result struct {
+		DeploymentUUID string `json:"deploymentUuid"`
+	}
+	_ = json.Unmarshal(rec.Result, &result)
+	if result.DeploymentUUID == "" {
+		result.DeploymentUUID = target.DeploymentUUID
+	}
+	return map[string]any{
+		"id":              rec.ID,
+		"action":          rec.Action,
+		"status":          rec.Status,
+		"applicationUuid": target.ApplicationUUID,
+		"commit":          target.Commit,
+		"revision":        target.Revision,
+		"deploymentUuid":  result.DeploymentUUID,
+		"retryable":       rec.Retryable,
+		"error":           rec.Error,
+		"createdAt":       rec.CreatedAt,
+		"updatedAt":       rec.UpdatedAt,
+	}
 }
 
 // coolifyCaller applies the checks every single-resource Coolify tool needs.

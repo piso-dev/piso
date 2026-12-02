@@ -2861,6 +2861,7 @@
         mcpPending: "mcp/pending",
         git: "git",
         coolify: "coolify",
+        coolifyDeployments: "coolify/deployments",
         repoCreations: "git/repo-creations",
         connections: "connections",
         aiBoost: "ai-boost",
@@ -3704,7 +3705,8 @@
           list("asks").length +
           list("plans").length +
           list("mcpPending").length +
-          list("repoCreations").filter(r => ["proposed", "failed", "unknown", "creating"].includes(r.status)).length;
+          list("repoCreations").filter(r => ["proposed", "failed", "unknown", "creating"].includes(r.status)).length +
+          list("coolifyDeployments").filter(r => ["proposed", "failed", "unknown"].includes(r.status)).length;
         $("#attentionCount").textContent = n || "";
         $("#blockedCount").textContent =
           list("requests").filter((r) => r.action === "block").length || "";
@@ -4324,11 +4326,47 @@
           await changed(["repoCreations", "activities"]);
         }
       }
+      function deploymentCard(r) {
+        const kind = r.action === "restart" ? "Restart" : r.action === "cancel" ? "Cancel deployment" : r.action === "set_commit" ? "Set commit and deploy" : "Deploy";
+        const subject = r.action === "cancel" ? (r.deploymentUuid || "") : (r.applicationUuid || "");
+        const status = r.status === "failed" ? "Approved · Failed" : r.status === "deploying" ? "Approved · Deploying" : r.status === "approved" ? "Approved · Queued" : r.status === "unknown" ? "Outcome unknown" : r.status === "succeeded" ? "Succeeded" : r.status === "restarted" ? "Restarted" : r.status === "cancelled" ? "Cancelled" : r.status;
+        const isDeploy = r.action === "deploy" || r.action === "set_commit";
+        const verbs = r.status === "proposed" ? button("Approve", "deploy-approve", r.id, "primary") + button("Reject", "deploy-reject", r.id) : r.status === "failed" && r.retryable ? button("Retry approved action", "deploy-retry", r.id) : "";
+        return `<article class="card inbox" data-type="proposal" data-key="deploy-${esc(r.id)}">
+          <div class="card-top"><span class="card-title">${esc(kind)} ${esc(subject)}</span></div>
+          <div class="card-kicker">${typeChip(r.action === "deploy" ? "deployment" : r.action)}${badge(status, r.error ? "bad" : "info")}<span>${esc(r.slug || "")}</span></div>
+          ${isDeploy ? `<p class="card-note"><code>${esc(r.commit || "")}</code> · revision ${esc(String(r.revision))}</p>` : ""}
+          <p>${esc(r.rationale || "")}</p>
+          ${r.error ? `<p class="notice error" role="alert">${esc(r.error)}</p>` : ""}
+          ${r.status === "deploying" ? '<p class="card-note">The gateway is running this action. Do not resubmit; wait for the result.</p>' : ""}
+          ${r.deploymentUuid && r.action !== "cancel" ? `<p class="card-note">Deployment <code>${esc(r.deploymentUuid)}</code></p>` : ""}
+          <div class="card-actions">${verbs}</div></article>`;
+      }
+      const deployDecisionBusy = new Set();
+      async function deploymentDecision(name, id, source) {
+        if (deployDecisionBusy.has(id)) return;
+        const r = list("coolifyDeployments").find(r => r.id === id);
+        if (!r) return;
+        deployDecisionBusy.add(id);
+        if (source) source.disabled = true;
+        try {
+          await api("coolify/deployments/" + enc(id) + "/" + name, "POST", {expectedRevision: r.revision}, 35000);
+          notify(name === "reject" ? "Deployment proposal rejected." : name === "retry" ? "Deployment re-queued." : "Deployment approved.");
+        } catch (error) {
+          if (error.body?.request) data.coolifyDeployments = list("coolifyDeployments").map(r => r.id === id ? error.body.request : r);
+          notify(error.message);
+        } finally {
+          deployDecisionBusy.delete(id);
+          await changed(["coolifyDeployments", "activities"]);
+        }
+      }
       function inboxCards() {
         const cards = [];
         const seen = new Set();
         for (const r of list("repoCreations"))
           if (["proposed", "failed", "unknown"].includes(r.status)) cards.push(repoCreationCard(r));
+        for (const r of list("coolifyDeployments"))
+          if (["proposed", "failed", "unknown"].includes(r.status)) cards.push(deploymentCard(r));
         for (const a of list("asks")) {
           const task = a.taskId ? allBoardTasks().find((t) => t.id === a.taskId) : null;
           if (task && !seen.has(task.id)) {
@@ -4368,9 +4406,9 @@
           {def: BOARD[0], cards: inboxCards()},
           {def: BOARD[1], cards: queued.map((t) => taskCard(t))},
           {def: BOARD[2], cards: taskUI.active.filter(paused).map((t) => taskCard(t))},
-          {def: BOARD[3], cards: [...byStatus("working"), ...list("repoCreations").filter(r => r.status === "creating").map(repoCreationCard)]},
+          {def: BOARD[3], cards: [...byStatus("working"), ...list("repoCreations").filter(r => r.status === "creating").map(repoCreationCard), ...list("coolifyDeployments").filter(r => ["approved", "deploying"].includes(r.status)).map(deploymentCard)]},
           {def: BOARD[4], cards: byStatus("waiting")},
-          {def: BOARD[5], cards: [...taskUI.finished.map((t) => taskCard(t)), ...list("repoCreations").filter(r => ["created", "rejected"].includes(r.status)).map(repoCreationCard)]},
+          {def: BOARD[5], cards: [...taskUI.finished.map((t) => taskCard(t)), ...list("repoCreations").filter(r => ["created", "rejected"].includes(r.status)).map(repoCreationCard), ...list("coolifyDeployments").filter(r => ["succeeded", "rejected"].includes(r.status)).map(deploymentCard)]},
         ];
       }
       function boardMarkup() {
@@ -8783,6 +8821,7 @@ function gitBindInputs() {
         if (name === "rail-toggle") return toggleRail();
         if (name === "tabs-toggle") return toggleTabs();
         if (["repo-approve", "repo-reject", "repo-retry"].includes(name)) return repoDecision(name.slice(5), id, source);
+        if (["deploy-approve", "deploy-reject", "deploy-retry"].includes(name)) return deploymentDecision(name.slice(7), id, source);
         if (name === "git-capabilities") return gitShowCapabilities(id);
         if (name === "coolify-capabilities") return coolifyShowCapabilities(id);
         if (name === "coolify-add" || name === "coolify-edit") { $('#coolify-wizard')?.remove(); return coolifyStart(id); }
@@ -9271,6 +9310,7 @@ function gitBindInputs() {
               "mcpPending",
               "git",
               "coolify",
+              "coolifyDeployments",
               "repoCreations",
               "connections",
               "aiBoost",
