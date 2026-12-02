@@ -231,10 +231,14 @@ func ListDatabases(ctx context.Context, client *http.Client, cfg Config, token s
 	}
 	out := make([]Database, 0, len(wire))
 	for _, w := range wire {
-		out = append(out, Database{UUID: w.UUID, Name: w.Name, DatabaseType: w.DatabaseType, Status: w.Status, ServerStatus: w.ServerStatus, Image: w.Image})
+		out = append(out, databaseView(w))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].UUID < out[j].UUID })
 	return out, nil
+}
+
+func databaseView(w databaseWire) Database {
+	return Database{UUID: w.UUID, Name: w.Name, DatabaseType: w.DatabaseType, Status: w.Status, ServerStatus: w.ServerStatus, Image: w.Image}
 }
 
 // ListDeployments reads the deployments Coolify currently reports. The
@@ -378,7 +382,12 @@ func safeSegment(value string) (string, error) {
 // call performs one API request against the pinned endpoint. Redirects are
 // never followed, the body is bounded, and errors are sanitized.
 func call(ctx context.Context, client *http.Client, cfg Config, token, method, path string, query url.Values, out any) error {
-	raw, err := request(ctx, client, cfg, token, method, path, query, nil)
+	return callBody(ctx, client, cfg, token, method, path, query, nil, out)
+}
+
+// callBody is call with a JSON request body.
+func callBody(ctx context.Context, client *http.Client, cfg Config, token, method, path string, query url.Values, body []byte, out any) error {
+	raw, err := request(ctx, client, cfg, token, method, path, query, body)
 	if err != nil {
 		return err
 	}
@@ -427,6 +436,12 @@ func request(ctx context.Context, client *http.Client, cfg Config, token, method
 	}
 	resp, err := pinned.Do(req)
 	if err != nil {
+		// A deadline or cancellation is not a provider rejection: the request
+		// may have been received. Preserve it so the caller can mark the
+		// outcome unknown instead of failed.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, fmt.Errorf("Coolify request failed: %s", TransportMessage(err))
 	}
 	defer resp.Body.Close()
@@ -530,4 +545,167 @@ func redactLogs(s string) (string, bool) {
 	out := bearerPattern.ReplaceAllString(s, "${1}[redacted]")
 	out = passwordPattern.ReplaceAllString(out, "${1}[redacted]")
 	return out, out != s
+}
+
+// ---- applications: create / delete -----------------------------------------
+
+// CreateApplicationRequest is the whitelisted subset of the public-repository
+// create payload. Creation never auto-deploys: a deployment is a separate
+// proposal.
+type CreateApplicationRequest struct {
+	ProjectUUID        string `json:"project_uuid"`
+	ServerUUID         string `json:"server_uuid"`
+	EnvironmentName    string `json:"environment_name,omitempty"`
+	EnvironmentUUID    string `json:"environment_uuid,omitempty"`
+	DestinationUUID    string `json:"destination_uuid,omitempty"`
+	GitRepository      string `json:"git_repository"`
+	GitBranch          string `json:"git_branch"`
+	BuildPack          string `json:"build_pack"`
+	BaseDirectory      string `json:"base_directory,omitempty"`
+	DockerfileLocation string `json:"dockerfile_location,omitempty"`
+	PortsExposes       string `json:"ports_exposes,omitempty"`
+	Domains            string `json:"domains,omitempty"`
+	Name               string `json:"name,omitempty"`
+	// Forced off before the request is sent.
+	InstantDeploy               bool `json:"instant_deploy"`
+	IsAutoDeployEnabled         bool `json:"is_auto_deploy_enabled"`
+	IsPreviewDeploymentsEnabled bool `json:"is_preview_deployments_enabled"`
+}
+
+// CreatePublicApplication creates an application from a public repository and
+// returns its whitelisted view. instant_deploy, auto-deploy and previews are
+// forced off; nothing is built until a human approves a deployment.
+func CreatePublicApplication(ctx context.Context, client *http.Client, cfg Config, token string, req CreateApplicationRequest) (Application, error) {
+	req.InstantDeploy = false
+	req.IsAutoDeployEnabled = false
+	req.IsPreviewDeploymentsEnabled = false
+	body, err := json.Marshal(req)
+	if err != nil {
+		return Application{}, fmt.Errorf("invalid application request")
+	}
+	var wire applicationWire
+	if err := callBody(ctx, client, cfg, token, http.MethodPost, "/applications/public", nil, body, &wire); err != nil {
+		return Application{}, err
+	}
+	return wire.view(), nil
+}
+
+// DeleteApplication removes an application. Volumes are only destroyed when
+// deleteVolumes is explicitly true.
+func DeleteApplication(ctx context.Context, client *http.Client, cfg Config, token, uuid string, deleteVolumes bool) error {
+	seg, err := safeSegment(uuid)
+	if err != nil {
+		return err
+	}
+	query := url.Values{"delete_volumes": {strconv.FormatBool(deleteVolumes)}}
+	_, err = request(ctx, client, cfg, token, http.MethodDelete, "/applications/"+seg, query, nil)
+	return err
+}
+
+// ---- environment variables -------------------------------------------------
+
+// EnvironmentVariable is the non-secret shape of one env var. Values are never
+// returned.
+type EnvironmentVariable struct {
+	UUID        string `json:"uuid"`
+	Key         string `json:"key"`
+	IsPreview   bool   `json:"isPreview,omitempty"`
+	IsBuildtime bool   `json:"isBuildtime,omitempty"`
+}
+
+// ListEnvs returns the variable keys for one application.
+func ListEnvs(ctx context.Context, client *http.Client, cfg Config, token, uuid string) ([]EnvironmentVariable, error) {
+	seg, err := safeSegment(uuid)
+	if err != nil {
+		return nil, err
+	}
+	var wire []struct {
+		UUID        string `json:"uuid"`
+		Key         string `json:"key"`
+		IsPreview   bool   `json:"is_preview"`
+		IsBuildtime bool   `json:"is_buildtime"`
+	}
+	if err := call(ctx, client, cfg, token, http.MethodGet, "/applications/"+seg+"/envs", nil, &wire); err != nil {
+		return nil, err
+	}
+	out := make([]EnvironmentVariable, 0, len(wire))
+	for _, w := range wire {
+		out = append(out, EnvironmentVariable{UUID: w.UUID, Key: w.Key, IsPreview: w.IsPreview, IsBuildtime: w.IsBuildtime})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out, nil
+}
+
+// SetEnv upserts one variable by key. PATCH is the documented create-or-update
+// call; POST only creates.
+func SetEnv(ctx context.Context, client *http.Client, cfg Config, token, uuid, key, value string, isPreview bool) error {
+	seg, err := safeSegment(uuid)
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(map[string]any{"key": key, "value": value, "is_preview": isPreview})
+	if err != nil {
+		return fmt.Errorf("invalid environment value")
+	}
+	_, err = request(ctx, client, cfg, token, http.MethodPatch, "/applications/"+seg+"/envs", nil, body)
+	return err
+}
+
+// DeleteEnv removes one variable by its UUID.
+func DeleteEnv(ctx context.Context, client *http.Client, cfg Config, token, uuid, envUUID string) error {
+	app, err := safeSegment(uuid)
+	if err != nil {
+		return err
+	}
+	env, err := safeSegment(envUUID)
+	if err != nil {
+		return err
+	}
+	_, err = request(ctx, client, cfg, token, http.MethodDelete, "/applications/"+app+"/envs/"+env, nil, nil)
+	return err
+}
+
+// ---- databases -------------------------------------------------------------
+
+// DatabaseRequest is the create payload for a standalone database. Coolify
+// generates the credentials and they are never returned to a worker.
+type DatabaseRequest struct {
+	ProjectUUID     string `json:"project_uuid"`
+	ServerUUID      string `json:"server_uuid"`
+	Name            string `json:"name,omitempty"`
+	EnvironmentName string `json:"environment_name,omitempty"`
+	EnvironmentUUID string `json:"environment_uuid,omitempty"`
+	Image           string `json:"image,omitempty"`
+	// Forced off before the request is sent.
+	InstantDeploy bool `json:"instant_deploy"`
+}
+
+// CreateDatabase creates a standalone database of the named engine.
+func CreateDatabase(ctx context.Context, client *http.Client, cfg Config, token, engine string, req DatabaseRequest) (Database, error) {
+	seg, err := safeSegment(engine)
+	if err != nil {
+		return Database{}, err
+	}
+	req.InstantDeploy = false
+	body, err := json.Marshal(req)
+	if err != nil {
+		return Database{}, fmt.Errorf("invalid database request")
+	}
+	var wire databaseWire
+	if err := callBody(ctx, client, cfg, token, http.MethodPost, "/databases/"+seg, nil, body, &wire); err != nil {
+		return Database{}, err
+	}
+	return databaseView(wire), nil
+}
+
+// DeleteDatabase removes a database. Volumes are only destroyed when
+// deleteVolumes is explicitly true.
+func DeleteDatabase(ctx context.Context, client *http.Client, cfg Config, token, uuid string, deleteVolumes bool) error {
+	seg, err := safeSegment(uuid)
+	if err != nil {
+		return err
+	}
+	query := url.Values{"delete_volumes": {strconv.FormatBool(deleteVolumes)}}
+	_, err = request(ctx, client, cfg, token, http.MethodDelete, "/databases/"+seg, query, nil)
+	return err
 }

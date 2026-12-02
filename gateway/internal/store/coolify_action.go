@@ -32,13 +32,14 @@ type coolifyDeployTarget struct {
 // for the executor, which submits and then polls to a terminal state.
 type coolifyDeployProvider struct{}
 
-func (coolifyDeployProvider) Kind() string             { return coolifyActionKind }
-func (coolifyDeployProvider) Action() string           { return coolifyActionDeploy }
-func (coolifyDeployProvider) ConnectionKind() string   { return coolify.Kind }
-func (coolifyDeployProvider) Inline() bool             { return false }
-func (coolifyDeployProvider) Automatic(SecretRec) bool { return false }
-func (coolifyDeployProvider) InProgressStatus() string { return "deploying" }
-func (coolifyDeployProvider) SuccessStatus() string    { return "succeeded" }
+func (coolifyDeployProvider) Kind() string               { return coolifyActionKind }
+func (coolifyDeployProvider) Action() string             { return coolifyActionDeploy }
+func (coolifyDeployProvider) ConnectionKind() string     { return coolify.Kind }
+func (coolifyDeployProvider) Inline() bool               { return false }
+func (coolifyDeployProvider) Automatic(SecretRec) bool   { return false }
+func (coolifyDeployProvider) InProgressStatus() string   { return "deploying" }
+func (coolifyDeployProvider) MaxDuration() time.Duration { return 45 * time.Minute }
+func (coolifyDeployProvider) SuccessStatus() string      { return "succeeded" }
 
 func (coolifyDeployProvider) Validate(target json.RawMessage) error {
 	t, err := decodeCoolifyDeployTarget(target)
@@ -122,7 +123,7 @@ func (p coolifyDeployProvider) Poll(ctx context.Context, client *http.Client, se
 
 // Execute submits and polls in one call. The executor uses Submit and Poll
 // directly so a restart can resume; this path is for a direct caller only.
-func (p coolifyDeployProvider) Execute(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec) (json.RawMessage, error) {
+func (p coolifyDeployProvider) Execute(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, resolve func(string) (string, bool)) (json.RawMessage, error) {
 	handle, err := p.Submit(ctx, client, secret, rec)
 	if err != nil {
 		return nil, err
@@ -172,13 +173,14 @@ type coolifyRestartTarget struct {
 // the call returns quickly, so approval runs it in the request.
 type coolifyRestartProvider struct{}
 
-func (coolifyRestartProvider) Kind() string             { return coolifyActionKind }
-func (coolifyRestartProvider) Action() string           { return ActionRestart }
-func (coolifyRestartProvider) ConnectionKind() string   { return coolify.Kind }
-func (coolifyRestartProvider) Inline() bool             { return true }
-func (coolifyRestartProvider) Automatic(SecretRec) bool { return false }
-func (coolifyRestartProvider) InProgressStatus() string { return "restarting" }
-func (coolifyRestartProvider) SuccessStatus() string    { return "restarted" }
+func (coolifyRestartProvider) Kind() string               { return coolifyActionKind }
+func (coolifyRestartProvider) Action() string             { return ActionRestart }
+func (coolifyRestartProvider) ConnectionKind() string     { return coolify.Kind }
+func (coolifyRestartProvider) Inline() bool               { return true }
+func (coolifyRestartProvider) Automatic(SecretRec) bool   { return false }
+func (coolifyRestartProvider) InProgressStatus() string   { return "restarting" }
+func (coolifyRestartProvider) MaxDuration() time.Duration { return 0 }
+func (coolifyRestartProvider) SuccessStatus() string      { return "restarted" }
 
 func (p coolifyRestartProvider) Validate(target json.RawMessage) error {
 	t, err := decodeCoolifyRestartTarget(target)
@@ -195,7 +197,7 @@ func (p coolifyRestartProvider) Revalidate(secret SecretRec, rec ExternalActionR
 	return coolifyConnectionReady(secret, rec, human)
 }
 
-func (p coolifyRestartProvider) Execute(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec) (json.RawMessage, error) {
+func (p coolifyRestartProvider) Execute(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, resolve func(string) (string, bool)) (json.RawMessage, error) {
 	t, err := decodeCoolifyRestartTarget(rec.Target)
 	if err != nil {
 		return nil, err
@@ -227,13 +229,14 @@ type coolifyCancelTarget struct {
 // coolifyCancelProvider cancels a running deployment. Inline.
 type coolifyCancelProvider struct{}
 
-func (coolifyCancelProvider) Kind() string             { return coolifyActionKind }
-func (coolifyCancelProvider) Action() string           { return ActionCancel }
-func (coolifyCancelProvider) ConnectionKind() string   { return coolify.Kind }
-func (coolifyCancelProvider) Inline() bool             { return true }
-func (coolifyCancelProvider) Automatic(SecretRec) bool { return false }
-func (coolifyCancelProvider) InProgressStatus() string { return "cancelling" }
-func (coolifyCancelProvider) SuccessStatus() string    { return "cancelled" }
+func (coolifyCancelProvider) Kind() string               { return coolifyActionKind }
+func (coolifyCancelProvider) Action() string             { return ActionCancel }
+func (coolifyCancelProvider) ConnectionKind() string     { return coolify.Kind }
+func (coolifyCancelProvider) Inline() bool               { return true }
+func (coolifyCancelProvider) Automatic(SecretRec) bool   { return false }
+func (coolifyCancelProvider) InProgressStatus() string   { return "cancelling" }
+func (coolifyCancelProvider) MaxDuration() time.Duration { return 0 }
+func (coolifyCancelProvider) SuccessStatus() string      { return "cancelled" }
 
 func (p coolifyCancelProvider) Validate(target json.RawMessage) error {
 	t, err := decodeCoolifyCancelTarget(target)
@@ -250,7 +253,7 @@ func (p coolifyCancelProvider) Revalidate(secret SecretRec, rec ExternalActionRe
 	return coolifyConnectionReady(secret, rec, human)
 }
 
-func (p coolifyCancelProvider) Execute(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec) (json.RawMessage, error) {
+func (p coolifyCancelProvider) Execute(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, resolve func(string) (string, bool)) (json.RawMessage, error) {
 	t, err := decodeCoolifyCancelTarget(rec.Target)
 	if err != nil {
 		return nil, err
@@ -285,13 +288,14 @@ type coolifySetCommitTarget struct {
 // durable even if the deploy fails, so the outcome names the changed config.
 type coolifySetCommitProvider struct{}
 
-func (coolifySetCommitProvider) Kind() string             { return coolifyActionKind }
-func (coolifySetCommitProvider) Action() string           { return ActionSetCommit }
-func (coolifySetCommitProvider) ConnectionKind() string   { return coolify.Kind }
-func (coolifySetCommitProvider) Inline() bool             { return false }
-func (coolifySetCommitProvider) Automatic(SecretRec) bool { return false }
-func (coolifySetCommitProvider) InProgressStatus() string { return "deploying" }
-func (coolifySetCommitProvider) SuccessStatus() string    { return "succeeded" }
+func (coolifySetCommitProvider) Kind() string               { return coolifyActionKind }
+func (coolifySetCommitProvider) Action() string             { return ActionSetCommit }
+func (coolifySetCommitProvider) ConnectionKind() string     { return coolify.Kind }
+func (coolifySetCommitProvider) Inline() bool               { return false }
+func (coolifySetCommitProvider) Automatic(SecretRec) bool   { return false }
+func (coolifySetCommitProvider) InProgressStatus() string   { return "deploying" }
+func (coolifySetCommitProvider) MaxDuration() time.Duration { return 45 * time.Minute }
+func (coolifySetCommitProvider) SuccessStatus() string      { return "succeeded" }
 
 func (p coolifySetCommitProvider) Validate(target json.RawMessage) error {
 	t, err := decodeCoolifySetCommitTarget(target)
@@ -337,7 +341,7 @@ func (p coolifySetCommitProvider) Poll(ctx context.Context, client *http.Client,
 	return coolifyDeployProvider{}.Poll(ctx, client, secret, rec, handle)
 }
 
-func (p coolifySetCommitProvider) Execute(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec) (json.RawMessage, error) {
+func (p coolifySetCommitProvider) Execute(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, resolve func(string) (string, bool)) (json.RawMessage, error) {
 	handle, err := p.Submit(ctx, client, secret, rec)
 	if err != nil {
 		return nil, err

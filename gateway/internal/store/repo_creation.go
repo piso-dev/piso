@@ -53,12 +53,13 @@ type repoCreationTarget struct {
 
 type gitRepoProvider struct{}
 
-func (gitRepoProvider) Kind() string             { return gitActionKind }
-func (gitRepoProvider) Action() string           { return gitActionCreate }
-func (gitRepoProvider) ConnectionKind() string   { return gitaccess.Kind }
-func (gitRepoProvider) Inline() bool             { return true }
-func (gitRepoProvider) InProgressStatus() string { return "creating" }
-func (gitRepoProvider) SuccessStatus() string    { return "created" }
+func (gitRepoProvider) Kind() string               { return gitActionKind }
+func (gitRepoProvider) Action() string             { return gitActionCreate }
+func (gitRepoProvider) ConnectionKind() string     { return gitaccess.Kind }
+func (gitRepoProvider) Inline() bool               { return true }
+func (gitRepoProvider) InProgressStatus() string   { return "creating" }
+func (gitRepoProvider) MaxDuration() time.Duration { return 0 }
+func (gitRepoProvider) SuccessStatus() string      { return "created" }
 func (gitRepoProvider) Automatic(secret SecretRec) bool {
 	return secret.Git != nil && secret.Git.AllowRepoCreationWithoutApproval
 }
@@ -88,7 +89,7 @@ func (gitRepoProvider) Revalidate(secret SecretRec, rec ExternalActionRec, human
 	return nil
 }
 
-func (gitRepoProvider) Execute(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec) (json.RawMessage, error) {
+func (gitRepoProvider) Execute(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, resolve func(string) (string, bool)) (json.RawMessage, error) {
 	t, err := decodeRepoCreationTarget(rec.Target)
 	if err != nil {
 		return nil, err

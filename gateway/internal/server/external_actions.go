@@ -35,6 +35,11 @@ func (s *Server) runExternalActionsOnce(ctx context.Context) {
 	if s.Store == nil {
 		return
 	}
+	if expired, err := s.Store.ExpireExternalActions(time.Now().UTC()); err != nil {
+		log.Printf("external actions: expire: %v", err)
+	} else if expired > 0 {
+		log.Printf("external actions: %d marked unknown after the provider bound", expired)
+	}
 	gatewayID := s.Store.GatewayID()
 	for _, rec := range s.Store.ExternalActions() {
 		if ctx.Err() != nil {

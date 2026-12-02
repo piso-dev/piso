@@ -3706,7 +3706,7 @@
           list("plans").length +
           list("mcpPending").length +
           list("repoCreations").filter(r => ["proposed", "failed", "unknown", "creating"].includes(r.status)).length +
-          list("coolifyDeployments").filter(r => ["proposed", "failed", "unknown"].includes(r.status)).length;
+          list("coolifyDeployments").filter(r => deployOpen(r.status)).length;
         $("#attentionCount").textContent = n || "";
         $("#blockedCount").textContent =
           list("requests").filter((r) => r.action === "block").length || "";
@@ -4326,19 +4326,32 @@
           await changed(["repoCreations", "activities"]);
         }
       }
+      const deployOpenStatuses = ["proposed", "failed", "unknown"];
+      const deployRunningStatuses = ["approved", "deploying", "restarting", "cancelling", "setting", "deleting", "creating_app", "deleting_app", "creating_db", "deleting_db"];
+      const deployOpen = (s) => deployOpenStatuses.includes(s);
+      const deployRunning = (s) => deployRunningStatuses.includes(s);
       function deploymentCard(r) {
-        const kind = r.action === "restart" ? "Restart" : r.action === "cancel" ? "Cancel deployment" : r.action === "set_commit" ? "Set commit and deploy" : "Deploy";
-        const subject = r.action === "cancel" ? (r.deploymentUuid || "") : (r.applicationUuid || "");
-        const status = r.status === "failed" ? "Approved · Failed" : r.status === "deploying" ? "Approved · Deploying" : r.status === "approved" ? "Approved · Queued" : r.status === "unknown" ? "Outcome unknown" : r.status === "succeeded" ? "Succeeded" : r.status === "restarted" ? "Restarted" : r.status === "cancelled" ? "Cancelled" : r.status;
+        const t = r.target || {};
+        const labels = { deploy: "Deploy", set_commit: "Set commit and deploy", restart: "Restart", cancel: "Cancel deployment", create_app: "Create application", delete_app: "Delete application", set_env: "Set env var", delete_env: "Delete env var", create_db: "Create database", delete_db: "Delete database" };
+        const kind = labels[r.action] || r.action;
+        const subject = t.key || t.name || t.applicationUuid || t.deploymentUuid || t.databaseUuid || "";
+        const status = r.status === "failed" ? "Approved · Failed" : deployRunning(r.status) ? "Approved · Running" : r.status === "unknown" ? "Outcome unknown" : r.status === "succeeded" ? "Succeeded" : r.status;
         const isDeploy = r.action === "deploy" || r.action === "set_commit";
         const verbs = r.status === "proposed" ? button("Approve", "deploy-approve", r.id, "primary") + button("Reject", "deploy-reject", r.id) : r.status === "failed" && r.retryable ? button("Retry approved action", "deploy-retry", r.id) : "";
+        const detail = [
+          isDeploy ? `<p class="card-note"><code>${esc(t.commit || "")}</code> · revision ${esc(String(r.revision))}</p>` : "",
+          r.action === "create_app" ? `<p class="card-note"><code>${esc(t.gitRepository || "")}</code> · ${esc(t.gitBranch || "")} · ${esc(t.buildPack || "")}</p>` : "",
+          r.action === "set_env" ? `<p class="card-note">${t.secretRef ? "value from gateway secret " + esc(t.secretRef) : "plain value"}</p>` : "",
+          r.action === "create_db" ? `<p class="card-note">${esc(t.engine || "")}${t.name ? " · " + esc(t.name) : ""}</p>` : "",
+          (r.action === "delete_app" || r.action === "delete_db") && t.deleteVolumes ? '<p class="notice error" role="alert">This destroys volumes and their data.</p>' : "",
+        ].join("");
         return `<article class="card inbox" data-type="proposal" data-key="deploy-${esc(r.id)}">
-          <div class="card-top"><span class="card-title">${esc(kind)} ${esc(subject)}</span></div>
+          <div class="card-top"><span class="card-title">${esc(kind)}${subject ? " " + esc(subject) : ""}</span></div>
           <div class="card-kicker">${typeChip(r.action === "deploy" ? "deployment" : r.action)}${badge(status, r.error ? "bad" : "info")}<span>${esc(r.slug || "")}</span></div>
-          ${isDeploy ? `<p class="card-note"><code>${esc(r.commit || "")}</code> · revision ${esc(String(r.revision))}</p>` : ""}
+          ${detail}
           <p>${esc(r.rationale || "")}</p>
           ${r.error ? `<p class="notice error" role="alert">${esc(r.error)}</p>` : ""}
-          ${r.status === "deploying" ? '<p class="card-note">The gateway is running this action. Do not resubmit; wait for the result.</p>' : ""}
+          ${deployRunning(r.status) ? `<p class="card-note">The gateway is running this action${r.startedAt ? " (started " + esc(time(r.startedAt)) + ")" : ""}. Do not resubmit; wait for the result.</p>` : ""}
           ${r.deploymentUuid && r.action !== "cancel" ? `<p class="card-note">Deployment <code>${esc(r.deploymentUuid)}</code></p>` : ""}
           <div class="card-actions">${verbs}</div></article>`;
       }
@@ -4366,7 +4379,7 @@
         for (const r of list("repoCreations"))
           if (["proposed", "failed", "unknown"].includes(r.status)) cards.push(repoCreationCard(r));
         for (const r of list("coolifyDeployments"))
-          if (["proposed", "failed", "unknown"].includes(r.status)) cards.push(deploymentCard(r));
+          if (deployOpen(r.status)) cards.push(deploymentCard(r));
         for (const a of list("asks")) {
           const task = a.taskId ? allBoardTasks().find((t) => t.id === a.taskId) : null;
           if (task && !seen.has(task.id)) {
@@ -4406,9 +4419,9 @@
           {def: BOARD[0], cards: inboxCards()},
           {def: BOARD[1], cards: queued.map((t) => taskCard(t))},
           {def: BOARD[2], cards: taskUI.active.filter(paused).map((t) => taskCard(t))},
-          {def: BOARD[3], cards: [...byStatus("working"), ...list("repoCreations").filter(r => r.status === "creating").map(repoCreationCard), ...list("coolifyDeployments").filter(r => ["approved", "deploying"].includes(r.status)).map(deploymentCard)]},
+          {def: BOARD[3], cards: [...byStatus("working"), ...list("repoCreations").filter(r => r.status === "creating").map(repoCreationCard), ...list("coolifyDeployments").filter(r => deployRunning(r.status)).map(deploymentCard)]},
           {def: BOARD[4], cards: byStatus("waiting")},
-          {def: BOARD[5], cards: [...taskUI.finished.map((t) => taskCard(t)), ...list("repoCreations").filter(r => ["created", "rejected"].includes(r.status)).map(repoCreationCard), ...list("coolifyDeployments").filter(r => ["succeeded", "rejected"].includes(r.status)).map(deploymentCard)]},
+          {def: BOARD[5], cards: [...taskUI.finished.map((t) => taskCard(t)), ...list("repoCreations").filter(r => ["created", "rejected"].includes(r.status)).map(repoCreationCard), ...list("coolifyDeployments").filter(r => !deployOpen(r.status) && !deployRunning(r.status)).map(deploymentCard)]},
         ];
       }
       function boardMarkup() {

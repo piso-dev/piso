@@ -34,6 +34,12 @@ const (
 	ActionRestart    = "restart"
 	ActionCancel     = "cancel"
 	ActionSetCommit  = "set_commit"
+	ActionSetEnv     = "set_env"
+	ActionDeleteEnv  = "delete_env"
+	ActionCreateApp  = "create_app"
+	ActionDeleteApp  = "delete_app"
+	ActionCreateDB   = "create_db"
+	ActionDeleteDB   = "delete_db"
 )
 
 // ExternalActionRec is one durable proposal for a mutation against an
@@ -61,6 +67,9 @@ type ExternalActionRec struct {
 	Result         json.RawMessage `json:"result,omitempty"`
 	CreatedAt      time.Time       `json:"createdAt"`
 	UpdatedAt      time.Time       `json:"updatedAt"`
+	// StartedAt is when execution began. Unlike UpdatedAt it does not move on
+	// each poll, so it is what the stuck-action timeout measures.
+	StartedAt time.Time `json:"startedAt,omitempty"`
 }
 
 // ActionError classifies a provider failure. Retryable says a repeated attempt
@@ -94,7 +103,7 @@ type ActionProvider interface {
 	// before execution.
 	Revalidate(secret SecretRec, rec ExternalActionRec, human bool) error
 	// Execute performs the mutation and returns the provider result.
-	Execute(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec) (json.RawMessage, error)
+	Execute(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, resolve func(secretID string) (string, bool)) (json.RawMessage, error)
 	// Automatic reports whether this connection allows execution without a
 	// human approval.
 	Automatic(secret SecretRec) bool
@@ -102,6 +111,9 @@ type ActionProvider interface {
 	// for an in-flight execution and a terminal success.
 	InProgressStatus() string
 	SuccessStatus() string
+	// MaxDuration bounds how long an in-progress operation may run before it
+	// is declared unknown. Zero means no bound (inline actions).
+	MaxDuration() time.Duration
 }
 
 // AsyncActionProvider is a provider whose operation is submitted and then
@@ -317,7 +329,7 @@ func (s *Store) ExecuteExternalAction(ctx context.Context, client *http.Client, 
 	if err != nil {
 		return rec, err
 	}
-	result, execErr := provider.Execute(ctx, client, secret, rec)
+	result, execErr := provider.Execute(ctx, client, secret, rec, s.ResolveSecretValue)
 	return s.persistOutcome(id, rec, result, execErr)
 }
 
@@ -463,6 +475,19 @@ func (s *Store) GatewayID() string {
 	return s.state.GatewayID
 }
 
+// ResolveSecretValue returns the plaintext of a local credential by id, for a
+// provider that must inject it into a request (an environment variable value).
+// It is gateway-only: the value never reaches a worker or a proposal card.
+func (s *Store) ResolveSecretValue(id string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.secretByIDLocked(id)
+	if !ok || rec.Revoked || rec.ScopeUnresolved || rec.Value == "" {
+		return "", false
+	}
+	return rec.Value, true
+}
+
 func (s *Store) secretByIDLocked(id string) (SecretRec, bool) {
 	for _, r := range s.state.Secrets {
 		if r.ID == id {
@@ -544,6 +569,7 @@ func (s *Store) markInProgress(id string, revision int, human bool) (ExternalAct
 	rec.Retryable = false
 	rec.Revision++
 	rec.UpdatedAt = time.Now().UTC()
+	rec.StartedAt = rec.UpdatedAt
 	s.state.ExternalActions[idx] = rec
 	if err := s.save(); err != nil {
 		s.state.ExternalActions[idx] = previous
@@ -562,11 +588,16 @@ func (s *Store) persistOutcome(id string, rec ExternalActionRec, result json.Raw
 		rec.Status = ActionStatusFailed
 		rec.Error = execErr.Error()
 		var ae *ActionError
-		if errors.As(execErr, &ae) {
+		switch {
+		case errors.As(execErr, &ae):
 			rec.Retryable = ae.Retryable
 			if ae.Ambiguous {
 				rec.Status = ActionStatusUnknown
 			}
+		case errors.Is(execErr, context.DeadlineExceeded), errors.Is(execErr, context.Canceled):
+			// The request was cut off, not rejected. It may have been applied.
+			rec.Status = ActionStatusUnknown
+			rec.Error = "the request did not complete; the provider may have applied it"
 		}
 	}
 	rec.Revision++
@@ -600,6 +631,39 @@ func (s *Store) actionIndexLocked(id string) int {
 		}
 	}
 	return -1
+}
+
+// ExpireExternalActions marks an in-progress operation whose provider-declared
+// bound has passed as unknown. It is not a failure: the provider may still be
+// running, so the record stops being polled and says so instead.
+func (s *Store) ExpireExternalActions(now time.Time) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	expired := 0
+	for i, rec := range s.state.ExternalActions {
+		provider, ok := lookupActionProvider(rec.Provider, rec.Action)
+		if !ok || rec.Status != provider.InProgressStatus() {
+			continue
+		}
+		max := provider.MaxDuration()
+		if max <= 0 || rec.StartedAt.IsZero() || now.Sub(rec.StartedAt) < max {
+			continue
+		}
+		rec.Status = ActionStatusUnknown
+		rec.Error = fmt.Sprintf("no terminal status within %s; inspect the provider before retrying", max)
+		rec.Retryable = false
+		rec.Revision++
+		rec.UpdatedAt = now
+		s.state.ExternalActions[i] = rec
+		expired++
+	}
+	if expired == 0 {
+		return 0, nil
+	}
+	if err := s.save(); err != nil {
+		return 0, err
+	}
+	return expired, nil
 }
 
 // recoverExternalActions never replays a mutation after a restart. A provider

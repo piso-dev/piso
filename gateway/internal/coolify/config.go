@@ -12,6 +12,7 @@
 package coolify
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
@@ -107,3 +108,34 @@ func (c Config) AllowedHost() string {
 
 // Timeout bounds one API call.
 const Timeout = 30 * time.Second
+
+// Bundle is the sealed form of a connection that travels between gateways: the
+// non-secret Config, the token, and the worker scope. The coordinator envelope
+// provides confidentiality; this only carries the structured payload so a peer
+// receives the instance URL alongside the token.
+type Bundle struct {
+	Version int      `json:"version"`
+	Config  Config   `json:"config"`
+	Token   string   `json:"token"`
+	Workers []string `json:"workers,omitempty"`
+}
+
+// Encode serializes a connection for publication.
+func Encode(c Config, token string, workers []string) (string, error) {
+	b, err := json.Marshal(Bundle{Version: 1, Config: c, Token: token, Workers: workers})
+	return string(b), err
+}
+
+// Decode reads a published connection and normalizes its config.
+func Decode(plain string) (Bundle, error) {
+	var b Bundle
+	if err := json.Unmarshal([]byte(plain), &b); err != nil {
+		return b, fmt.Errorf("invalid Coolify connection bundle")
+	}
+	if b.Version != 1 || b.Token == "" {
+		return b, fmt.Errorf("invalid Coolify connection bundle")
+	}
+	c, err := b.Config.Normalize()
+	b.Config = c
+	return b, err
+}

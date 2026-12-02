@@ -179,32 +179,37 @@ func coolifyDeploymentView(rec store.ExternalActionRec) coolifyDeployment {
 	if deploymentUUID == "" {
 		deploymentUUID = target.DeploymentUUID
 	}
+	var raw map[string]any
+	_ = json.Unmarshal(rec.Target, &raw)
 	return coolifyDeployment{
 		ID: rec.ID, Action: rec.Action, Status: rec.Status, Worker: rec.Worker, Slug: rec.Slug,
 		Rationale: rec.Rationale, Revision: rec.Revision, Automatic: rec.Automatic,
 		Retryable: rec.Retryable, Error: rec.Error, ApplicationUUID: target.ApplicationUUID,
 		Commit: target.Commit, ObservedRevision: target.Revision, DeploymentUUID: deploymentUUID,
-		CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt,
+		CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt, StartedAt: rec.StartedAt,
+		Target: raw,
 	}
 }
 
 type coolifyDeployment struct {
-	ID               string    `json:"id"`
-	Action           string    `json:"action"`
-	Status           string    `json:"status"`
-	Worker           string    `json:"worker"`
-	Slug             string    `json:"slug"`
-	Rationale        string    `json:"rationale"`
-	Revision         int       `json:"revision"`
-	Automatic        bool      `json:"automatic"`
-	Retryable        bool      `json:"retryable"`
-	Error            string    `json:"error,omitempty"`
-	ApplicationUUID  string    `json:"applicationUuid"`
-	Commit           string    `json:"commit"`
-	ObservedRevision string    `json:"observedRevision"`
-	DeploymentUUID   string    `json:"deploymentUuid,omitempty"`
-	CreatedAt        time.Time `json:"createdAt"`
-	UpdatedAt        time.Time `json:"updatedAt"`
+	ID               string         `json:"id"`
+	Action           string         `json:"action"`
+	Status           string         `json:"status"`
+	Worker           string         `json:"worker"`
+	Slug             string         `json:"slug"`
+	Rationale        string         `json:"rationale"`
+	Revision         int            `json:"revision"`
+	Automatic        bool           `json:"automatic"`
+	Retryable        bool           `json:"retryable"`
+	Error            string         `json:"error,omitempty"`
+	ApplicationUUID  string         `json:"applicationUuid"`
+	Commit           string         `json:"commit"`
+	ObservedRevision string         `json:"observedRevision"`
+	DeploymentUUID   string         `json:"deploymentUuid,omitempty"`
+	CreatedAt        time.Time      `json:"createdAt"`
+	UpdatedAt        time.Time      `json:"updatedAt"`
+	StartedAt        time.Time      `json:"startedAt,omitempty"`
+	Target           map[string]any `json:"target,omitempty"`
 }
 
 func (s *Server) handleSaveCoolify(w http.ResponseWriter, r *http.Request) {
