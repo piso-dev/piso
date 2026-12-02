@@ -329,7 +329,9 @@ func (s *Store) ExecuteExternalAction(ctx context.Context, client *http.Client, 
 	if err != nil {
 		return rec, err
 	}
-	result, execErr := provider.Execute(ctx, client, secret, rec, s.ResolveSecretValue)
+	result, execErr := provider.Execute(ctx, client, secret, rec, func(secretID string) (string, bool) {
+		return s.ResolveSecretValue(secretID, rec.Slug)
+	})
 	return s.persistOutcome(id, rec, result, execErr)
 }
 
@@ -393,6 +395,14 @@ func (s *Store) PollExternalAction(ctx context.Context, client *http.Client, id 
 	}
 	if rec.Status != provider.InProgressStatus() || len(rec.Result) == 0 {
 		return rec, true, nil
+	}
+	// A connection can be deleted or repointed while the operation runs. The
+	// provider's Revalidate tolerates a missing secret, which Poll does not (it
+	// dereferences the connection config), and a vanished connection makes the
+	// outcome unknowable, so stop polling and record that instead of crashing.
+	if err := provider.Revalidate(secret, rec, false); err != nil {
+		saved, perr := s.persistOutcome(id, rec, nil, &ActionError{Ambiguous: true, Err: fmt.Errorf("the connection changed while the action was running: %w", err)})
+		return saved, true, perr
 	}
 	state, err := async.Poll(ctx, client, secret, rec, rec.Result)
 	if err != nil {
@@ -475,14 +485,17 @@ func (s *Store) GatewayID() string {
 	return s.state.GatewayID
 }
 
-// ResolveSecretValue returns the plaintext of a local credential by id, for a
+// ResolveSecretValue returns the plaintext of a local credential by id for a
 // provider that must inject it into a request (an environment variable value).
-// It is gateway-only: the value never reaches a worker or a proposal card.
-func (s *Store) ResolveSecretValue(id string) (string, bool) {
+// The credential must still be in the scope of the worker the action runs for:
+// a proposal pins the reference at submission, and a scope change before
+// approval must revoke the gateway's willingness to inject it. It is
+// gateway-only: the value never reaches a worker or a proposal card.
+func (s *Store) ResolveSecretValue(id, slug string) (string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rec, ok := s.secretByIDLocked(id)
-	if !ok || rec.Revoked || rec.ScopeUnresolved || rec.Value == "" {
+	if !ok || rec.Value == "" || !s.secretAssignedLocked(rec, slug) {
 		return "", false
 	}
 	return rec.Value, true

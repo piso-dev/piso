@@ -56,11 +56,14 @@ func TestResolveSecretValueHidesUnusableCredentials(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if v, ok := st.ResolveSecretValue("usable"); !ok || v != "s3cret" {
+	if v, ok := st.ResolveSecretValue("usable", "demo"); !ok || v != "s3cret" {
 		t.Fatalf("usable secret not resolved: %q %v", v, ok)
 	}
+	if v, ok := st.ResolveSecretValue("usable", "other"); ok {
+		t.Fatalf("a secret outside the worker's scope resolved to %q", v)
+	}
 	for _, id := range []string{"revoked", "empty", "unresolved", "missing"} {
-		if v, ok := st.ResolveSecretValue(id); ok {
+		if v, ok := st.ResolveSecretValue(id, "demo"); ok {
 			t.Fatalf("%s resolved to %q", id, v)
 		}
 	}
