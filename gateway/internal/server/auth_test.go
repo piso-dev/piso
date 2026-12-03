@@ -1398,6 +1398,10 @@ func TestPasskeyAddRequiresStepUp(t *testing.T) {
 // refused.
 func TestAuthCredentialsNeedsSessionOrHost(t *testing.T) {
 	s := testAuthServer(t)
+	// The refusal is a gated-gateway rule. The ungated local view is covered by
+	// TestAuthCredentialsUngatedLocalIsPolicyState.
+	t.Setenv("PISO_DASHBOARD_HOST", "dash.example")
+	t.Setenv("PISO_DASHBOARD_AUTH", "")
 	rec := addTestCred(t, s, "phone")
 
 	read := func(withSess bool) *httptest.ResponseRecorder {
@@ -1417,6 +1421,40 @@ func TestAuthCredentialsNeedsSessionOrHost(t *testing.T) {
 	}
 	if w := read(true); w.Code != http.StatusOK {
 		t.Fatalf("a session must be able to read credentials, got %d: %s", w.Code, w.Body)
+	}
+}
+
+// An ungated gateway never issues a session, so a loopback dashboard can never
+// present one. The read must answer with the policy state and no rows rather
+// than a 401 the dashboard cannot clear. A gated gateway still refuses it (see
+// TestAuthCredentialsNeedsSessionOrHost, which speaks as the public host).
+func TestAuthCredentialsUngatedLocalIsPolicyState(t *testing.T) {
+	s := testAuthServer(t)
+	t.Setenv("PISO_DASHBOARD_AUTH", "")
+	t.Setenv("PISO_DASHBOARD_HOST", "")
+	t.Setenv("GATEWAY_DOMAIN", "")
+	t.Setenv("PISO_TRUSTED_PEER_CIDRS", "")
+	// A credential exists so the test would notice if the ungated read leaked
+	// one instead of answering with an empty list.
+	addTestCred(t, s, "phone")
+
+	r := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/api/v1/auth/credentials", nil)
+	r.RemoteAddr = "127.0.0.1:5555"
+	w := httptest.NewRecorder()
+	s.WebHandler().ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("an ungated local credentials read must not be refused, got %d: %s", w.Code, w.Body)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("body must be JSON: %v (%s)", err, w.Body)
+	}
+	if req, _ := body["required"].(bool); req {
+		t.Fatalf("required must be false on an ungated gateway, got %v", body["required"])
+	}
+	creds, ok := body["credentials"].([]any)
+	if !ok || len(creds) != 0 {
+		t.Fatalf("an ungated read must return no credentials, got %v", body["credentials"])
 	}
 }
 

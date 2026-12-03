@@ -721,11 +721,25 @@ func (s *Server) handleAuthState(w http.ResponseWriter, r *http.Request) {
 // authenticator.
 func (s *Server) handleAuthCredentials(w http.ResponseWriter, r *http.Request) {
 	sess, sessionOK := s.sessionFromRequest(r)
+	required, reason := s.dashboardPolicy()
 	if !sessionOK && !(hostAuthedFromContext(r.Context()) || s.hostAuthed(r)) {
+		// A gateway that gates nothing never issues a session, so a local
+		// dashboard can never present one. Answer with the policy state and no
+		// rows so it can say that no login is required, instead of a refresh
+		// failure it has no way to clear. A gateway that does gate keeps
+		// refusing the anonymous read.
+		if !required {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"required":    false,
+				"reason":      reason,
+				"host":        s.dashboardHost(),
+				"credentials": []map[string]any{},
+			})
+			return
+		}
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "a dashboard session is required"})
 		return
 	}
-	required, reason := s.dashboardPolicy()
 	creds := s.Store.CredentialRecs()
 	out := make([]map[string]any, 0, len(creds))
 	for _, c := range creds {
