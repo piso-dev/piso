@@ -22,6 +22,7 @@
 package namecheap
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"regexp"
@@ -232,6 +233,44 @@ func (c Config) AllowedHost() string {
 		return "api.sandbox.namecheap.com"
 	}
 	return "api.namecheap.com"
+}
+
+// Bundle is the sealed form of a connection that travels between gateways: the
+// Config, the API key, and the worker scope. The coordinator envelope provides
+// confidentiality — it is wrapped for every enrolled gateway's key — and this
+// carries the structured payload so a peer receives the account, client IP,
+// granted operations and registrant alongside the key. Every field is
+// connection state a peer needs to call Namecheap itself.
+//
+// Threading the registrant through the seal is deliberate: the profile is not
+// attached to a proposal, card or task record, but a gateway that can execute a
+// registration needs it, and every enrolled gateway is already trusted with the
+// API key.
+type Bundle struct {
+	Version int      `json:"version"`
+	Config  Config   `json:"config"`
+	APIKey  string   `json:"apiKey"`
+	Workers []string `json:"workers,omitempty"`
+}
+
+// Encode serializes a connection for publication.
+func Encode(c Config, apiKey string, workers []string) (string, error) {
+	b, err := json.Marshal(Bundle{Version: 1, Config: c, APIKey: apiKey, Workers: workers})
+	return string(b), err
+}
+
+// Decode reads a published connection and normalizes its config.
+func Decode(plain string) (Bundle, error) {
+	var b Bundle
+	if err := json.Unmarshal([]byte(plain), &b); err != nil {
+		return b, fmt.Errorf("invalid Namecheap connection bundle")
+	}
+	if b.Version != 1 || b.APIKey == "" {
+		return b, fmt.Errorf("invalid Namecheap connection bundle")
+	}
+	c, err := b.Config.Normalize()
+	b.Config = c
+	return b, err
 }
 
 // Timeout bounds one API call. A registration is one call to Namecheap and is

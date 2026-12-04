@@ -639,3 +639,16 @@ func TestApplyHostsRefusesADynamicDNSZone(t *testing.T) {
 		t.Fatalf("want ErrDynamicDNS, got %v", err)
 	}
 }
+
+func TestDecodeRejectsMalformedBundles(t *testing.T) {
+	for _, plain := range []string{
+		"not json",
+		`{"version":2,"apiKey":"k"}`,
+		`{"version":1}`,
+		`{"version":1,"apiKey":"k","config":{"apiUser":"","clientIP":"not-an-ip"}}`,
+	} {
+		if _, err := Decode(plain); err == nil {
+			t.Fatalf("malformed bundle was accepted: %s", plain)
+		}
+	}
+}
