@@ -669,27 +669,29 @@ type Diff struct {
 // Changes compares two record sets by canonical form. It returns the operations
 // a write would perform, in a stable order, so a reviewer sees exactly what
 // setHosts will replace.
+// Changes is the record-level difference the approval card shows. Its key is
+// the whole canonical record, not just name and type, so several values at one
+// name (round-robin A, several MX or TXT) each get their own row instead of
+// collapsing into one. A record whose value changed is a delete plus an add,
+// because that is what a whole-set write actually does.
 func Changes(before, after []Record) []Diff {
-	key := func(r Record) string { return canonicalKey(r) }
 	old := map[string]Record{}
 	newer := map[string]Record{}
 	order := []string{}
 	seen := map[string]bool{}
-	for _, r := range before {
-		k := key(r)
-		old[k] = r
+	add := func(r Record, into map[string]Record) {
+		k := canonical(r)
+		into[k] = r
 		if !seen[k] {
 			seen[k] = true
 			order = append(order, k)
 		}
 	}
+	for _, r := range before {
+		add(r, old)
+	}
 	for _, r := range after {
-		k := key(r)
-		newer[k] = r
-		if !seen[k] {
-			seen[k] = true
-			order = append(order, k)
-		}
+		add(r, newer)
 	}
 	sort.Strings(order)
 	out := make([]Diff, 0, len(order))
@@ -703,12 +705,9 @@ func Changes(before, after []Record) []Diff {
 		case !inOld && inNew:
 			rec := n
 			out = append(out, Diff{Action: "add", After: &rec})
-		case canonical(o) == canonical(n):
+		default:
 			rec := n
 			out = append(out, Diff{Action: "unchanged", After: &rec})
-		default:
-			ob, af := o, n
-			out = append(out, Diff{Action: "modify", Before: &ob, After: &af})
 		}
 	}
 	return out

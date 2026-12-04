@@ -1817,6 +1817,31 @@
         text-overflow: ellipsis;
         white-space: nowrap;
       }
+      .dns-diff {
+        width: 100%;
+        border-collapse: collapse;
+        margin: 6px 0;
+        font-size: 12px;
+      }
+      .dns-diff th,
+      .dns-diff td {
+        text-align: left;
+        padding: 3px 8px 3px 0;
+        border-bottom: 1px solid var(--line);
+        vertical-align: top;
+      }
+      .dns-diff th {
+        color: var(--muted);
+        font-weight: 600;
+        font-size: 11px;
+      }
+      .dns-diff .dns-action {
+        text-transform: uppercase;
+        font-size: 10px;
+        letter-spacing: .04em;
+        color: var(--muted);
+        white-space: nowrap;
+      }
       .card-actions {
         display: flex;
         flex-wrap: wrap;
@@ -4408,24 +4433,33 @@
           await changed(["coolifyDeployments", "activities"]);
         }
       }
-      function dnsRecordLine(rec) {
-        if (!rec) return "—";
-        const prefs = [rec.mxPref ? `mx ${rec.mxPref}` : "", rec.ttl ? `ttl ${rec.ttl}` : ""].filter(Boolean).join(" ");
-        return `<code>${esc(rec.name)} ${esc(rec.type)} ${esc(rec.address)}</code>${prefs ? ` ${esc(prefs)}` : ""}`;
+      // One row per record, so several A, MX or TXT values at one name each
+      // get their own line instead of collapsing into one summary.
+      function dnsChangeTable(changes) {
+        const all = changes || [];
+        const changed = all.filter(c => c.action !== "unchanged");
+        const unchanged = all.length - changed.length;
+        if (!changed.length) return '<p class="card-note">No effective change.</p>';
+        const rows = changed.map(c => {
+          const rec = c.after || c.before;
+          const action = c.action === "modify" ? "change" : c.action;
+          const value = c.action === "add" ? esc(c.after.address)
+            : c.action === "delete" ? esc(c.before.address)
+            : `${esc(c.before.address)} → ${esc(c.after.address)}`;
+          const prefs = [rec.mxPref ? `mx ${rec.mxPref}` : "", rec.ttl ? `ttl ${rec.ttl}` : ""].filter(Boolean).join(", ");
+          return `<tr><td class="dns-action">${esc(action)}</td><td><code>${esc(rec.name)} ${esc(rec.type)}</code></td><td><code>${value}</code></td><td>${prefs ? esc(prefs) : ""}</td></tr>`;
+        }).join("");
+        return `<table class="dns-diff"><thead><tr><th>Change</th><th>Record</th><th>Value</th><th>TTL / pref</th></tr></thead><tbody>${rows}</tbody></table>`
+          + (unchanged ? `<p class="card-note">${unchanged} record${unchanged === 1 ? "" : "s"} unchanged.</p>` : "");
       }
       function dnsChangeCard(r) {
         const status = r.status === "failed" ? "Approved · Write failed" : r.status === "unknown" ? "Write outcome unknown" : r.status === "applying" ? "Approved · Writing" : r.status;
         const verbs = r.status === "proposed" ? button("Approve and write", "dns-approve", r.id, "primary") + button("Reject", "dns-reject", r.id) : r.status === "failed" && r.retryable ? button("Retry approved write", "dns-retry", r.id) : "";
-        const rows = (r.changes || []).filter(c => c.action !== "unchanged").map(c => {
-          if (c.action === "add") return `<li>add ${dnsRecordLine(c.after)}</li>`;
-          if (c.action === "delete") return `<li>delete ${dnsRecordLine(c.before)}</li>`;
-          return `<li>change ${dnsRecordLine(c.before)} to ${dnsRecordLine(c.after)}</li>`;
-        });
         return `<article class="card inbox" data-type="proposal" data-key="dns-${esc(r.id)}">
           <div class="card-top"><span class="card-title">Replace DNS for ${esc(r.domain)}</span></div>
           <div class="card-kicker"><span class="type-chip">DNS change</span>${badge(status, r.error ? "bad" : "info")}<span>${esc(r.slug)}</span><span>${(r.records || []).length} records</span></div>
           <p class="card-note">Namecheap replaces the domain's whole host list, so this writes the complete set below.</p>
-          <ul class="card-note">${rows.join("") || "<li>No effective change</li>"}</ul>
+          ${dnsChangeTable(r.changes)}
           <p class="card-note">${esc(r.rationale)}</p>
           ${r.error ? `<p class="notice error" role="alert">${esc(r.error)}</p>` : ""}
           ${r.status === "applying" ? '<p class="card-note">Execution was started. Do not resubmit; wait for the gateway result.</p>' : ""}

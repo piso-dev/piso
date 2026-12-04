@@ -43,11 +43,20 @@ test('a proposed DNS change shows its diff and the approval posts the exact revi
  assert.ok(button,'approve button missing');
  const card=button.closest('.card');
  assert.match(card.textContent,/Replace DNS for example.com/);
- assert.match(card.textContent,/add www CNAME example\.com\./);
- assert.match(card.textContent,/delete old A 203\.0\.113\.2/);
- assert.match(card.textContent,/change @ A 203\.0\.113\.1 to @ A 203\.0\.113\.99/);
  assert.match(card.textContent,/Point www at the new host/);
  assert.equal(card.querySelector('application'),null);
+ // The diff is a table with one row per changed record, not a collapsed
+ // name+type summary, so several values at one name stay distinct.
+ const table=card.querySelector('table.dns-diff');
+ assert.ok(table,'the diff renders as a table');
+ const header=[...table.querySelectorAll('thead th')].map(th=>th.textContent.trim());
+ assert.deepEqual(header,['Change','Record','Value','TTL / pref']);
+ const rows=[...table.querySelectorAll('tbody tr')].map(tr=>[...tr.children].map(td=>td.textContent.trim()));
+ assert.deepEqual(rows,[
+  ['add','www CNAME','example.com.','ttl 3600'],
+  ['delete','old A','203.0.113.2',''],
+  ['change','@ A','203.0.113.1 → 203.0.113.99',''],
+ ]);
  button.click();await tick();await tick();
  const failed=h.doc.querySelector('[data-key="dns-dns-1"]');
  assert.match(failed.querySelector('[role="alert"]').textContent,/did not report success/);

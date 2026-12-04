@@ -256,21 +256,43 @@ func TestChangesDescribesTheWrite(t *testing.T) {
 		{Name: "www", Type: "A", Address: "203.0.113.9"},
 		{Name: "new", Type: "A", Address: "203.0.113.4"},
 	}
+	// Changing www's address is a delete plus an add, because that is what a
+	// whole-set write does; the other records are unchanged or a single change.
 	got := Changes(before, after)
+	counts := map[string]int{}
+	for _, d := range got {
+		counts[d.Action]++
+	}
+	if counts["unchanged"] != 1 || counts["delete"] != 2 || counts["add"] != 2 || counts["modify"] != 0 {
+		t.Fatalf("unexpected diff: %+v", got)
+	}
+}
+
+func TestChangesKeepsMultipleValuesAtOneName(t *testing.T) {
+	before := []Record{
+		{Name: "@", Type: "MX", Address: "mx1", MXPref: 10},
+		{Name: "@", Type: "MX", Address: "mx2", MXPref: 20},
+	}
+	after := []Record{
+		{Name: "@", Type: "MX", Address: "mx1", MXPref: 10},
+		{Name: "@", Type: "MX", Address: "mx3", MXPref: 30},
+	}
+	got := Changes(before, after)
+	if len(got) != 3 {
+		t.Fatalf("want three rows (keep, drop, add), got %d: %+v", len(got), got)
+	}
 	actions := map[string]string{}
 	for _, d := range got {
-		key := ""
-		if d.After != nil {
-			key = d.After.Name
-		} else if d.Before != nil {
-			key = d.Before.Name
+		rec := d.After
+		if rec == nil {
+			rec = d.Before
 		}
-		actions[key] = d.Action
+		actions[rec.Address] = d.Action
 	}
-	want := map[string]string{"@": "unchanged", "old": "delete", "www": "modify", "new": "add"}
-	for name, action := range want {
-		if actions[name] != action {
-			t.Errorf("%s: want %s, got %s", name, action, actions[name])
+	want := map[string]string{"mx1": "unchanged", "mx2": "delete", "mx3": "add"}
+	for addr, action := range want {
+		if actions[addr] != action {
+			t.Errorf("%s: want %s, got %s", addr, action, actions[addr])
 		}
 	}
 }
