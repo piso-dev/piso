@@ -15,10 +15,10 @@ import (
 
 	"piso/gateway/internal/aiboost"
 	"piso/gateway/internal/model"
-	"piso/internal/patterns"
 	"piso/gateway/internal/scanner"
 	"piso/gateway/internal/store"
 	"piso/internal/mcpchannel"
+	"piso/internal/patterns"
 	tc "piso/internal/technocore"
 )
 
@@ -51,6 +51,9 @@ type Handler struct {
 	// ObservabilityHTTPClient reaches the self-hosted metrics, logs, errors,
 	// dashboard and deployment backends.
 	ObservabilityHTTPClient *http.Client
+	// NamecheapHTTPClient performs Namecheap API calls. The gateway holds the
+	// real key, so these calls never cross the worker's placeholder path.
+	NamecheapHTTPClient *http.Client
 	// AI Boost is authoritative; these use gateway credentials, not coordinator grants.
 	BoostList         func(context.Context, string, string) (aiboost.Page, error)
 	BoostGet          func(context.Context, string) (aiboost.Booster, error)
@@ -112,6 +115,7 @@ func New(st *store.Store, pat *patterns.Compiled, dataDir string) *Handler {
 	h.registerGit()
 	h.registerCoolify()
 	h.registerObservability()
+	h.registerNamecheap()
 	h.registerRepoCreation()
 	h.registerBoost()
 	h.registerIngress()

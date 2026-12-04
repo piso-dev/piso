@@ -210,6 +210,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 	s.registerGit(mux)
 	s.registerCoolify(mux)
 	s.registerObservability(mux)
+	s.registerNamecheap(mux)
+	s.registerDNSChanges(mux)
+	s.registerDomainRegistrations(mux)
 	s.registerRepoCreation(mux)
 	s.registerAIBoost(mux)
 	s.registerTelegram(mux)
@@ -882,7 +885,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func storeRecToSummary(rc store.SecretRec) model.SecretSummary {
 	return model.SecretSummary{
- GroupID:rc.GroupID, ScopeUnresolved:rc.ScopeUnresolved,
+		GroupID: rc.GroupID, ScopeUnresolved: rc.ScopeUnresolved,
 		ID: rc.ID, Name: rc.Name, Placeholder: rc.Placeholder, Kind: rc.Kind, EnvKey: rc.EnvKey,
 		AllowedHosts: rc.AllowedHosts, Workers: rc.Workers, GatewayOnly: rc.GatewayOnly, CreatedAt: rc.CreatedAt,
 		TechnocoreID: rc.TechnocoreID, ScopeRevision: store.SecretScopeRevision(rc),

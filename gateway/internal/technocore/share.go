@@ -16,6 +16,7 @@ import (
 
 	"piso/gateway/internal/coolify"
 	"piso/gateway/internal/gitaccess"
+	"piso/gateway/internal/namecheap"
 	"piso/gateway/internal/store"
 	tc "piso/internal/technocore"
 )
@@ -248,6 +249,12 @@ func sharePlaintext(st *store.Store, rec store.SecretRec) (string, bool) {
 			return "", false
 		}
 		plain, err := coolify.Encode(*rec.Coolify, rec.Value, rec.Workers)
+		return plain, err == nil
+	case namecheap.Kind:
+		if rec.Namecheap == nil || rec.Value == "" {
+			return "", false
+		}
+		plain, err := namecheap.Encode(*rec.Namecheap, rec.Value, rec.Workers)
 		return plain, err == nil
 	}
 	return rec.Value, rec.Value != ""

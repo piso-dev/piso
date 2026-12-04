@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	"piso/gateway/internal/gitaccess"
+	"piso/gateway/internal/namecheap"
 	"piso/gateway/internal/observability"
 )
 
@@ -22,6 +23,7 @@ func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
 func (s *Server) connectionViews() []connectionView {
 	return []connectionView{
 		s.gitConnection(),
+		s.namecheapConnection(),
 		s.boostConnection(),
 		s.observabilityConnection(observability.ProviderGrafana),
 		s.observabilityConnection(observability.ProviderGlitchTip),
@@ -61,6 +63,21 @@ func (s *Server) gitConnection() connectionView {
 	if n > 0 {
 		out.Status = "ok"
 		out.Detail = strconv.Itoa(n) + " token connection" + plural(n)
+	}
+	return out
+}
+
+func (s *Server) namecheapConnection() connectionView {
+	out := connectionView{ID: "namecheap", Name: "Namecheap", Status: "none", Detail: "Not connected"}
+	n := 0
+	for _, rec := range s.Store.Secrets() {
+		if rec.Kind == namecheap.Kind && rec.Namecheap != nil && !rec.Revoked {
+			n++
+		}
+	}
+	if n > 0 {
+		out.Status = "ok"
+		out.Detail = strconv.Itoa(n) + " API connection" + plural(n)
 	}
 	return out
 }

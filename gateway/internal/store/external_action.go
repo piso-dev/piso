@@ -26,8 +26,9 @@ const (
 // actions. The MCP tools and the control-plane routes reference these rather
 // than repeating the strings.
 const (
-	ProviderGit     = "git"
-	ProviderCoolify = "coolify"
+	ProviderGit       = "git"
+	ProviderCoolify   = "coolify"
+	ProviderNamecheap = "namecheap"
 
 	ActionCreateRepo = "create_repo"
 	ActionDeploy     = "deploy"
@@ -40,6 +41,9 @@ const (
 	ActionDeleteApp  = "delete_app"
 	ActionCreateDB   = "create_db"
 	ActionDeleteDB   = "delete_db"
+	ActionSetHosts   = "dns_set_hosts"
+
+	ActionRegisterDomain = "register_domain"
 )
 
 // ExternalActionRec is one durable proposal for a mutation against an
@@ -321,6 +325,12 @@ func (s *Store) ExecuteExternalAction(ctx context.Context, client *http.Client, 
 	rec, provider, secret, err := s.prepareExecution(id, revision, human)
 	if err != nil {
 		return rec, err
+	}
+	// A record that already reached its terminal success is a read: a repeated
+	// approval must not run the provider again, and prepareExecution returns no
+	// secret to check because there is nothing left to do.
+	if rec.Status == provider.SuccessStatus() {
+		return rec, nil
 	}
 	if err := provider.Revalidate(secret, rec, human); err != nil {
 		return rec, err
