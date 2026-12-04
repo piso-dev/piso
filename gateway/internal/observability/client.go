@@ -357,6 +357,9 @@ type LogSet struct {
 	Lines     []LogLine `json:"lines"`
 	Truncated bool      `json:"truncated,omitempty"`
 	Stats     LogStats  `json:"stats,omitempty"`
+	// ResultBytes is the line bytes actually returned, so a caller can see how
+	// close to LogsMaxResultBytes it came before asking for more.
+	ResultBytes int `json:"resultBytes,omitempty"`
 }
 
 // LogsLabelNames lists the label names the backend knows, optionally scoped to
@@ -441,7 +444,10 @@ func (s *Session) LogsQuery(ctx context.Context, query string, from, to time.Tim
 	if direction != "forward" && direction != "backward" {
 		return LogSet{}, fmt.Errorf("direction must be forward or backward")
 	}
-	if limit <= 0 || limit > LogsMaxLines {
+	if limit <= 0 {
+		limit = LogsDefaultLines
+	}
+	if limit > LogsMaxLines {
 		limit = LogsMaxLines
 	}
 	base, err := s.logsBase(ctx)
@@ -478,12 +484,20 @@ func (s *Session) LogsQuery(ctx context.Context, query string, from, to time.Tim
 		return LogSet{}, &APIError{Provider: s.cfg.Provider, Method: http.MethodGet, Path: "/query_range", Message: envelope.Error}
 	}
 	out := LogSet{Lines: []LogLine{}, Stats: envelope.Data.Stats}
+	// The byte budget stops the accumulation rather than the response: it is
+	// checked before a line is added, and never leaves the result empty.
+	cut := false
 	for _, stream := range envelope.Data.Result {
 		for _, pair := range stream.Values {
 			if len(pair) != 2 {
 				continue
 			}
 			line, originalChars := truncateLine(pair[1], lineChars)
+			if len(out.Lines) > 0 && out.ResultBytes+len(line) > LogsMaxResultBytes {
+				cut = true
+				break
+			}
+			out.ResultBytes += len(line)
 			out.Lines = append(out.Lines, LogLine{
 				Time:          nanos(pair[0]),
 				Line:          line,
@@ -491,11 +505,21 @@ func (s *Session) LogsQuery(ctx context.Context, query string, from, to time.Tim
 				OriginalChars: originalChars,
 			})
 		}
+		if cut {
+			break
+		}
 	}
 	if len(out.Lines) > limit {
 		out.Lines = out.Lines[:limit]
-		out.Truncated = true
+		cut = true
+		// The count includes the lines just dropped, so it is rebuilt for what
+		// the caller actually receives.
+		out.ResultBytes = 0
+		for _, line := range out.Lines {
+			out.ResultBytes += len(line.Line)
+		}
 	}
+	out.Truncated = cut
 	return out, nil
 }
 
@@ -838,10 +862,26 @@ type Panel struct {
 	Targets    []PanelTarget   `json:"targets,omitempty"`
 }
 
+// DashboardVariable is one template variable a dashboard defines, with the
+// value Grafana has selected for it. A panel expression is rarely runnable as it
+// stands — instance="$node" needs a value — and the dashboard is the only place
+// that value lives, so it travels with the panels instead of being guessed.
+// Grafana-computed placeholders such as $__rate_interval are not variables and
+// are not listed; the caller chooses those.
+type DashboardVariable struct {
+	Name    string `json:"name"`
+	Type    string `json:"type,omitempty"`
+	Label   string `json:"label,omitempty"`
+	Current string `json:"current,omitempty"`
+	Text    string `json:"text,omitempty"`
+	Multi   bool   `json:"multi,omitempty"`
+}
+
 type DashboardDetail struct {
-	Title  string  `json:"title"`
-	UID    string  `json:"uid,omitempty"`
-	Panels []Panel `json:"panels"`
+	Title     string              `json:"title"`
+	UID       string              `json:"uid,omitempty"`
+	Panels    []Panel             `json:"panels"`
+	Variables []DashboardVariable `json:"variables,omitempty"`
 }
 
 // DashboardQueries reads one dashboard's panel queries, so a worker can run the
@@ -860,12 +900,39 @@ func (s *Session) DashboardQueries(ctx context.Context, uid string) (DashboardDe
 			UID    string  `json:"uid"`
 			Title  string  `json:"title"`
 			Panels []Panel `json:"panels"`
+			// A variable's selected value arrives as a string, a number, or an
+			// array for a multi-value variable, so it is read raw and rendered.
+			Templating struct {
+				List []struct {
+					Name    string `json:"name"`
+					Type    string `json:"type"`
+					Label   string `json:"label"`
+					Multi   bool   `json:"multi"`
+					Current struct {
+						Text  string          `json:"text"`
+						Value json.RawMessage `json:"value"`
+					} `json:"current"`
+				} `json:"list"`
+			} `json:"templating"`
 		} `json:"dashboard"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return DashboardDetail{}, s.unexpected("/dashboards/uid/{uid}")
 	}
 	out := DashboardDetail{Title: envelope.Dashboard.Title, UID: envelope.Dashboard.UID, Panels: flattenPanels(envelope.Dashboard.Panels)}
+	for _, v := range envelope.Dashboard.Templating.List {
+		if strings.TrimSpace(v.Name) == "" {
+			continue
+		}
+		out.Variables = append(out.Variables, DashboardVariable{
+			Name:    v.Name,
+			Type:    v.Type,
+			Label:   v.Label,
+			Current: rawString(v.Current.Value),
+			Text:    v.Current.Text,
+			Multi:   v.Multi,
+		})
+	}
 	if out.Panels == nil {
 		out.Panels = []Panel{}
 	}

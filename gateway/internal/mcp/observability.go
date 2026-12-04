@@ -80,14 +80,14 @@ func (h *Handler) registerObservability() {
 	})
 	h.Register(Tool{
 		Name:        "logs_query",
-		Description: "Run a LogQL range query against the Grafana connection's Loki datasource. lineChars caps each line: 0 applies the 1000-character default, any other value keeps that many characters, and leaving it out returns the whole record — which a log line may make large. A cut line reports originalChars. The range is clamped to 24h and at most 100 lines are returned; one extra is requested so truncation is reported. A selector estimated to scan over 100 GiB is refused rather than run, but the estimate is advisory: it is never allowed to turn an empty estimate into an empty answer, and a query that returns nothing says why. Read-only.",
+		Description: "Run a LogQL range query against the Grafana connection's Loki datasource. lineChars caps each line: 0 applies the 1000-character default, any other value keeps that many characters, and leaving it out returns the whole record — which a log line may make large. A cut line reports originalChars. limit defaults to 100 and may go to 1000, the range is clamped to 7 days, and the result is capped at 256KB of line bytes, so asking for more than fits returns what fits with truncated set rather than failing. A selector estimated to scan over 100 GiB is refused rather than run, but the estimate is advisory: it is never allowed to turn an empty estimate into an empty answer, and a query that returns nothing says why. Read-only.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"query":        map[string]any{"type": "string", "description": "A LogQL expression, for example {app=\"checkout\"} |= \"timeout\""},
 				"from":         map[string]any{"type": "string", "description": "Start time. Defaults to one hour before to."},
 				"to":           map[string]any{"type": "string", "description": "End time. Defaults to now."},
-				"limit":        map[string]any{"type": "integer", "description": "Maximum lines. Default and maximum 100."},
+				"limit":        map[string]any{"type": "integer", "description": "Maximum lines. Default 100, maximum 1000."},
 				"direction":    map[string]any{"type": "string", "description": "forward or backward (default). Backward returns the newest lines first."},
 				"step":         map[string]any{"type": "string", "description": "Optional step as a Go duration, for metric queries over logs."},
 				"check":        map[string]any{"type": "boolean", "description": "true (default) checks the selector against the index first; false skips the pre-check"},
@@ -571,7 +571,7 @@ func (h *Handler) toolLogsQuery(caller store.WorkerRec, args json.RawMessage) (a
 	if stepErr != nil {
 		return nil, stepErr
 	}
-	limit := observability.ClampLimit(in.Limit, observability.LogsMaxLines, observability.LogsMaxLines)
+	limit := observability.ClampLimit(in.Limit, observability.LogsDefaultLines, observability.LogsMaxLines)
 	// lineChars is a cap the caller opts into: leaving it out takes whole
 	// records, and zero asks for the default cap. The session takes 0 as "no
 	// cap", so an explicit zero on the wire is translated to the default here.

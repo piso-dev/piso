@@ -321,6 +321,35 @@ func TestLogsTimestampRoundTripsIntoFromAndTo(t *testing.T) {
 	}
 }
 
+// A wide query is bounded by bytes, not only by line count: a log record can be
+// large, so the result stops accumulating rather than growing without limit —
+// and it never comes back empty, because an empty answer is worse than a large
+// one.
+func TestLogsQueryStopsAtTheResultByteBudget(t *testing.T) {
+	line := strings.Repeat("x", 4096)
+	values := make([]string, 0, 200)
+	for i := 0; i < 200; i++ {
+		values = append(values, `["1700000000000000000","`+line+`"]`)
+	}
+	body := `{"status":"success","data":{"resultType":"streams","result":[{"stream":{"app":"api"},"values":[` + strings.Join(values, ",") + `]}],"stats":{}}}`
+	s := sessionFor(t, grafanaConfig(), "tok", func(*http.Request) (*http.Response, error) {
+		return jsonResponse(200, body), nil
+	})
+	got, err := s.LogsQuery(context.Background(), `{app="api"}`, time.Unix(1700000000, 0), time.Unix(1700003600, 0), 1000, "backward", 0, 0)
+	if err != nil {
+		t.Fatalf("LogsQuery: %v", err)
+	}
+	if !got.Truncated {
+		t.Fatal("a result over the byte budget should report truncated")
+	}
+	if len(got.Lines) == 0 {
+		t.Fatal("the byte budget must never empty the result")
+	}
+	if got.ResultBytes > LogsMaxResultBytes {
+		t.Errorf("resultBytes = %d, over the %d budget", got.ResultBytes, LogsMaxResultBytes)
+	}
+}
+
 func TestLogsStatsReadsTheByteEstimate(t *testing.T) {
 	s := sessionFor(t, grafanaConfig(), "tok", func(*http.Request) (*http.Response, error) {
 		return jsonResponse(200, `{"streams":3,"chunks":9,"entries":42,"bytes":1048576}`), nil
@@ -580,6 +609,32 @@ func TestDashboardDatasourceVariablesResolveToAUID(t *testing.T) {
 }
 
 // A dashboard whose panels already carry uids costs no discovery round trip.
+// A panel expression is rarely runnable as it stands, so the dashboard's own
+// variable values travel with it.
+func TestDashboardVariablesComeBackWithThePanels(t *testing.T) {
+	s := sessionFor(t, grafanaConfig(), "tok", func(*http.Request) (*http.Response, error) {
+		return jsonResponse(200, `{"dashboard":{"uid":"abc","title":"Node","panels":[{"id":1,"datasource":{"type":"prometheus","uid":"fg6918d9he3uoe"},"targets":[{"refId":"A","expr":"up"}]}],"templating":{"list":[
+			{"name":"node","type":"query","label":"Node","current":{"text":"server1","value":"60ea85d54609"}},
+			{"name":"job","type":"query","current":{"text":"integrations/unix","value":"integrations/unix"}},
+			{"name":"","type":"constant","current":{"value":"ignored"}},
+			{"name":"nodes","type":"query","multi":true,"current":{"text":"a, b","value":["a","b"]}}
+		]}}}`), nil
+	})
+	got, err := s.DashboardQueries(context.Background(), "abc")
+	if err != nil {
+		t.Fatalf("DashboardQueries: %v", err)
+	}
+	if len(got.Variables) != 3 {
+		t.Fatalf("variables = %+v", got.Variables)
+	}
+	if got.Variables[0].Name != "node" || got.Variables[0].Current != "60ea85d54609" || got.Variables[0].Label != "Node" {
+		t.Errorf("variable = %+v", got.Variables[0])
+	}
+	if got.Variables[2].Name != "nodes" || !got.Variables[2].Multi || got.Variables[2].Current != `["a","b"]` {
+		t.Errorf("multi-value variable = %+v", got.Variables[2])
+	}
+}
+
 func TestDashboardWithLiteralUIDsSkipsDiscovery(t *testing.T) {
 	s := sessionFor(t, baseConfig(ProviderGrafana), "tok", func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path == "/api/frontend/settings" {
