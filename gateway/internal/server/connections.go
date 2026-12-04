@@ -23,19 +23,18 @@ func (s *Server) connectionViews() []connectionView {
 	return []connectionView{
 		s.gitConnection(),
 		s.boostConnection(),
-		s.observabilityConnection(observability.ProviderVictoriaMetrics),
-		s.observabilityConnection(observability.ProviderLoki),
-		s.observabilityConnection(observability.ProviderGlitchTip),
 		s.observabilityConnection(observability.ProviderGrafana),
+		s.observabilityConnection(observability.ProviderGlitchTip),
 		s.observabilityConnection(observability.ProviderCoolify),
 		{ID: "hammerspace", Name: "Hammerspace", Status: "none", Detail: "Not connected"},
 	}
 }
 
-// observabilityConnection is one backend's row: metrics, logs, errors,
-// dashboards, and deployments are separate connections even though they share
-// one credential model, because they are separate services an operator wires
-// up independently.
+// observabilityConnection is one backend's row: errors, dashboards and
+// deployments are separate connections even though they share one credential
+// model, because they are separate services an operator wires up independently.
+// Metrics and logs are not rows of their own; they read through the Grafana
+// connection's datasource uids.
 func (s *Server) observabilityConnection(provider observability.Provider) connectionView {
 	out := connectionView{ID: string(provider), Name: provider.Label(), Status: "none", Detail: "Not connected"}
 	n := 0

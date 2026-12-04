@@ -44,6 +44,8 @@ func jsonResponse(status int, body string) *http.Response {
 
 func sessionFor(t *testing.T, cfg Config, token string, handler func(*http.Request) (*http.Response, error)) *Session {
 	t.Helper()
+	// Discovery answers are cached process-wide, so each test starts empty.
+	ResetDatasourceCache()
 	transport := &fakeTransport{handler: handler}
 	s, err := Open(&http.Client{Transport: transport}, cfg, token, func() time.Time {
 		return time.Unix(1700000000, 0).UTC()
@@ -58,16 +60,28 @@ func baseConfig(provider Provider) Config {
 	return Config{Provider: provider, BaseURL: "https://obs.internal"}
 }
 
+// grafanaConfig is the shape a real Grafana connection takes once metrics and
+// logs are read through datasource uids rather than a direct backend.
+func grafanaConfig() Config {
+	return Config{
+		Provider:          ProviderGrafana,
+		BaseURL:           "https://obs.internal",
+		MetricsDatasource: "metrics-uid",
+		LogsDatasource:    "logs-uid",
+	}
+}
+
 func TestNormalizeRejectsWhatWouldMisrouteAQuery(t *testing.T) {
 	cases := []struct {
 		name string
 		cfg  Config
 	}{
 		{"unknown provider", Config{Provider: "prometheus", BaseURL: "https://obs.internal"}},
-		{"no scheme", Config{Provider: ProviderLoki, BaseURL: "obs.internal"}},
-		{"credentials in url", Config{Provider: ProviderLoki, BaseURL: "https://user:pass@obs.internal"}},
-		{"unknown auth", Config{Provider: ProviderLoki, BaseURL: "https://obs.internal", Auth: "digest"}},
-		{"cluster prefix elsewhere", Config{Provider: ProviderLoki, BaseURL: "https://obs.internal", ClusterPrefix: "/select/0/prometheus"}},
+		{"no scheme", Config{Provider: ProviderGrafana, BaseURL: "obs.internal"}},
+		{"credentials in url", Config{Provider: ProviderGrafana, BaseURL: "https://user:pass@obs.internal"}},
+		{"unknown auth", Config{Provider: ProviderGrafana, BaseURL: "https://obs.internal", Auth: "digest"}},
+		{"datasource uid on another provider", Config{Provider: ProviderGlitchTip, BaseURL: "https://obs.internal", MetricsDatasource: "abc"}},
+		{"logs datasource uid on another provider", Config{Provider: ProviderCoolify, BaseURL: "https://obs.internal", LogsDatasource: "abc"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -82,18 +96,14 @@ func TestEndpointPinsProviderPath(t *testing.T) {
 	cases := []struct {
 		provider Provider
 		base     string
-		prefix   string
 		want     string
 	}{
-		{ProviderVictoriaMetrics, "https://obs.internal", "", "https://obs.internal/api/v1"},
-		{ProviderVictoriaMetrics, "https://obs.internal/", "/select/0/prometheus", "https://obs.internal/select/0/prometheus/api/v1"},
-		{ProviderLoki, "https://obs.internal", "", "https://obs.internal/loki/api/v1"},
-		{ProviderGlitchTip, "https://obs.internal", "", "https://obs.internal/api/0"},
-		{ProviderGrafana, "https://obs.internal/grafana", "", "https://obs.internal/grafana/api"},
-		{ProviderCoolify, "https://obs.internal", "", "https://obs.internal/api/v1"},
+		{ProviderGlitchTip, "https://obs.internal", "https://obs.internal/api/0"},
+		{ProviderGrafana, "https://obs.internal/grafana", "https://obs.internal/grafana/api"},
+		{ProviderCoolify, "https://obs.internal", "https://obs.internal/api/v1"},
 	}
 	for _, tc := range cases {
-		cfg := Config{Provider: tc.provider, BaseURL: tc.base, ClusterPrefix: tc.prefix}
+		cfg := Config{Provider: tc.provider, BaseURL: tc.base}
 		norm, err := cfg.Normalize()
 		if err != nil {
 			t.Fatalf("Normalize(%+v): %v", tc, err)
@@ -117,7 +127,7 @@ func TestAuthHeaderFollowsTheConfiguredStyle(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := baseConfig(ProviderLoki)
+			cfg := grafanaConfig()
 			cfg.Auth = tc.auth
 			s := sessionFor(t, cfg, tc.token, func(*http.Request) (*http.Response, error) {
 				return jsonResponse(200, `{"status":"success","data":[]}`), nil
@@ -162,7 +172,7 @@ func asAPIError(err error, target **APIError) bool {
 }
 
 func TestMetricsLabelNamesSendsSeconds(t *testing.T) {
-	s := sessionFor(t, baseConfig(ProviderVictoriaMetrics), "tok", func(*http.Request) (*http.Response, error) {
+	s := sessionFor(t, grafanaConfig(), "tok", func(*http.Request) (*http.Response, error) {
 		return jsonResponse(200, `{"status":"success","data":["__name__","job"]}`), nil
 	})
 	from, to := time.Unix(1700000000, 0), time.Unix(1700003600, 0)
@@ -174,7 +184,7 @@ func TestMetricsLabelNamesSendsSeconds(t *testing.T) {
 		t.Fatalf("labels = %v", got)
 	}
 	req := s.client.Transport.(*fakeTransport).last()
-	if req.URL.Path != "/api/v1/labels" {
+	if req.URL.Path != "/api/datasources/proxy/uid/metrics-uid/api/v1/labels" {
 		t.Errorf("path = %q", req.URL.Path)
 	}
 	if req.URL.Query().Get("start") != "1700000000" || req.URL.Query().Get("end") != "1700003600" {
@@ -183,7 +193,7 @@ func TestMetricsLabelNamesSendsSeconds(t *testing.T) {
 }
 
 func TestMetricsQueryRangeParsesAMatrix(t *testing.T) {
-	s := sessionFor(t, baseConfig(ProviderVictoriaMetrics), "tok", func(*http.Request) (*http.Response, error) {
+	s := sessionFor(t, grafanaConfig(), "tok", func(*http.Request) (*http.Response, error) {
 		return jsonResponse(200, `{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"job":"api"},"values":[[1700000000,"1"],[1700000060,"2"]]}]}}`), nil
 	})
 	from, to := time.Unix(1700000000, 0), time.Unix(1700003600, 0)
@@ -199,13 +209,13 @@ func TestMetricsQueryRangeParsesAMatrix(t *testing.T) {
 		t.Fatalf("series = %+v", got.Series[0])
 	}
 	req := s.client.Transport.(*fakeTransport).last()
-	if req.URL.Path != "/api/v1/query_range" || req.URL.Query().Get("step") == "0" {
+	if req.URL.Path != "/api/datasources/proxy/uid/metrics-uid/api/v1/query_range" || req.URL.Query().Get("step") == "0" {
 		t.Errorf("range request = %s?%s", req.URL.Path, req.URL.RawQuery)
 	}
 }
 
 func TestMetricsQuerySurfacesAPrometheusError(t *testing.T) {
-	s := sessionFor(t, baseConfig(ProviderVictoriaMetrics), "tok", func(*http.Request) (*http.Response, error) {
+	s := sessionFor(t, grafanaConfig(), "tok", func(*http.Request) (*http.Response, error) {
 		return jsonResponse(200, `{"status":"error","errorType":"bad_data","error":"invalid parameter"}`), nil
 	})
 	_, err := s.MetricsQuery(context.Background(), "nonsense(", time.Unix(1700000000, 0), time.Unix(1700003600, 0), time.Minute, true)
@@ -215,18 +225,18 @@ func TestMetricsQuerySurfacesAPrometheusError(t *testing.T) {
 }
 
 func TestLogsQueryAsksForOneExtraLineAndNormalizesTime(t *testing.T) {
-	s := sessionFor(t, baseConfig(ProviderLoki), "tok", func(*http.Request) (*http.Response, error) {
+	s := sessionFor(t, grafanaConfig(), "tok", func(*http.Request) (*http.Response, error) {
 		return jsonResponse(200, `{"status":"success","data":{"resultType":"streams","result":[{"stream":{"app":"api"},"values":[["1700000000000000000","first"],["1700000001000000000","second"]]}],"stats":{"entries":2}}}`), nil
 	})
-	got, err := s.LogsQuery(context.Background(), `{app="api"}`, time.Unix(1700000000, 0), time.Unix(1700003600, 0), 1, "backward", 0)
+	got, err := s.LogsQuery(context.Background(), `{app="api"}`, time.Unix(1700000000, 0), time.Unix(1700003600, 0), 1, "backward", 0, 0)
 	if err != nil {
 		t.Fatalf("LogsQuery: %v", err)
 	}
 	if !got.Truncated || len(got.Lines) != 1 {
 		t.Fatalf("result = %+v", got)
 	}
-	if got.Lines[0].Time != "2023-11-14T22:13:20Z" {
-		t.Errorf("time = %q", got.Lines[0].Time)
+	if got.Lines[0].Time != "1700000000000000000" {
+		t.Errorf("time = %q, want Unix nanoseconds as digits", got.Lines[0].Time)
 	}
 	req := s.client.Transport.(*fakeTransport).last()
 	if req.URL.Query().Get("limit") != "2" {
@@ -237,8 +247,82 @@ func TestLogsQueryAsksForOneExtraLineAndNormalizesTime(t *testing.T) {
 	}
 }
 
+// A log record can be large, so lines are cut to the caller's limit — on
+// character boundaries, never splitting a multi-byte character — and the stored
+// length is reported so a prefix is never mistaken for the whole line.
+func TestLogsQueryTruncatesLinesOnCharacterBoundaries(t *testing.T) {
+	// Nine characters, three of which are two bytes in UTF-8.
+	line := "abécdéfgh"
+	s := sessionFor(t, grafanaConfig(), "tok", func(*http.Request) (*http.Response, error) {
+		return jsonResponse(200, `{"status":"success","data":{"resultType":"streams","result":[{"stream":{"app":"api"},"values":[["1700000000000000000","`+line+`"]]}],"stats":{}}}`), nil
+	})
+	got, err := s.LogsQuery(context.Background(), `{app="api"}`, time.Unix(1700000000, 0), time.Unix(1700003600, 0), 10, "backward", 0, 5)
+	if err != nil {
+		t.Fatalf("LogsQuery: %v", err)
+	}
+	if len(got.Lines) != 1 {
+		t.Fatalf("lines = %+v", got.Lines)
+	}
+	if got.Lines[0].Line != "abécd" {
+		t.Errorf("line = %q, want the first five characters", got.Lines[0].Line)
+	}
+	if got.Lines[0].OriginalChars != 9 {
+		t.Errorf("originalChars = %d, want 9", got.Lines[0].OriginalChars)
+	}
+}
+
+func TestLogsQueryLeavesLinesWholeWhenTheyFit(t *testing.T) {
+	s := sessionFor(t, grafanaConfig(), "tok", func(*http.Request) (*http.Response, error) {
+		return jsonResponse(200, `{"status":"success","data":{"resultType":"streams","result":[{"stream":{"app":"api"},"values":[["1700000000000000000","abcde"]]}],"stats":{}}}`), nil
+	})
+	for _, tc := range []struct {
+		name  string
+		limit int
+	}{
+		{"exactly at the limit", 5},
+		{"zero means the whole record", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := s.LogsQuery(context.Background(), `{app="api"}`, time.Unix(1700000000, 0), time.Unix(1700003600, 0), 10, "backward", 0, tc.limit)
+			if err != nil {
+				t.Fatalf("LogsQuery: %v", err)
+			}
+			if got.Lines[0].Line != "abcde" || got.Lines[0].OriginalChars != 0 {
+				t.Errorf("line = %q originalChars = %d, want the whole line and no marker", got.Lines[0].Line, got.Lines[0].OriginalChars)
+			}
+		})
+	}
+}
+
+// The timestamp is nanoseconds, so a caller can hand it straight back as from
+// and to — that is how it fetches one interesting line again.
+func TestLogsTimestampRoundTripsIntoFromAndTo(t *testing.T) {
+	s := sessionFor(t, grafanaConfig(), "tok", func(*http.Request) (*http.Response, error) {
+		return jsonResponse(200, `{"status":"success","data":{"resultType":"streams","result":[{"stream":{"app":"api"},"values":[["1700000000123456789","boom"]]}],"stats":{}}}`), nil
+	})
+	got, err := s.LogsQuery(context.Background(), `{app="api"}`, time.Unix(1700000000, 0), time.Unix(1700003600, 0), 10, "backward", 0, 0)
+	if err != nil {
+		t.Fatalf("LogsQuery: %v", err)
+	}
+	entry := got.Lines[0]
+	if entry.Time != "1700000000123456789" {
+		t.Fatalf("time = %q, want the nanoseconds Loki reported, as digits", entry.Time)
+	}
+	from, err := ParseTime(entry.Time)
+	if err != nil {
+		t.Fatalf("ParseTime: %v", err)
+	}
+	if from.UnixNano() != 1700000000123456789 {
+		t.Fatalf("round trip = %d, want 1700000000123456789", from.UnixNano())
+	}
+	to := from.Add(time.Nanosecond)
+	if _, _, _, err := Window(from, to, LogsMaxRange); err != nil {
+		t.Fatalf("a one nanosecond window must be usable: %v", err)
+	}
+}
+
 func TestLogsStatsReadsTheByteEstimate(t *testing.T) {
-	s := sessionFor(t, baseConfig(ProviderLoki), "tok", func(*http.Request) (*http.Response, error) {
+	s := sessionFor(t, grafanaConfig(), "tok", func(*http.Request) (*http.Response, error) {
 		return jsonResponse(200, `{"streams":3,"chunks":9,"entries":42,"bytes":1048576}`), nil
 	})
 	got, err := s.LogsStats(context.Background(), `{app="api"}`, time.Unix(1700000000, 0), time.Unix(1700003600, 0))
@@ -394,11 +478,9 @@ func TestApplicationsListGivesOutUUIDs(t *testing.T) {
 
 func TestVerifyUsesACheapAuthenticatedReadPerProvider(t *testing.T) {
 	want := map[Provider]string{
-		ProviderVictoriaMetrics: "/api/v1/labels",
-		ProviderLoki:            "/loki/api/v1/labels",
-		ProviderGlitchTip:       "/api/0/organizations/",
-		ProviderGrafana:         "/api/search",
-		ProviderCoolify:         "/api/v1/version",
+		ProviderGlitchTip: "/api/0/organizations/",
+		ProviderGrafana:   "/api/search",
+		ProviderCoolify:   "/api/v1/version",
 	}
 	for provider, path := range want {
 		s := sessionFor(t, baseConfig(provider), "tok", func(*http.Request) (*http.Response, error) {
@@ -410,5 +492,106 @@ func TestVerifyUsesACheapAuthenticatedReadPerProvider(t *testing.T) {
 		if got := s.client.Transport.(*fakeTransport).last().URL.Path; got != path {
 			t.Errorf("Verify(%s) hit %q, want %q", provider, got, path)
 		}
+	}
+}
+
+// A Grafana connection whose account can see no Prometheus or Loki datasource
+// has to name what it can see rather than guess one.
+func TestQueryWithoutADatasourceUIDNamesWhatIsAvailable(t *testing.T) {
+	s := sessionFor(t, baseConfig(ProviderGrafana), "tok", func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/api/frontend/settings" {
+			t.Errorf("a query was sent before a datasource was resolved: %s", r.URL)
+		}
+		return jsonResponse(200, `{"datasources":{"Tempo":{"uid":"tempo-uid","type":"tempo","name":"Tempo"}}}`), nil
+	})
+	_, err := s.MetricsLabelNames(context.Background(), time.Unix(1700000000, 0), time.Unix(1700003600, 0), 10)
+	if err == nil || !strings.Contains(err.Error(), "no prometheus or victoriametrics datasource") {
+		t.Fatalf("metrics err = %v", err)
+	}
+	if !strings.Contains(err.Error(), "Tempo (tempo)") {
+		t.Fatalf("the refusal should name what is available: %v", err)
+	}
+	if _, err := s.LogsLabelNames(context.Background(), "", time.Unix(1700000000, 0), time.Unix(1700003600, 0), 10); err == nil || !strings.Contains(err.Error(), "no loki datasource") {
+		t.Fatalf("logs err = %v", err)
+	}
+}
+
+// A worker asks for metrics, not for a datasource: the connection resolves the
+// uid from Grafana's own frontend settings, which a Viewer account may read.
+func TestDatasourceResolutionPicksByTypeAndCaches(t *testing.T) {
+	settings := 0
+	s := sessionFor(t, baseConfig(ProviderGrafana), "tok", func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/frontend/settings":
+			settings++
+			return jsonResponse(200, `{"datasources":{"VM":{"uid":"vm-uid","type":"prometheus","name":"VM"},"Logs":{"uid":"loki-uid","type":"loki","name":"Logs"}}}`), nil
+		case "/api/datasources/proxy/uid/vm-uid/api/v1/labels":
+			return jsonResponse(200, `{"status":"success","data":["job"]}`), nil
+		case "/api/datasources/proxy/uid/loki-uid/loki/api/v1/labels":
+			return jsonResponse(200, `{"status":"success","data":["app"]}`), nil
+		}
+		t.Errorf("unexpected path %s", r.URL.Path)
+		return jsonResponse(404, `{}`), nil
+	})
+	labels, err := s.MetricsLabelNames(context.Background(), time.Unix(1700000000, 0), time.Unix(1700003600, 0), 10)
+	if err != nil || len(labels) != 1 || labels[0] != "job" {
+		t.Fatalf("labels = %v, err = %v", labels, err)
+	}
+	if _, err := s.LogsLabelNames(context.Background(), "", time.Unix(1700000000, 0), time.Unix(1700003600, 0), 10); err != nil {
+		t.Fatalf("logs: %v", err)
+	}
+	if settings != 1 {
+		t.Fatalf("frontend settings was read %d times, want one for both tools", settings)
+	}
+}
+
+// Two datasources of the same type are refused rather than guessed at, and the
+// refusal says how to choose.
+func TestDatasourceResolutionRefusesToGuessBetweenTwoOfAType(t *testing.T) {
+	s := sessionFor(t, baseConfig(ProviderGrafana), "tok", func(*http.Request) (*http.Response, error) {
+		return jsonResponse(200, `{"datasources":{"A":{"uid":"a-uid","type":"prometheus","name":"A"},"B":{"uid":"b-uid","type":"prometheus","name":"B"}}}`), nil
+	})
+	_, err := s.MetricsLabelNames(context.Background(), time.Unix(1700000000, 0), time.Unix(1700003600, 0), 10)
+	if err == nil || !strings.Contains(err.Error(), "2 datasources match") || !strings.Contains(err.Error(), "datasource uid") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// A dashboard may name a datasource template variable. The panel already says
+// what type it means, so the adapter can fill in the uid.
+func TestDashboardDatasourceVariablesResolveToAUID(t *testing.T) {
+	s := sessionFor(t, baseConfig(ProviderGrafana), "tok", func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/dashboards/uid/abc":
+			return jsonResponse(200, `{"dashboard":{"uid":"abc","title":"Node","panels":[{"id":1,"datasource":{"type":"prometheus","uid":"${ds_prometheus}"},"targets":[{"refId":"A","expr":"up"}]}]}}`), nil
+		case "/api/frontend/settings":
+			return jsonResponse(200, `{"datasources":{"VM":{"uid":"vm-uid","type":"prometheus","name":"VM"}}}`), nil
+		}
+		t.Errorf("unexpected path %s", r.URL.Path)
+		return jsonResponse(404, `{}`), nil
+	})
+	got, err := s.DashboardQueries(context.Background(), "abc")
+	if err != nil {
+		t.Fatalf("DashboardQueries: %v", err)
+	}
+	if string(got.Panels[0].Datasource) != `{"type":"prometheus","uid":"vm-uid"}` {
+		t.Fatalf("datasource = %s", got.Panels[0].Datasource)
+	}
+}
+
+// A dashboard whose panels already carry uids costs no discovery round trip.
+func TestDashboardWithLiteralUIDsSkipsDiscovery(t *testing.T) {
+	s := sessionFor(t, baseConfig(ProviderGrafana), "tok", func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/api/frontend/settings" {
+			t.Error("a literal datasource uid still triggered a lookup")
+		}
+		return jsonResponse(200, `{"dashboard":{"uid":"abc","title":"Node","panels":[{"id":1,"datasource":{"type":"prometheus","uid":"fg6918d9he3uoe"},"targets":[{"refId":"A","expr":"up"}]}]}}`), nil
+	})
+	got, err := s.DashboardQueries(context.Background(), "abc")
+	if err != nil {
+		t.Fatalf("DashboardQueries: %v", err)
+	}
+	if string(got.Panels[0].Datasource) != `{"type":"prometheus","uid":"fg6918d9he3uoe"}` {
+		t.Fatalf("datasource = %s", got.Panels[0].Datasource)
 	}
 }

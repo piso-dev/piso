@@ -30,6 +30,11 @@ func obsReply(body string) *http.Response {
 func seedObservability(t *testing.T, st *store.Store, id string, provider observability.Provider, base string, workers []string, services map[string]string) {
 	t.Helper()
 	cfg := observability.Config{Provider: provider, BaseURL: base, Services: services}
+	if provider == observability.ProviderGrafana {
+		// Metrics and logs read through the Grafana connection, so a realistic
+		// Grafana connection carries both datasource uids.
+		cfg.MetricsDatasource, cfg.LogsDatasource = "metrics-uid", "logs-uid"
+	}
 	if err := st.AddSecret(store.SecretRec{
 		ID:            id,
 		Name:          string(provider),
@@ -47,7 +52,7 @@ func fixedNow() time.Time { return time.Unix(1700000000, 0).UTC() }
 
 func TestObservabilityMetricsQueryClampsAndSendsTheToken(t *testing.T) {
 	st := activityStore(t)
-	seedObservability(t, st, "vm1", observability.ProviderVictoriaMetrics, "https://vm.internal", []string{"demo"}, nil)
+	seedObservability(t, st, "g1", observability.ProviderGrafana, "https://grafana.internal", []string{"demo"}, nil)
 	var path string
 	var query url.Values
 	var auth string
@@ -64,7 +69,7 @@ func TestObservabilityMetricsQueryClampsAndSendsTheToken(t *testing.T) {
 	if auth != "Bearer secret-token" {
 		t.Fatalf("Authorization = %q", auth)
 	}
-	if path != "/api/v1/query_range" {
+	if path != "/api/datasources/proxy/uid/metrics-uid/api/v1/query_range" {
 		t.Fatalf("path = %q", path)
 	}
 	if query.Get("step") == "" || query.Get("step") == "0" {
@@ -79,32 +84,63 @@ func TestObservabilityMetricsQueryClampsAndSendsTheToken(t *testing.T) {
 	}
 }
 
-func TestObservabilityLogsQueryChecksTheIndexBeforeFetching(t *testing.T) {
+// An estimate of zero entries is not proof that the logs are absent. Loki's
+// index/stats has been seen reporting all zeros for a window that plainly
+// contains lines, so a query gated on it answers "no logs" for the recent
+// window an agent asks about first. The query runs regardless, and an empty
+// answer explains itself.
+func TestObservabilityLogsQueryRunsDespiteAnEmptyEstimate(t *testing.T) {
 	st := activityStore(t)
-	seedObservability(t, st, "loki1", observability.ProviderLoki, "https://loki.internal", []string{"demo"}, nil)
-	calls := []string{}
+	seedObservability(t, st, "g1", observability.ProviderGrafana, "https://grafana.internal", []string{"demo"}, nil)
+	var paths []string
 	h := New(st, nil, t.TempDir())
 	h.Now = fixedNow
 	h.ObservabilityHTTPClient = &http.Client{Transport: obsTransport(func(r *http.Request) (*http.Response, error) {
-		calls = append(calls, r.URL.Path)
-		return obsReply(`{"streams":0,"chunks":0,"entries":0,"bytes":0}`), nil
+		paths = append(paths, r.URL.Path)
+		if strings.HasSuffix(r.URL.Path, "/index/stats") {
+			return obsReply(`{"streams":0,"chunks":0,"entries":0,"bytes":0}`), nil
+		}
+		return obsReply(`{"status":"success","data":{"resultType":"streams","result":[],"stats":{}}}`), nil
 	})}
 	result, rpcErr := h.toolLogsQuery(store.WorkerRec{Slug: "demo"}, json.RawMessage(`{"query":"{app=\"api\"}"}`))
 	if rpcErr != nil {
 		t.Fatalf("logs_query: %s", rpcErr.Message)
 	}
 	out := result.(LogsQueryResult)
-	if out.Note == "" || len(out.Lines) != 0 {
-		t.Fatalf("an empty selector should explain itself: %+v", out)
+	if len(out.Lines) != 0 || out.Note == "" {
+		t.Fatalf("an empty answer should explain itself: %+v", out)
 	}
-	if len(calls) != 1 || calls[0] != "/loki/api/v1/index/stats" {
-		t.Fatalf("expected only the index pre-check, got %v", calls)
+	if len(paths) != 2 {
+		t.Fatalf("the query must run even when the estimate is empty, got %v", paths)
+	}
+}
+
+// When the estimate says the selector matched but the query returned nothing,
+// the note has to blame the pipeline rather than the selector.
+func TestObservabilityLogsQueryExplainsAFilterThatMatchedNothing(t *testing.T) {
+	st := activityStore(t)
+	seedObservability(t, st, "g1", observability.ProviderGrafana, "https://grafana.internal", []string{"demo"}, nil)
+	h := New(st, nil, t.TempDir())
+	h.Now = fixedNow
+	h.ObservabilityHTTPClient = &http.Client{Transport: obsTransport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/index/stats") {
+			return obsReply(`{"streams":1,"chunks":2,"entries":42,"bytes":4096}`), nil
+		}
+		return obsReply(`{"status":"success","data":{"resultType":"streams","result":[],"stats":{}}}`), nil
+	})}
+	result, rpcErr := h.toolLogsQuery(store.WorkerRec{Slug: "demo"}, json.RawMessage(`{"query":"{app=\"api\"} |= \"nothing matches this\""}`))
+	if rpcErr != nil {
+		t.Fatalf("logs_query: %s", rpcErr.Message)
+	}
+	out := result.(LogsQueryResult)
+	if !strings.Contains(out.Note, "42 entries") {
+		t.Fatalf("the note should say how many entries the selector matched: %q", out.Note)
 	}
 }
 
 func TestObservabilityLogsQueryRefusesAnExpensiveSelector(t *testing.T) {
 	st := activityStore(t)
-	seedObservability(t, st, "loki1", observability.ProviderLoki, "https://loki.internal", []string{"demo"}, nil)
+	seedObservability(t, st, "g1", observability.ProviderGrafana, "https://grafana.internal", []string{"demo"}, nil)
 	h := New(st, nil, t.TempDir())
 	h.Now = fixedNow
 	h.ObservabilityHTTPClient = &http.Client{Transport: obsTransport(func(*http.Request) (*http.Response, error) {
@@ -121,8 +157,8 @@ func TestObservabilityLogsQueryRefusesAnExpensiveSelector(t *testing.T) {
 
 func TestObservabilityRefusesToGuessBetweenConnections(t *testing.T) {
 	st := activityStore(t)
-	seedObservability(t, st, "loki1", observability.ProviderLoki, "https://loki-a.internal", []string{"demo"}, nil)
-	seedObservability(t, st, "loki2", observability.ProviderLoki, "https://loki-b.internal", []string{"demo"}, nil)
+	seedObservability(t, st, "g1", observability.ProviderGrafana, "https://grafana-a.internal", []string{"demo"}, nil)
+	seedObservability(t, st, "g2", observability.ProviderGrafana, "https://grafana-b.internal", []string{"demo"}, nil)
 	h := New(st, nil, t.TempDir())
 	h.Now = fixedNow
 	h.ObservabilityHTTPClient = &http.Client{Transport: obsTransport(func(*http.Request) (*http.Response, error) {
@@ -132,8 +168,51 @@ func TestObservabilityRefusesToGuessBetweenConnections(t *testing.T) {
 	if rpcErr == nil || rpcErr.Code != codeInvalidParams || !strings.Contains(rpcErr.Message, "connectionId") {
 		t.Fatalf("expected an ambiguity refusal, got %+v", rpcErr)
 	}
-	if _, rpcErr := h.toolLogsLabels(store.WorkerRec{Slug: "demo"}, json.RawMessage(`{"connectionId":"loki2"}`)); rpcErr != nil {
+	if _, rpcErr := h.toolLogsLabels(store.WorkerRec{Slug: "demo"}, json.RawMessage(`{"connectionId":"g2"}`)); rpcErr != nil {
 		t.Fatalf("an explicit connection should resolve: %s", rpcErr.Message)
+	}
+}
+
+// An ambiguity is only recoverable if the error says which connections exist.
+// No tool lists connections, and a successful call (which echoes the id) is
+// exactly what the ambiguity is blocking, so the refusal has to carry the
+// candidates itself.
+func TestObservabilityAmbiguityNamesTheConnections(t *testing.T) {
+	st := activityStore(t)
+	seed := func(id, name string) {
+		cfg := observability.Config{Provider: observability.ProviderGrafana, BaseURL: "https://grafana.internal"}
+		if err := st.AddSecret(store.SecretRec{
+			ID: id, Name: name, Kind: observability.Kind, Observability: &cfg,
+			Value: "tok", GatewayOnly: true, Workers: []string{"demo"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("sec_a1", "Production Grafana")
+	seed("sec_b2", "Staging Grafana")
+
+	h := New(st, nil, t.TempDir())
+	h.Now = fixedNow
+	h.ObservabilityHTTPClient = &http.Client{Transport: obsTransport(func(*http.Request) (*http.Response, error) {
+		return obsReply(`{"status":"success","data":[]}`), nil
+	})}
+
+	_, rpcErr := h.toolMetricsLabels(store.WorkerRec{Slug: "demo"}, json.RawMessage(`{}`))
+	if rpcErr == nil || rpcErr.Code != codeInvalidParams {
+		t.Fatalf("expected an ambiguity refusal, got %+v", rpcErr)
+	}
+	for _, want := range []string{"connectionId", "sec_a1 (Production Grafana)", "sec_b2 (Staging Grafana)"} {
+		if !strings.Contains(rpcErr.Message, want) {
+			t.Errorf("message %q should name %q", rpcErr.Message, want)
+		}
+	}
+
+	_, rpcErr = h.toolMetricsLabels(store.WorkerRec{Slug: "demo"}, json.RawMessage(`{"connectionId":"sec_gone"}`))
+	if rpcErr == nil || rpcErr.Code != codeInvalidParams {
+		t.Fatalf("an unknown id should be refused, got %+v", rpcErr)
+	}
+	if !strings.Contains(rpcErr.Message, "sec_a1 (Production Grafana)") {
+		t.Errorf("the unknown-id error should list what exists: %q", rpcErr.Message)
 	}
 }
 
@@ -221,6 +300,125 @@ func TestObservabilityRespectsInternetDisabled(t *testing.T) {
 	_, rpcErr := h.toolGrafanaAlerts(store.WorkerRec{Slug: "demo", InternetDisabled: true}, json.RawMessage(`{}`))
 	if rpcErr == nil || rpcErr.Code != codeServer {
 		t.Fatalf("expected the internet-disabled refusal, got %+v", rpcErr)
+	}
+}
+
+// A query with a line filter still gets priced, using the selector under the
+// pipeline: Loki's index refuses anything but a bare selector.
+func TestObservabilityLogsQueryPricesTheSelectorUnderAFilter(t *testing.T) {
+	st := activityStore(t)
+	seedObservability(t, st, "g1", observability.ProviderGrafana, "https://grafana.internal", []string{"demo"}, nil)
+	var paths, queries []string
+	h := New(st, nil, t.TempDir())
+	h.Now = fixedNow
+	h.ObservabilityHTTPClient = &http.Client{Transport: obsTransport(func(r *http.Request) (*http.Response, error) {
+		paths = append(paths, r.URL.Path)
+		queries = append(queries, r.URL.Query().Get("query"))
+		if strings.HasSuffix(r.URL.Path, "/index/stats") {
+			return obsReply(`{"streams":1,"chunks":1,"entries":5,"bytes":1024}`), nil
+		}
+		return obsReply(`{"status":"success","data":{"resultType":"streams","result":[{"stream":{"service_name":"gitea"},"values":[["1700000000000000000","boom"]]}],"stats":{"entries":1}}}`), nil
+	})}
+	result, rpcErr := h.toolLogsQuery(store.WorkerRec{Slug: "demo"}, json.RawMessage(`{"query":"{service_name=\"gitea\"} |~ \"error\""}`))
+	if rpcErr != nil {
+		t.Fatalf("logs_query: %s", rpcErr.Message)
+	}
+	out := result.(LogsQueryResult)
+	if len(paths) != 2 || len(out.Lines) != 1 {
+		t.Fatalf("paths = %v, lines = %+v", paths, out.Lines)
+	}
+	if queries[0] != `{service_name="gitea"}` {
+		t.Fatalf("the estimate asked for %q, want the bare selector", queries[0])
+	}
+	if queries[1] != `{service_name="gitea"} |~ "error"` {
+		t.Fatalf("the query asked for %q, want the filter intact", queries[1])
+	}
+}
+
+// An estimate that cannot be read is reported, not turned into a refusal: the
+// range clamp and the line cap still bound the query.
+func TestObservabilityLogsQueryStillRunsWhenTheEstimateFails(t *testing.T) {
+	st := activityStore(t)
+	seedObservability(t, st, "g1", observability.ProviderGrafana, "https://grafana.internal", []string{"demo"}, nil)
+	h := New(st, nil, t.TempDir())
+	h.Now = fixedNow
+	h.ObservabilityHTTPClient = &http.Client{Transport: obsTransport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/index/stats") {
+			return &http.Response{StatusCode: 400, Body: io.NopCloser(strings.NewReader(`{"message":"parse error"}`)), Header: http.Header{"Content-Type": []string{"application/json"}}}, nil
+		}
+		return obsReply(`{"status":"success","data":{"resultType":"streams","result":[{"stream":{"service_name":"gitea"},"values":[["1700000000000000000","boom"]]}],"stats":{}}}`), nil
+	})}
+	result, rpcErr := h.toolLogsQuery(store.WorkerRec{Slug: "demo"}, json.RawMessage(`{"query":"{service_name=\"gitea\"}"}`))
+	if rpcErr != nil {
+		t.Fatalf("logs_query: %s", rpcErr.Message)
+	}
+	out := result.(LogsQueryResult)
+	if !strings.Contains(out.Note, "byte estimate could not be read") {
+		t.Fatalf("note = %q", out.Note)
+	}
+	if len(out.Lines) != 1 {
+		t.Fatalf("the query should still have run: %+v", out.Lines)
+	}
+}
+
+func TestLogSelectorStripsThePipeline(t *testing.T) {
+	for _, tc := range []struct{ query, want string }{
+		{`{app="api"}`, `{app="api"}`},
+		{`{app="api"} |= "timeout"`, `{app="api"}`},
+		{`sum by (host) (rate({app="api"} |~ "err" [5m]))`, `{app="api"}`},
+		{`  {app="api", msg="}"} | json  `, `{app="api", msg="}"}`},
+		{`rate({app="api"}[5m])`, `{app="api"}`},
+		{`{}`, `{}`},
+		{`up`, `up`},
+	} {
+		if got := logSelector(tc.query); got != tc.want {
+			t.Errorf("logSelector(%q) = %q, want %q", tc.query, got, tc.want)
+		}
+	}
+}
+
+// lineChars is opt-in: leaving it out returns whole records, zero applies the
+// default cap, a positive number keeps that many characters, and a nonsense
+// value is refused rather than quietly treated as a default.
+func TestObservabilityLogsQueryLineChars(t *testing.T) {
+	st := activityStore(t)
+	seedObservability(t, st, "g1", observability.ProviderGrafana, "https://grafana.internal", []string{"demo"}, nil)
+	long := strings.Repeat("y", 1500)
+	h := New(st, nil, t.TempDir())
+	h.Now = fixedNow
+	h.ObservabilityHTTPClient = &http.Client{Transport: obsTransport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/index/stats") {
+			return obsReply(`{"streams":1,"chunks":1,"entries":2,"bytes":2048}`), nil
+		}
+		return obsReply(`{"status":"success","data":{"resultType":"streams","result":[{"stream":{"service_name":"gitea"},"values":[["1700000000000000000","` + long + `"]]}],"stats":{}}}`), nil
+	})}
+	for _, tc := range []struct {
+		name            string
+		args            string
+		chars, original int
+	}{
+		{"omitted returns the whole record", `{"query":"{service_name=\"gitea\"}"}`, 1500, 0},
+		{"zero applies the default cap", `{"query":"{service_name=\"gitea\"}","lineChars":0}`, 1000, 1500},
+		{"an explicit cap is honoured", `{"query":"{service_name=\"gitea\"}","lineChars":10}`, 10, 1500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, rpcErr := h.toolLogsQuery(store.WorkerRec{Slug: "demo"}, json.RawMessage(tc.args))
+			if rpcErr != nil {
+				t.Fatalf("logs_query: %s", rpcErr.Message)
+			}
+			out := result.(LogsQueryResult)
+			if len(out.Lines) != 1 {
+				t.Fatalf("lines = %+v", out.Lines)
+			}
+			if len(out.Lines[0].Line) != tc.chars || out.Lines[0].OriginalChars != tc.original {
+				t.Errorf("kept %d chars with originalChars %d, want %d and %d",
+					len(out.Lines[0].Line), out.Lines[0].OriginalChars, tc.chars, tc.original)
+			}
+		})
+	}
+	_, rpcErr := h.toolLogsQuery(store.WorkerRec{Slug: "demo"}, json.RawMessage(`{"query":"{service_name=\"gitea\"}","lineChars":-5}`))
+	if rpcErr == nil || rpcErr.Code != codeInvalidParams {
+		t.Fatalf("a negative lineChars should be refused, got %+v", rpcErr)
 	}
 }
 

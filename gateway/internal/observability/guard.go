@@ -30,6 +30,12 @@ const (
 	// LogsMaxLines caps the lines returned per log query. One extra line is
 	// requested internally so truncation is detected rather than assumed.
 	LogsMaxLines = 100
+	// LogsDefaultLineChars bounds how much of one log line a query returns when
+	// the caller does not say. A stored line can be as large as Loki's own
+	// max_line_size (256KB by default), which is more than an agent's entire
+	// result budget, so the default is a readable prefix and fetching the whole
+	// line is a deliberate act.
+	LogsDefaultLineChars = 1000
 	// LogsMaxBytes caps the estimated bytes a single log query may scan, as
 	// reported by Loki's index/stats endpoint.
 	LogsMaxBytes = 100 << 30 // 100 GiB

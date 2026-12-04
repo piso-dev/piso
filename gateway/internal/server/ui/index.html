@@ -6478,15 +6478,13 @@ function gitBindInputs() {
         });
       }
       // The Observability tab reuses the Git/Coolify wizard shell, so every
-      // connection tab looks and behaves the same. All five backends share one
+      // connection tab looks and behaves the same. Every backend shares one
       // connection kind, so the wizard chooses the backend first. Credentials
       // are gateway-only: the token is never read back and no worker value is
       // rendered for these secrets.
       const observabilityProviders = [
-        ['victoriametrics', 'VictoriaMetrics', 'Metrics queries and label names.'],
-        ['loki', 'Loki', 'Log queries and label names.'],
+        ['grafana', 'Grafana', 'Metrics, logs, dashboards, annotations and alert state.'],
         ['glitchtip', 'GlitchTip', 'Error groups for an organization and project.'],
-        ['grafana', 'Grafana', 'Dashboards, annotations and alert state.'],
         ['coolify', 'Coolify', 'Deployments for this instance.'],
       ];
       const observabilityHints = [
@@ -6511,10 +6509,11 @@ function gitBindInputs() {
         observabilityDraft = {
           id, step: 0, name: connection?.name || '',
           workers: (connection?.workers || []).join(', '),
-          provider: config.provider || 'victoriametrics',
+          provider: config.provider || 'grafana',
           auth: config.auth || 'bearer',
-          baseURL: config.baseURL || '',
-          clusterPrefix: config.clusterPrefix || '',
+          baseURL: config.baseUrl || '',
+          metricsDatasource: config.metricsDatasource || '',
+          logsDatasource: config.logsDatasource || '',
           org: config.org || '', project: config.project || '',
           hints: {...(config.hints || {})}, confirmHost: false,
           error: '', busy: false, check: null,
@@ -6548,7 +6547,6 @@ function gitBindInputs() {
         if (step === 1) {
           if (!d.id && d.auth !== 'none' && !d.token.trim()) return 'Enter a credential, or choose "No credential".';
           if (/[\r\n]/.test(d.token)) return 'The credential must be a single line.';
-          if (d.clusterPrefix.trim() && !d.clusterPrefix.trim().startsWith('/')) return 'The cluster prefix must start with "/", for example /select/0/prometheus.';
         }
         if (step === 2) {
           const urlError = observabilityValidateURL(d);
@@ -6567,12 +6565,18 @@ function gitBindInputs() {
         const shape = c.proof
           ? `The backend answered and the credential can read <strong>${esc(c.proof)}</strong>.`
           : 'The backend answered its public health endpoint. Confirm the destination and add a credential to verify what it can read.';
+        // Discovery is what a worker's query does on its own, so showing the
+        // result here saves the operator from hunting for a uid.
+        const found = (c.datasources || []).length
+          ? `<p>Datasources this credential can query: ${c.datasources.map(ds => `<code>${esc(ds.name)}</code> — ${esc(ds.type)}, uid <code>${esc(ds.uid)}</code>`).join('; ')}. Leave the uid fields empty to use them automatically.</p>`
+          : '';
         return `<div class="git-probe-result" aria-live="polite" aria-busy="${!!c.loading}">
           ${c.loading ? '<p role="status">Checking the backend…</p>' : ''}
           ${c.error ? `<p class="git-probe-error" role="alert">${esc(c.error)}</p>` : ''}
           ${ok ? `<p>${shape}</p>` : ''}
           ${!c.loading && !c.error && c.state && c.state !== 'ok' ? `<p class="git-probe-error" role="alert">${esc(c.message || 'The URL did not answer as this backend.')}</p>` : ''}
           ${c.tokenError ? `<p class="git-probe-error" role="alert">${esc(c.tokenError)}</p>` : ''}
+          ${found}
         </div>`;
       }
       async function observabilityCheckBackend() {
@@ -6589,10 +6593,10 @@ function gitBindInputs() {
           // destination, so a mistyped host never receives it.
           const result = await api('observability/probe', 'POST', {
             provider: d.provider, baseURL: d.baseURL.trim(),
-            auth: d.auth, clusterPrefix: d.clusterPrefix.trim(),
+            auth: d.auth, metricsDatasource: d.metricsDatasource.trim(), logsDatasource: d.logsDatasource.trim(),
             token: d.confirmHost ? d.token : '', confirmHost: d.confirmHost,
           }, 35000);
-          d.check = {state: result.state, message: result.message, proof: result.proof, tokenError: result.tokenError};
+          d.check = {state: result.state, message: result.message, proof: result.proof, tokenError: result.tokenError, datasources: result.datasources || []};
         } catch (error) {
           d.check = {error: error.message};
         }
@@ -6610,8 +6614,9 @@ function gitBindInputs() {
         }
         if (d.step === 1) {
           const provider = observabilityProvider(d.provider)[0];
-          const extra = provider === 'victoriametrics'
-            ? `<label class="field full">Cluster prefix (optional)<input data-observability-field="clusterPrefix" value="${esc(d.clusterPrefix)}" placeholder="/select/0/prometheus" autocomplete="off"><small>Only for a cluster deployment. Leave empty for a single node.</small></label>`
+          const extra = provider === 'grafana'
+            ? `<label class="field full">Metrics datasource uid (optional)<input data-observability-field="metricsDatasource" value="${esc(d.metricsDatasource)}" autocomplete="off"><small>Leave empty to use the account's Prometheus-compatible datasource. Set it only to choose between several.</small></label>
+            <label class="field full">Logs datasource uid (optional)<input data-observability-field="logsDatasource" value="${esc(d.logsDatasource)}" autocomplete="off"><small>Leave empty to use the account's Loki datasource.</small></label>`
             : provider === 'glitchtip'
               ? `<label class="field full">Organization (optional)<input data-observability-field="org" value="${esc(d.org)}" autocomplete="off"></label>
             <label class="field full">Project (optional)<input data-observability-field="project" value="${esc(d.project)}" autocomplete="off"><small>Default organization and project, so a worker does not repeat them on every call.</small></label>`
@@ -6657,8 +6662,9 @@ function gitBindInputs() {
             name: d.name.trim(), token: d.token,
             workers: d.workers.split(',').map(x => x.trim()).filter(Boolean), confirmHost: d.confirmHost,
             config: {
-              provider: d.provider, baseURL: d.baseURL.trim(), auth: d.auth,
-              clusterPrefix: d.clusterPrefix.trim(), org: d.org.trim(), project: d.project.trim(),
+              provider: d.provider, baseUrl: d.baseURL.trim(), auth: d.auth,
+              metricsDatasource: d.metricsDatasource.trim(), logsDatasource: d.logsDatasource.trim(),
+              org: d.org.trim(), project: d.project.trim(),
               hints: d.hints,
             },
           });
