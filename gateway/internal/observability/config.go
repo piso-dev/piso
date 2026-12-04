@@ -1,7 +1,13 @@
 // Package observability is a pinned, read-only client for the APIs a worker
-// needs to see a running application: VictoriaMetrics (metrics), Loki (logs),
-// GlitchTip (errors), Grafana (dashboards, annotations, alert state), and
-// Coolify (deployments).
+// needs to see a running application: Grafana (metrics, logs, dashboards,
+// annotations, alert state), GlitchTip (errors), and Coolify (deployments).
+//
+// Metrics and logs go through Grafana rather than a direct VictoriaMetrics or
+// Loki credential. The adapter resolves the datasource for each from Grafana's
+// own frontend settings and reads through Grafana's data source proxy, so the
+// connection holds one origin and one credential, a worker never names a
+// datasource, and the package keeps its GET-only guarantee: Grafana itself
+// refuses anything but GET on a Prometheus or Loki datasource proxy route.
 //
 // Every provider here is read-only through this channel. There is no create,
 // update, delete, or admin operation: the tools only GET and a mutation has no
@@ -23,8 +29,8 @@ import (
 	"strings"
 )
 
-// Kind identifies an observability connection secret. All five providers share
-// it; Config.Provider says which backend the connection speaks to.
+// Kind identifies an observability connection secret. Every provider shares it;
+// Config.Provider says which backend the connection speaks to.
 const Kind = "observability"
 
 // Provider names the backend an observability connection speaks to.
@@ -34,15 +40,13 @@ type Provider string
 // connection's own origin; the origin is chosen by the operator, because these
 // are self-hosted services rather than a single public SaaS host.
 const (
-	ProviderVictoriaMetrics Provider = "victoriametrics"
-	ProviderLoki            Provider = "loki"
-	ProviderGlitchTip       Provider = "glitchtip"
-	ProviderGrafana         Provider = "grafana"
-	ProviderCoolify         Provider = "coolify"
+	ProviderGrafana   Provider = "grafana"
+	ProviderGlitchTip Provider = "glitchtip"
+	ProviderCoolify   Provider = "coolify"
 )
 
 // Providers is the complete vocabulary, in the order the dashboard offers it.
-var Providers = []Provider{ProviderVictoriaMetrics, ProviderLoki, ProviderGlitchTip, ProviderGrafana, ProviderCoolify}
+var Providers = []Provider{ProviderGrafana, ProviderGlitchTip, ProviderCoolify}
 
 // AuthStyle is how the secret is presented to the backend.
 type AuthStyle string
@@ -52,8 +56,8 @@ const (
 	// tokens, GlitchTip tokens and Coolify tokens all use this.
 	AuthBearer AuthStyle = "bearer"
 	// AuthBasic sends "Authorization: Basic base64(<value>)", where the stored
-	// value is "user:password". Loki and VictoriaMetrics often sit behind a
-	// reverse proxy with basic auth and have none of their own.
+	// value is "user:password". A self-hosted backend often sits behind a
+	// reverse proxy that wants basic auth and has none of its own.
 	AuthBasic AuthStyle = "basic"
 	// AuthNone sends no credential. A backend on a private network with no
 	// authentication at all is a real topology, not a mistake to paper over.
@@ -75,9 +79,14 @@ type Config struct {
 	BaseURL string `json:"baseUrl"`
 	// Auth is how the secret is presented. Empty means bearer.
 	Auth AuthStyle `json:"auth,omitempty"`
-	// ClusterPrefix is VictoriaMetrics' cluster path prefix, for example
-	// /select/0/prometheus. Empty means a single-node deployment.
-	ClusterPrefix string `json:"clusterPrefix,omitempty"`
+	// MetricsDatasource and LogsDatasource pin which Grafana datasource the
+	// metrics_* and logs_* tools read. Both are optional: when a uid is empty the
+	// adapter resolves the datasource by type from Grafana's frontend settings,
+	// the one discovery call a Viewer service account may make. Pinning is for
+	// choosing between several datasources of the same type, or for making a
+	// configuration readable without asking Grafana.
+	MetricsDatasource string `json:"metricsDatasource,omitempty"`
+	LogsDatasource    string `json:"logsDatasource,omitempty"`
 	// Org and Project are optional GlitchTip defaults, so a worker does not have
 	// to repeat them on every call. A tool argument overrides them.
 	Org     string `json:"org,omitempty"`
@@ -117,15 +126,12 @@ func (c Config) Normalize() (Config, error) {
 	if c.Auth == AuthNone {
 		c.Auth = AuthNone
 	}
-	c.ClusterPrefix = strings.TrimSpace(c.ClusterPrefix)
-	if c.ClusterPrefix != "" {
-		if c.Provider != ProviderVictoriaMetrics {
-			return c, fmt.Errorf("cluster prefix only applies to VictoriaMetrics")
+	c.MetricsDatasource = strings.TrimSpace(c.MetricsDatasource)
+	c.LogsDatasource = strings.TrimSpace(c.LogsDatasource)
+	if c.MetricsDatasource != "" || c.LogsDatasource != "" {
+		if c.Provider != ProviderGrafana {
+			return c, fmt.Errorf("datasource uids only apply to Grafana")
 		}
-		if !strings.HasPrefix(c.ClusterPrefix, "/") {
-			c.ClusterPrefix = "/" + c.ClusterPrefix
-		}
-		c.ClusterPrefix = strings.TrimSuffix(c.ClusterPrefix, "/")
 	}
 	c.Org = strings.TrimSpace(c.Org)
 	c.Project = strings.TrimSpace(c.Project)
@@ -150,10 +156,6 @@ func (c Config) AllowedHost() string {
 func (c Config) Endpoint() string {
 	base := strings.TrimSuffix(c.BaseURL, "/")
 	switch c.Provider {
-	case ProviderVictoriaMetrics:
-		return base + c.ClusterPrefix + "/api/v1"
-	case ProviderLoki:
-		return base + "/loki/api/v1"
 	case ProviderGlitchTip:
 		return base + "/api/0"
 	case ProviderGrafana:
@@ -167,10 +169,6 @@ func (c Config) Endpoint() string {
 // Label is the provider name a person reads on the dashboard.
 func (p Provider) Label() string {
 	switch p {
-	case ProviderVictoriaMetrics:
-		return "VictoriaMetrics"
-	case ProviderLoki:
-		return "Loki"
 	case ProviderGlitchTip:
 		return "GlitchTip"
 	case ProviderGrafana:
@@ -180,6 +178,12 @@ func (p Provider) Label() string {
 	}
 	return string(p)
 }
+
+// KnownProvider reports whether p is a backend this build still speaks to. A
+// connection saved by an older build may name a provider that has since been
+// retired; the dashboard hides those rather than rendering a row no tool can
+// use.
+func KnownProvider(p Provider) bool { return knownProvider(p) }
 
 func knownProvider(p Provider) bool {
 	for _, known := range Providers {

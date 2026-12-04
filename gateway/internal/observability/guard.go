@@ -25,11 +25,27 @@ const (
 	// matching Prometheus' own per-series limit.
 	MetricsMaxPoints = 11000
 
-	// LogsMaxRange caps the effective range of one log query.
-	LogsMaxRange = 24 * time.Hour
-	// LogsMaxLines caps the lines returned per log query. One extra line is
-	// requested internally so truncation is detected rather than assumed.
-	LogsMaxLines = 100
+	// LogsMaxRange caps the effective range of one log query. Loki's own default
+	// max_query_length is 30d1h, so a week is still well inside what the backend
+	// will serve; the byte estimate below is what stops a ruinous query, not this.
+	LogsMaxRange = 7 * 24 * time.Hour
+	// LogsDefaultLines is the line count a query returns when the caller does not
+	// ask for more, and LogsMaxLines the most it may ask for. Loki's own ceiling
+	// is max_entries_limit_per_query, 5000 by default.
+	LogsDefaultLines = 100
+	LogsMaxLines     = 1000
+	// LogsDefaultLineChars bounds how much of one log line a query returns when
+	// the caller does not say. A stored line can be as large as Loki's own
+	// max_line_size (256KB by default), which is more than an agent's entire
+	// result budget, so the default is a readable prefix and fetching the whole
+	// line is a deliberate act.
+	LogsDefaultLineChars = 1000
+	// LogsMaxResultBytes bounds the line bytes one result may carry, counted
+	// after per-line truncation. Without it, raising the line limit would be safe
+	// only by luck: a stored line may be 256KB, so a thousand of them is a
+	// quarter of a gigabyte. One line is always returned, however large, because
+	// an empty answer is worse than a large one.
+	LogsMaxResultBytes = 256 << 10
 	// LogsMaxBytes caps the estimated bytes a single log query may scan, as
 	// reported by Loki's index/stats endpoint.
 	LogsMaxBytes = 100 << 30 // 100 GiB

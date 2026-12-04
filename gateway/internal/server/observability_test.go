@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"piso/gateway/internal/observability"
+	"piso/gateway/internal/store"
 )
 
 func saveObservabilityForTest(t *testing.T, s *Server) observabilityConnection {
@@ -138,10 +139,11 @@ func TestObservabilityConnectionRejectsBadConfig(t *testing.T) {
 	s := testServer(t)
 	for _, body := range []map[string]any{
 		{"name": "x", "token": "t", "confirmHost": true, "config": observability.Config{Provider: "prometheus", BaseURL: "https://x.internal"}},
-		{"name": "x", "token": "t", "confirmHost": true, "config": observability.Config{Provider: observability.ProviderLoki, BaseURL: "not a url"}},
-		{"name": "x", "token": "t", "confirmHost": true, "config": observability.Config{Provider: observability.ProviderLoki, BaseURL: "https://u:p@x.internal"}},
-		{"name": "x", "token": "t", "config": observability.Config{Provider: observability.ProviderLoki, BaseURL: "https://x.internal"}},
-		{"name": "x", "token": "", "confirmHost": true, "config": observability.Config{Provider: observability.ProviderLoki, BaseURL: "https://x.internal"}},
+		{"name": "x", "token": "t", "confirmHost": true, "config": observability.Config{Provider: observability.ProviderGrafana, BaseURL: "not a url"}},
+		{"name": "x", "token": "t", "confirmHost": true, "config": observability.Config{Provider: observability.ProviderGrafana, BaseURL: "https://u:p@x.internal"}},
+		{"name": "x", "token": "t", "config": observability.Config{Provider: observability.ProviderGrafana, BaseURL: "https://x.internal"}},
+		{"name": "x", "token": "", "confirmHost": true, "config": observability.Config{Provider: observability.ProviderGrafana, BaseURL: "https://x.internal"}},
+		{"name": "x", "token": "t", "confirmHost": true, "config": observability.Config{Provider: observability.ProviderGlitchTip, BaseURL: "https://x.internal", MetricsDatasource: "abc"}},
 	} {
 		if w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/observability", body); w.Code != 400 {
 			t.Fatalf("accepted %v: %d %s", body, w.Code, w.Body.String())
@@ -154,7 +156,7 @@ func TestObservabilityConnectionRejectsBadConfig(t *testing.T) {
 
 func TestObservabilityConnectionAllowsNoAuth(t *testing.T) {
 	s := testServer(t)
-	connection := saveObservabilityWith(t, s, observability.Config{Provider: observability.ProviderLoki, BaseURL: "https://loki.internal", Auth: observability.AuthNone})
+	connection := saveObservabilityWith(t, s, observability.Config{Provider: observability.ProviderGrafana, BaseURL: "https://grafana.internal", Auth: observability.AuthNone})
 	rec, _ := s.Store.SecretByID(connection.ID)
 	if rec.Value != "test-real-token" {
 		t.Fatalf("value = %q", rec.Value)
@@ -193,20 +195,50 @@ func TestObservabilityConnectionVerify(t *testing.T) {
 	s := testServer(t)
 	connection := saveObservabilityForTest(t, s)
 	s.HTTP = &http.Client{Transport: observabilityTransport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host != "grafana.internal" || r.URL.Path != "/api/search" {
+		if r.URL.Host != "grafana.internal" {
 			t.Fatalf("probe left the pinned endpoint: %s", r.URL)
 		}
 		if r.Header.Get("Authorization") != "Bearer test-real-token" {
 			t.Fatalf("probe did not send the credential")
 		}
-		return observabilityJSON(200, `[]`), nil
+		switch r.URL.Path {
+		case "/api/search":
+			return observabilityJSON(200, `[]`), nil
+		case "/api/frontend/settings":
+			return observabilityJSON(200, `{"datasources":{"VM":{"uid":"vm-uid","type":"prometheus","name":"VM"}}}`), nil
+		}
+		t.Fatalf("probe reached an unexpected path: %s", r.URL.Path)
+		return observabilityJSON(404, `{}`), nil
 	})}
 	w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/observability/"+connection.ID+"/verify", nil)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"ok":true`) {
 		t.Fatalf("verify: %d %s", w.Code, w.Body.String())
 	}
+	if !strings.Contains(w.Body.String(), "vm-uid") {
+		t.Fatalf("verify should report the datasources the credential can reach: %s", w.Body.String())
+	}
 	if strings.Contains(w.Body.String(), "test-real-token") {
 		t.Fatal("the credential leaked in a probe response")
+	}
+}
+
+// A pinned uid the credential cannot query fails at test time, not on the first
+// worker query that needs it.
+func TestObservabilityConnectionVerifyRejectsAnUnreachablePinnedDatasource(t *testing.T) {
+	s := testServer(t)
+	connection := saveObservabilityWith(t, s, observability.Config{
+		Provider: observability.ProviderGrafana, BaseURL: "https://grafana.internal",
+		MetricsDatasource: "made-up-uid",
+	})
+	s.HTTP = &http.Client{Transport: observabilityTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/api/frontend/settings" {
+			return observabilityJSON(200, `{"datasources":{"VM":{"uid":"vm-uid","type":"prometheus","name":"VM"}}}`), nil
+		}
+		return observabilityJSON(200, `[]`), nil
+	})}
+	w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/observability/"+connection.ID+"/verify", nil)
+	if w.Code != 502 || !strings.Contains(w.Body.String(), "not one this credential can query") {
+		t.Fatalf("verify: %d %s", w.Code, w.Body.String())
 	}
 }
 
@@ -235,7 +267,7 @@ func TestObservabilityConnectionDelete(t *testing.T) {
 
 func TestObservabilityConnectionAppearsInConnections(t *testing.T) {
 	s := testServer(t)
-	saveObservabilityWith(t, s, observability.Config{Provider: observability.ProviderLoki, BaseURL: "https://loki.internal"})
+	saveObservabilityWith(t, s, observability.Config{Provider: observability.ProviderGrafana, BaseURL: "https://grafana.internal"})
 	w := doJSON(t, s.ControlHandler(), "GET", "/api/v1/connections", nil)
 	var out struct {
 		Connections []connectionView `json:"connections"`
@@ -245,7 +277,7 @@ func TestObservabilityConnectionAppearsInConnections(t *testing.T) {
 	}
 	found := false
 	for _, c := range out.Connections {
-		if c.ID == "loki" {
+		if c.ID == "grafana" {
 			found = true
 			if c.Status != "ok" || !strings.Contains(c.Detail, "1 connection") {
 				t.Fatalf("unexpected connection view: %+v", c)
@@ -253,7 +285,32 @@ func TestObservabilityConnectionAppearsInConnections(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("loki connection missing: %+v", out.Connections)
+		t.Fatalf("grafana connection missing: %+v", out.Connections)
+	}
+}
+
+// A connection saved by an older build names a provider this build no longer
+// speaks to. It stays in the store but is not listed, because no tool can use it.
+func TestObservabilityHidesRetiredProviders(t *testing.T) {
+	s := testServer(t)
+	retired := observability.Config{Provider: "victoriametrics", BaseURL: "https://vm.internal"}
+	if err := s.Store.AddSecret(store.SecretRec{
+		ID: "sec_retired", Name: "VictoriaMetrics", Kind: observability.Kind,
+		Observability: &retired, Value: "old-token", GatewayOnly: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	saveObservabilityForTest(t, s)
+	w := doJSON(t, s.ControlHandler(), "GET", "/api/v1/observability", nil)
+	var listed []observabilityConnection
+	if err := json.Unmarshal(w.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 1 || listed[0].Config.Provider != observability.ProviderGrafana {
+		t.Fatalf("retired connections should be hidden, got %+v", listed)
+	}
+	if _, ok := s.Store.SecretByID("sec_retired"); !ok {
+		t.Fatal("the retired record was deleted; it should be left in the store")
 	}
 }
 

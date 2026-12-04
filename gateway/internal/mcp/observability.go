@@ -28,7 +28,7 @@ import (
 func (h *Handler) registerObservability() {
 	h.Register(Tool{
 		Name:        "metrics_labels",
-		Description: "Discover what VictoriaMetrics knows before querying it. With neither label nor match, lists label names. With label, lists that label's values (use __name__ for metric names). With match, lists the series matching a PromQL selector, which answers 'does this exist' cheaply. Read-only.",
+		Description: "Discover what the metrics store knows before querying it, through the Grafana connection's metrics datasource. With neither label nor match, lists label names. With label, lists that label's values (use __name__ for metric names). With match, lists the series matching a PromQL selector, which answers 'does this exist' cheaply. Read-only.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -37,7 +37,7 @@ func (h *Handler) registerObservability() {
 				"from":         map[string]any{"type": "string", "description": "Start time: RFC3339 or Unix seconds. Defaults to one hour before to."},
 				"to":           map[string]any{"type": "string", "description": "End time: RFC3339 or Unix seconds. Defaults to now."},
 				"limit":        map[string]any{"type": "integer", "description": "Maximum results. Default 100, maximum 1000."},
-				"connectionId": map[string]any{"type": "string", "description": "Optional VictoriaMetrics connection id, required only when more than one is assigned to this worker."},
+				"connectionId": map[string]any{"type": "string", "description": "Optional Grafana connection id, required only when more than one is assigned to this worker."},
 			},
 			"additionalProperties": false,
 		},
@@ -45,7 +45,7 @@ func (h *Handler) registerObservability() {
 	})
 	h.Register(Tool{
 		Name:        "metrics_query",
-		Description: "Run a PromQL/MetricsQL query against VictoriaMetrics. instant=true (default) evaluates at one point; instant=false runs a range query over from..to with an automatic step unless you pass one. The range is clamped to 192h and the step is chosen to keep the result under 11000 points per series. Read-only.",
+		Description: "Run a PromQL/MetricsQL query against the Grafana connection's metrics datasource. instant=true (default) evaluates at one point; instant=false runs a range query over from..to with an automatic step unless you pass one. The range is clamped to 192h and the step is chosen to keep the result under 11000 points per series. Read-only.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -54,7 +54,7 @@ func (h *Handler) registerObservability() {
 				"from":         map[string]any{"type": "string", "description": "Range start: RFC3339 or Unix seconds. Defaults to six hours before to."},
 				"to":           map[string]any{"type": "string", "description": "Evaluation time or range end. Defaults to now."},
 				"step":         map[string]any{"type": "string", "description": "Range step as a Go duration, for example 30s or 5m. Defaults to a step that fits the point cap."},
-				"connectionId": map[string]any{"type": "string", "description": "Optional VictoriaMetrics connection id."},
+				"connectionId": map[string]any{"type": "string", "description": "Optional Grafana connection id."},
 			},
 			"required":             []string{"query"},
 			"additionalProperties": false,
@@ -63,7 +63,7 @@ func (h *Handler) registerObservability() {
 	})
 	h.Register(Tool{
 		Name:        "logs_labels",
-		Description: "Discover what Loki knows before querying it. With no label, lists label names. With label, lists that label's values, optionally scoped to a selector. Read-only.",
+		Description: "Discover what the Loki datasource knows before querying it, through the Grafana connection. With no label, lists label names. With label, lists that label's values, optionally scoped to a selector. Read-only.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -72,7 +72,7 @@ func (h *Handler) registerObservability() {
 				"from":         map[string]any{"type": "string", "description": "Start time: RFC3339 or Unix (seconds, millis, or nanos). Defaults to one hour before to."},
 				"to":           map[string]any{"type": "string", "description": "End time. Defaults to now."},
 				"limit":        map[string]any{"type": "integer", "description": "Maximum results. Default 100, maximum 1000."},
-				"connectionId": map[string]any{"type": "string", "description": "Optional Loki connection id."},
+				"connectionId": map[string]any{"type": "string", "description": "Optional Grafana connection id."},
 			},
 			"additionalProperties": false,
 		},
@@ -80,18 +80,19 @@ func (h *Handler) registerObservability() {
 	})
 	h.Register(Tool{
 		Name:        "logs_query",
-		Description: "Run a LogQL range query against Loki. Before fetching, the selector is checked against Loki's index: if it matches nothing the result says so, and if it would scan more than 100 GiB the query is refused rather than run. The range is clamped to 24h and at most 100 lines are returned; one extra is requested so truncation is reported. Read-only.",
+		Description: "Run a LogQL range query against the Grafana connection's Loki datasource. lineChars caps each line: 0 applies the 1000-character default, any other value keeps that many characters, and leaving it out returns the whole record — which a log line may make large. A cut line reports originalChars. limit defaults to 100 and may go to 1000, the range is clamped to 7 days, and the result is capped at 256KB of line bytes, so asking for more than fits returns what fits with truncated set rather than failing. A selector estimated to scan over 100 GiB is refused rather than run, but the estimate is advisory: it is never allowed to turn an empty estimate into an empty answer, and a query that returns nothing says why. Read-only.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"query":        map[string]any{"type": "string", "description": "A LogQL expression, for example {app=\"checkout\"} |= \"timeout\""},
 				"from":         map[string]any{"type": "string", "description": "Start time. Defaults to one hour before to."},
 				"to":           map[string]any{"type": "string", "description": "End time. Defaults to now."},
-				"limit":        map[string]any{"type": "integer", "description": "Maximum lines. Default and maximum 100."},
+				"limit":        map[string]any{"type": "integer", "description": "Maximum lines. Default 100, maximum 1000."},
 				"direction":    map[string]any{"type": "string", "description": "forward or backward (default). Backward returns the newest lines first."},
 				"step":         map[string]any{"type": "string", "description": "Optional step as a Go duration, for metric queries over logs."},
 				"check":        map[string]any{"type": "boolean", "description": "true (default) checks the selector against the index first; false skips the pre-check"},
-				"connectionId": map[string]any{"type": "string", "description": "Optional Loki connection id."},
+				"lineChars":    map[string]any{"type": "integer", "description": "Characters kept from each line. 0 applies the 1000-character default; omit it to take whole records, which a log line may make large."},
+				"connectionId": map[string]any{"type": "string", "description": "Optional Grafana connection id."},
 			},
 			"required":             []string{"query"},
 			"additionalProperties": false,
@@ -247,20 +248,41 @@ func (h *Handler) observabilitySession(caller store.WorkerRec, provider observab
 			}
 		}
 		if !found {
-			return nil, rec, &rpcError{Code: codeInvalidParams, Message: "no " + string(provider) + " connection with that id is assigned to this worker"}
+			return nil, rec, &rpcError{Code: codeInvalidParams, Message: "no " + string(provider) + " connection with that id is assigned to this worker; assigned: " + describeConnections(conns)}
 		}
 	case len(conns) == 0:
 		return nil, rec, &rpcError{Code: codeServer, Message: "no " + string(provider) + " connection is assigned to this worker"}
 	case len(conns) == 1:
 		rec = conns[0]
 	default:
-		return nil, rec, &rpcError{Code: codeInvalidParams, Message: "more than one " + string(provider) + " connection is assigned to this worker; pass connectionId"}
+		return nil, rec, &rpcError{Code: codeInvalidParams, Message: "more than one " + string(provider) + " connection is assigned to this worker; pass connectionId: " + describeConnections(conns)}
 	}
 	session, err := observability.Open(h.ObservabilityHTTPClient, *rec.Observability, rec.Value, h.Now)
 	if err != nil {
 		return nil, rec, &rpcError{Code: codeInvalidParams, Message: err.Error()}
 	}
 	return session, rec, nil
+}
+
+// describeConnections names the connections a worker may use, so an error that
+// says "pass connectionId" also says which ids exist. Without it a worker scoped
+// to two connections of one kind has no way to find either: no tool lists
+// connections, and the only other clue is the id echoed by a successful call
+// that the ambiguity is blocking. It names only connections the worker is
+// already scoped to, so it reveals nothing new to it.
+func describeConnections(conns []store.SecretRec) string {
+	if len(conns) == 0 {
+		return "none"
+	}
+	parts := make([]string, 0, len(conns))
+	for _, rec := range conns {
+		if name := strings.TrimSpace(rec.Name); name != "" {
+			parts = append(parts, rec.ID+" ("+name+")")
+			continue
+		}
+		parts = append(parts, rec.ID)
+	}
+	return strings.Join(parts, ", ")
 }
 
 // observabilityArgs decodes tool arguments strictly: an unknown field is a typo,
@@ -350,7 +372,7 @@ func (h *Handler) toolMetricsLabels(caller store.WorkerRec, args json.RawMessage
 	if strings.TrimSpace(in.Label) != "" && strings.TrimSpace(in.Match) != "" {
 		return nil, &rpcError{Code: codeInvalidParams, Message: "pass label or match, not both"}
 	}
-	session, rec, rpcErr := h.observabilitySession(caller, observability.ProviderVictoriaMetrics, in.ConnectionID)
+	session, rec, rpcErr := h.observabilitySession(caller, observability.ProviderGrafana, in.ConnectionID)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
@@ -404,7 +426,7 @@ func (h *Handler) toolMetricsQuery(caller store.WorkerRec, args json.RawMessage)
 		return nil, rpcErr
 	}
 	instant := in.Instant == nil || *in.Instant
-	session, _, rpcErr := h.observabilitySession(caller, observability.ProviderVictoriaMetrics, in.ConnectionID)
+	session, _, rpcErr := h.observabilitySession(caller, observability.ProviderGrafana, in.ConnectionID)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
@@ -472,7 +494,7 @@ func (h *Handler) toolLogsLabels(caller store.WorkerRec, args json.RawMessage) (
 	if rpcErr := h.observabilityReady(caller); rpcErr != nil {
 		return nil, rpcErr
 	}
-	session, rec, rpcErr := h.observabilitySession(caller, observability.ProviderLoki, in.ConnectionID)
+	session, rec, rpcErr := h.observabilitySession(caller, observability.ProviderGrafana, in.ConnectionID)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
@@ -521,6 +543,7 @@ func (h *Handler) toolLogsQuery(caller store.WorkerRec, args json.RawMessage) (a
 		Direction    string `json:"direction"`
 		Step         string `json:"step"`
 		Check        *bool  `json:"check"`
+		LineChars    *int   `json:"lineChars"`
 		ConnectionID string `json:"connectionId"`
 	}
 	if err := observabilityArgs(args, &in); err != nil {
@@ -532,7 +555,7 @@ func (h *Handler) toolLogsQuery(caller store.WorkerRec, args json.RawMessage) (a
 	if rpcErr := h.observabilityReady(caller); rpcErr != nil {
 		return nil, rpcErr
 	}
-	session, rec, rpcErr := h.observabilitySession(caller, observability.ProviderLoki, in.ConnectionID)
+	session, rec, rpcErr := h.observabilitySession(caller, observability.ProviderGrafana, in.ConnectionID)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
@@ -548,30 +571,65 @@ func (h *Handler) toolLogsQuery(caller store.WorkerRec, args json.RawMessage) (a
 	if stepErr != nil {
 		return nil, stepErr
 	}
-	limit := observability.ClampLimit(in.Limit, observability.LogsMaxLines, observability.LogsMaxLines)
+	limit := observability.ClampLimit(in.Limit, observability.LogsDefaultLines, observability.LogsMaxLines)
+	// lineChars is a cap the caller opts into: leaving it out takes whole
+	// records, and zero asks for the default cap. The session takes 0 as "no
+	// cap", so an explicit zero on the wire is translated to the default here.
+	lineChars := 0
+	if in.LineChars != nil {
+		if *in.LineChars < 0 {
+			return nil, &rpcError{Code: codeInvalidParams, Message: "lineChars must be 0 for the default cap or a positive character count"}
+		}
+		lineChars = *in.LineChars
+		if lineChars == 0 {
+			lineChars = observability.LogsDefaultLineChars
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), observability.DefaultTimeout)
 	defer cancel()
 	out := LogsQueryResult{ConnectionID: rec.ID, Query: in.Query, From: from, To: to, Clamped: clamped}
+	// The estimate is kept aside rather than in out.Stats: out.LogSet is assigned
+	// below and carries the query's own stats, so a value stored in the embedded
+	// struct would be overwritten before it was read.
+	var estimate observability.LogStats
+	estimated := false
 	if in.Check == nil || *in.Check {
-		stats, err := session.LogsStats(ctx, in.Query, from, to)
-		if err != nil {
-			return nil, &rpcError{Code: codeServer, Message: err.Error()}
-		}
-		out.Stats = stats
-		if stats.Entries == 0 {
-			out.Lines = []observability.LogLine{}
-			out.Note = "the selector matched nothing in this window; check the label values with logs_labels or widen the range"
-			return out, nil
-		}
-		if stats.Bytes > observability.LogsMaxBytes {
+		// Loki's index prices a stream selector, not a pipeline: a line filter or
+		// an aggregation makes it answer 400. The estimate is still worth having
+		// for the selector underneath, and a filter is usually the whole point of
+		// the query, so the pipeline is stripped for the estimate instead of
+		// failing the call.
+		stats, err := session.LogsStats(ctx, logSelector(in.Query), from, to)
+		switch {
+		case err != nil:
+			// A guardrail that cannot be read does not become a gate: the range
+			// clamp and the line cap still bound this query, and the caller is told
+			// the estimate was missing.
+			out.Note = "the byte estimate could not be read, so this query ran without it: " + err.Error()
+		case stats.Bytes > observability.LogsMaxBytes:
 			return nil, &rpcError{Code: codeInvalidParams, Message: "this selector would scan " + humanBytes(stats.Bytes) + ", over the 100 GiB limit; narrow the range or add a line filter"}
+		default:
+			estimate, estimated = stats, true
 		}
 	}
-	set, err := session.LogsQuery(ctx, in.Query, from, to, limit, in.Direction, step)
+	// An estimate of zero entries is not proof that the logs are absent: Loki's
+	// index/stats has been seen reporting all zeros for a window that plainly
+	// contains lines, and treating that as absence answers "no logs" for the
+	// recent window an agent asks about first. The estimate therefore decides
+	// nothing about whether the query runs; only the query's own result can say
+	// the logs are not there.
+	set, err := session.LogsQuery(ctx, in.Query, from, to, limit, in.Direction, step, lineChars)
 	if err != nil {
 		return nil, &rpcError{Code: codeServer, Message: err.Error()}
 	}
 	out.LogSet = set
+	if len(out.Lines) == 0 && out.Note == "" {
+		if estimated && estimate.Entries > 0 {
+			out.Note = "the selector matched " + itoa(estimate.Entries) + " entries in this window, but no line satisfied the whole query"
+		} else {
+			out.Note = "the selector matched nothing in this window; check the label values with logs_labels or widen the range"
+		}
+	}
 	return out, nil
 }
 
@@ -801,6 +859,41 @@ func (h *Handler) toolDeploymentsGet(caller store.WorkerRec, args json.RawMessag
 		return nil, &rpcError{Code: codeServer, Message: err.Error()}
 	}
 	return map[string]any{"connectionId": rec.ID, "deployment": deployment}, nil
+}
+
+// logSelector reduces a LogQL expression to the stream selector an index can
+// price. Loki's index/stats accepts only a selector and answers 400 for
+// anything else, and a worker asking "which lines mention a timeout" is exactly
+// the query whose selector is still worth estimating. The selector is the first
+// brace-delimited group, which is what carries it in a plain query and inside an
+// aggregation alike. A query with no selector is returned unchanged, so the
+// caller's error handling decides what to do with it.
+func logSelector(query string) string {
+	query = strings.TrimSpace(query)
+	start := strings.IndexByte(query, '{')
+	if start < 0 {
+		return query
+	}
+	depth := 0
+	var quote rune
+	for i, r := range query[start:] {
+		switch {
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			}
+		case r == '"' || r == '\'' || r == '`':
+			quote = r
+		case r == '{':
+			depth++
+		case r == '}':
+			depth--
+			if depth == 0 {
+				return query[start : start+i+1]
+			}
+		}
+	}
+	return query
 }
 
 // humanBytes renders a byte count for a refusal message a person reads.

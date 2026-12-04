@@ -12,9 +12,9 @@ import (
 )
 
 // An observability connection is the same shape as a Git or Coolify
-// connection: a secret whose value is the token plus a non-secret Config. The
-// five backends share one kind and one set of routes; Config.Provider says
-// which service the connection speaks to. The dashboard manages it here.
+// connection: a secret whose value is the token plus a non-secret Config.
+// Config.Provider says which service the connection speaks to. The dashboard
+// manages it here.
 //
 // Unlike a Git credential, an observability token is gateway-only: it is never
 // substituted into worker traffic, not even as a placeholder, and no env key is
@@ -32,18 +32,30 @@ func observabilityView(rec store.SecretRec) observabilityConnection {
 	return observabilityConnection{rec.ID, rec.Name, *rec.Observability, rec.Workers}
 }
 
+// observabilityDatasourceVisible reports whether a pinned uid is one the
+// credential can actually query.
+func observabilityDatasourceVisible(datasources []observability.Datasource, uid string) bool {
+	for _, ds := range datasources {
+		if ds.UID == uid {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) registerObservability(mux *http.ServeMux) {
 	// The wizard checks an origin before saving anything. The probe sends no
 	// credential until the operator has confirmed the destination, so a
 	// mistyped host never receives the token.
 	mux.HandleFunc("POST /api/v1/observability/probe", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			Provider      observability.Provider  `json:"provider"`
-			BaseURL       string                  `json:"baseURL"`
-			Token         string                  `json:"token"`
-			Auth          observability.AuthStyle `json:"auth"`
-			ClusterPrefix string                  `json:"clusterPrefix"`
-			ConfirmHost   bool                    `json:"confirmHost"`
+			Provider          observability.Provider  `json:"provider"`
+			BaseURL           string                  `json:"baseURL"`
+			Token             string                  `json:"token"`
+			Auth              observability.AuthStyle `json:"auth"`
+			MetricsDatasource string                  `json:"metricsDatasource"`
+			LogsDatasource    string                  `json:"logsDatasource"`
+			ConfirmHost       bool                    `json:"confirmHost"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
 			writeJSON(w, 400, map[string]string{"error": "invalid observability probe"})
@@ -53,7 +65,13 @@ func (s *Server) registerObservability(mux *http.ServeMux) {
 			writeJSON(w, 400, map[string]string{"error": "confirm the credential destination before sending the token"})
 			return
 		}
-		cfg, err := (observability.Config{Provider: in.Provider, BaseURL: in.BaseURL, Auth: in.Auth, ClusterPrefix: in.ClusterPrefix}).Normalize()
+		cfg, err := (observability.Config{
+			Provider:          in.Provider,
+			BaseURL:           in.BaseURL,
+			Auth:              in.Auth,
+			MetricsDatasource: in.MetricsDatasource,
+			LogsDatasource:    in.LogsDatasource,
+		}).Normalize()
 		if err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
@@ -71,6 +89,15 @@ func (s *Server) registerObservability(mux *http.ServeMux) {
 				out["tokenError"] = perr.Error()
 			} else {
 				out["proof"] = proof
+				// Show what this credential can reach, so an operator can copy a
+				// datasource uid into the connection instead of hunting for it.
+				if cfg.Provider == observability.ProviderGrafana {
+					if session, serr := observability.Open(s.httpClient(), cfg, in.Token, time.Now); serr == nil {
+						if datasources, derr := session.Datasources(ctx); derr == nil {
+							out["datasources"] = datasources
+						}
+					}
+				}
 			}
 		}
 		writeJSON(w, 200, out)
@@ -78,7 +105,10 @@ func (s *Server) registerObservability(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/observability", func(w http.ResponseWriter, r *http.Request) {
 		out := []observabilityConnection{}
 		for _, rec := range s.Store.Secrets() {
-			if rec.Kind == observability.Kind && rec.Observability != nil && !rec.Revoked && s.Store.SecretVisibleOnGateway(rec) {
+			// A connection saved by an older build may name a provider this build
+			// no longer speaks to. It is left in the store rather than deleted, but
+			// it is not listed: a row no tool can use is worse than no row.
+			if rec.Kind == observability.Kind && rec.Observability != nil && observability.KnownProvider(rec.Observability.Provider) && !rec.Revoked && s.Store.SecretVisibleOnGateway(rec) {
 				view := observabilityView(rec)
 				view.Workers = s.Store.DisplaySecretWorkers(rec.Workers)
 				out = append(out, view)
@@ -105,7 +135,25 @@ func (s *Server) registerObservability(mux *http.ServeMux) {
 			writeJSON(w, 502, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]any{"ok": true, "provider": cfg.Provider, "endpoint": cfg.Endpoint()})
+		out := map[string]any{"ok": true, "provider": cfg.Provider, "endpoint": cfg.Endpoint()}
+		if cfg.Provider == observability.ProviderGrafana {
+			// Report what the credential can query, and refuse a pinned uid that
+			// is not in that set: a wrong uid should fail here, not on the first
+			// worker query that happens to need it.
+			datasources, err := session.Datasources(ctx)
+			if err != nil {
+				writeJSON(w, 502, map[string]string{"error": err.Error()})
+				return
+			}
+			out["datasources"] = datasources
+			for _, pinned := range []string{cfg.MetricsDatasource, cfg.LogsDatasource} {
+				if pinned != "" && !observabilityDatasourceVisible(datasources, pinned) {
+					writeJSON(w, 502, map[string]string{"error": "the configured datasource " + pinned + " is not one this credential can query"})
+					return
+				}
+			}
+		}
+		writeJSON(w, 200, out)
 	})
 	mux.HandleFunc("POST /api/v1/observability", s.handleSaveObservability)
 	mux.HandleFunc("PUT /api/v1/observability/{id}", s.handleSaveObservability)
@@ -119,6 +167,8 @@ func (s *Server) registerObservability(mux *http.ServeMux) {
 			writeJSON(w, 500, map[string]string{"error": "could not remove observability connection"})
 			return
 		}
+		// A removed credential must not leave its view of Grafana behind.
+		observability.ResetDatasourceCache()
 		w.WriteHeader(204)
 	})
 }
@@ -211,5 +261,8 @@ func (s *Server) handleSaveObservability(w http.ResponseWriter, r *http.Request)
 	if editing {
 		status = 200
 	}
+	// The credential, origin or pinned uids may have changed, so a cached
+	// discovery answer from the previous configuration must not be reused.
+	observability.ResetDatasourceCache()
 	writeJSON(w, status, observabilityView(rec))
 }

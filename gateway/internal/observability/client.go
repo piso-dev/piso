@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Session is one connection bound to one credential. It is built per call from
@@ -149,7 +150,20 @@ func upstreamMessage(raw []byte, status int) string {
 	return http.StatusText(status)
 }
 
-// ---- VictoriaMetrics ---------------------------------------------------------
+// ---- metrics (through the Grafana data source proxy) -------------------------
+
+// metricsBase is the Grafana data source proxy prefix for the connection's
+// metrics datasource. A Prometheus-compatible datasource answers the same
+// /api/v1 paths VictoriaMetrics did, so only the prefix changes. Grafana
+// refuses anything but GET on a Prometheus proxy route, which is what keeps
+// this package GET-only without relying on convention.
+func (s *Session) metricsBase(ctx context.Context) (string, error) {
+	uid, err := s.ResolveDatasourceUID(ctx, s.cfg.MetricsDatasource, DatasourcePrometheus, DatasourceVictoriaMetrics)
+	if err != nil {
+		return "", err
+	}
+	return "/datasources/proxy/uid/" + url.PathEscape(uid) + "/api/v1", nil
+}
 
 type MetricPoint struct {
 	Time  float64 `json:"time"`
@@ -171,7 +185,11 @@ type MetricResult struct {
 
 // MetricsLabelNames lists the label names the backend knows.
 func (s *Session) MetricsLabelNames(ctx context.Context, from, to time.Time, limit int) ([]string, error) {
-	return s.stringList(ctx, "/labels", url.Values{
+	base, err := s.metricsBase(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.stringList(ctx, base+"/labels", url.Values{
 		"start": {UnixSeconds(from)}, "end": {UnixSeconds(to)}, "limit": {strconv.Itoa(limit)},
 	})
 }
@@ -183,7 +201,11 @@ func (s *Session) MetricsLabelValues(ctx context.Context, label string, from, to
 	if label == "" {
 		return nil, fmt.Errorf("label is required")
 	}
-	return s.stringList(ctx, "/label/"+url.PathEscape(label)+"/values", url.Values{
+	base, err := s.metricsBase(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.stringList(ctx, base+"/label/"+url.PathEscape(label)+"/values", url.Values{
 		"start": {UnixSeconds(from)}, "end": {UnixSeconds(to)}, "limit": {strconv.Itoa(limit)},
 	})
 }
@@ -195,7 +217,11 @@ func (s *Session) MetricsSeries(ctx context.Context, match string, from, to time
 	if match == "" {
 		return nil, fmt.Errorf("match is required")
 	}
-	raw, err := s.get(ctx, "/series", url.Values{
+	base, err := s.metricsBase(ctx)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := s.get(ctx, base+"/series", url.Values{
 		"match[]": {match}, "start": {UnixSeconds(from)}, "end": {UnixSeconds(to)}, "limit": {strconv.Itoa(limit)},
 	})
 	if err != nil {
@@ -210,7 +236,7 @@ func (s *Session) MetricsSeries(ctx context.Context, match string, from, to time
 		return nil, s.unexpected("/series")
 	}
 	if envelope.Status == "error" {
-		return nil, &APIError{Provider: ProviderVictoriaMetrics, Method: http.MethodGet, Path: "/series", Message: envelope.Error}
+		return nil, &APIError{Provider: s.cfg.Provider, Method: http.MethodGet, Path: "/series", Message: envelope.Error}
 	}
 	if envelope.Data == nil {
 		envelope.Data = []map[string]string{}
@@ -225,16 +251,20 @@ func (s *Session) MetricsQuery(ctx context.Context, query string, from, to time.
 	if query == "" {
 		return MetricResult{}, fmt.Errorf("query is required")
 	}
+	base, err := s.metricsBase(ctx)
+	if err != nil {
+		return MetricResult{}, err
+	}
 	var path string
 	params := url.Values{"query": {query}}
 	if instant {
-		path = "/query"
+		path = base + "/query"
 		params.Set("time", UnixSeconds(to))
 	} else {
 		if _, _, _, err := Window(from, to, 0); err != nil {
 			return MetricResult{}, err
 		}
-		path = "/query_range"
+		path = base + "/query_range"
 		params.Set("start", UnixSeconds(from))
 		params.Set("end", UnixSeconds(to))
 		params.Set("step", strconv.FormatInt(int64(step/time.Second), 10))
@@ -259,7 +289,7 @@ func (s *Session) MetricsQuery(ctx context.Context, query string, from, to time.
 		return MetricResult{}, s.unexpected(path)
 	}
 	if envelope.Status == "error" {
-		return MetricResult{}, &APIError{Provider: ProviderVictoriaMetrics, Method: http.MethodGet, Path: path, Message: envelope.Error}
+		return MetricResult{}, &APIError{Provider: s.cfg.Provider, Method: http.MethodGet, Path: path, Message: envelope.Error}
 	}
 	out := MetricResult{ResultType: envelope.Data.ResultType, Series: []MetricSeries{}}
 	if !instant {
@@ -289,12 +319,31 @@ func (s *Session) MetricsQuery(ctx context.Context, query string, from, to time.
 	return out, nil
 }
 
-// ---- Loki --------------------------------------------------------------------
+// ---- logs (through the Grafana data source proxy) ----------------------------
+
+// logsBase is the Grafana data source proxy prefix for the connection's Loki
+// datasource.
+func (s *Session) logsBase(ctx context.Context) (string, error) {
+	uid, err := s.ResolveDatasourceUID(ctx, s.cfg.LogsDatasource, DatasourceLoki)
+	if err != nil {
+		return "", err
+	}
+	return "/datasources/proxy/uid/" + url.PathEscape(uid) + "/loki/api/v1", nil
+}
 
 type LogLine struct {
+	// Time is the entry's timestamp in Unix nanoseconds, written as digits rather
+	// than a JSON number: a nanosecond epoch is around 1.7e18, past the 2^53 a
+	// number survives in JavaScript, and rounding it by a few nanoseconds would
+	// make a one-nanosecond window miss the line it names. It reads straight back
+	// into from or to. Empty when the backend sent something unparseable.
 	Time   string            `json:"time"`
 	Line   string            `json:"line"`
 	Labels map[string]string `json:"labels,omitempty"`
+	// OriginalChars is the length of the stored line in characters, set only
+	// when the line above was cut to fit the caller's limit. Its presence is the
+	// signal that the line is a prefix; its absence means the line is whole.
+	OriginalChars int `json:"originalChars,omitempty"`
 }
 
 type LogStats struct {
@@ -308,18 +357,25 @@ type LogSet struct {
 	Lines     []LogLine `json:"lines"`
 	Truncated bool      `json:"truncated,omitempty"`
 	Stats     LogStats  `json:"stats,omitempty"`
+	// ResultBytes is the line bytes actually returned, so a caller can see how
+	// close to LogsMaxResultBytes it came before asking for more.
+	ResultBytes int `json:"resultBytes,omitempty"`
 }
 
 // LogsLabelNames lists the label names the backend knows, optionally scoped to
 // a selector.
 func (s *Session) LogsLabelNames(ctx context.Context, query string, from, to time.Time, limit int) ([]string, error) {
+	base, err := s.logsBase(ctx)
+	if err != nil {
+		return nil, err
+	}
 	params := url.Values{
 		"start": {UnixNanos(from)}, "end": {UnixNanos(to)}, "limit": {strconv.Itoa(limit)},
 	}
 	if strings.TrimSpace(query) != "" {
 		params.Set("query", strings.TrimSpace(query))
 	}
-	return s.stringList(ctx, "/labels", params)
+	return s.stringList(ctx, base+"/labels", params)
 }
 
 // LogsLabelValues lists the values of one label, optionally scoped to a
@@ -329,13 +385,17 @@ func (s *Session) LogsLabelValues(ctx context.Context, label, query string, from
 	if label == "" {
 		return nil, fmt.Errorf("label is required")
 	}
+	base, err := s.logsBase(ctx)
+	if err != nil {
+		return nil, err
+	}
 	params := url.Values{
 		"start": {UnixNanos(from)}, "end": {UnixNanos(to)}, "limit": {strconv.Itoa(limit)},
 	}
 	if strings.TrimSpace(query) != "" {
 		params.Set("query", strings.TrimSpace(query))
 	}
-	return s.stringList(ctx, "/label/"+url.PathEscape(label)+"/values", params)
+	return s.stringList(ctx, base+"/label/"+url.PathEscape(label)+"/values", params)
 }
 
 // LogsStats asks Loki how much work a selector would do, before the query runs.
@@ -346,7 +406,11 @@ func (s *Session) LogsStats(ctx context.Context, query string, from, to time.Tim
 	if query == "" {
 		return LogStats{}, fmt.Errorf("query is required")
 	}
-	raw, err := s.get(ctx, "/index/stats", url.Values{
+	base, err := s.logsBase(ctx)
+	if err != nil {
+		return LogStats{}, err
+	}
+	raw, err := s.get(ctx, base+"/index/stats", url.Values{
 		"query": {query}, "start": {UnixNanos(from)}, "end": {UnixNanos(to)},
 	})
 	if err != nil {
@@ -366,8 +430,10 @@ func (s *Session) LogsStats(ctx context.Context, query string, from, to time.Tim
 
 // LogsQuery runs a LogQL range query. The caller has already checked the byte
 // budget with LogsStats; this method bounds the line count and asks for one
-// extra line so truncation is detected rather than assumed.
-func (s *Session) LogsQuery(ctx context.Context, query string, from, to time.Time, limit int, direction string, step time.Duration) (LogSet, error) {
+// extra line so truncation is detected rather than assumed. lineChars bounds
+// each line: 0 returns it whole, a positive number returns at most that many
+// characters, and a stored line may be far larger than a caller expects.
+func (s *Session) LogsQuery(ctx context.Context, query string, from, to time.Time, limit int, direction string, step time.Duration, lineChars int) (LogSet, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return LogSet{}, fmt.Errorf("query is required")
@@ -378,8 +444,15 @@ func (s *Session) LogsQuery(ctx context.Context, query string, from, to time.Tim
 	if direction != "forward" && direction != "backward" {
 		return LogSet{}, fmt.Errorf("direction must be forward or backward")
 	}
-	if limit <= 0 || limit > LogsMaxLines {
+	if limit <= 0 {
+		limit = LogsDefaultLines
+	}
+	if limit > LogsMaxLines {
 		limit = LogsMaxLines
+	}
+	base, err := s.logsBase(ctx)
+	if err != nil {
+		return LogSet{}, err
 	}
 	params := url.Values{
 		"query": {query}, "start": {UnixNanos(from)}, "end": {UnixNanos(to)},
@@ -388,7 +461,7 @@ func (s *Session) LogsQuery(ctx context.Context, query string, from, to time.Tim
 	if step > 0 {
 		params.Set("step", strconv.FormatInt(int64(step/time.Second), 10)+"s")
 	}
-	raw, err := s.get(ctx, "/query_range", params)
+	raw, err := s.get(ctx, base+"/query_range", params)
 	if err != nil {
 		return LogSet{}, err
 	}
@@ -408,21 +481,45 @@ func (s *Session) LogsQuery(ctx context.Context, query string, from, to time.Tim
 		return LogSet{}, s.unexpected("/query_range")
 	}
 	if envelope.Status == "error" {
-		return LogSet{}, &APIError{Provider: ProviderLoki, Method: http.MethodGet, Path: "/query_range", Message: envelope.Error}
+		return LogSet{}, &APIError{Provider: s.cfg.Provider, Method: http.MethodGet, Path: "/query_range", Message: envelope.Error}
 	}
 	out := LogSet{Lines: []LogLine{}, Stats: envelope.Data.Stats}
+	// The byte budget stops the accumulation rather than the response: it is
+	// checked before a line is added, and never leaves the result empty.
+	cut := false
 	for _, stream := range envelope.Data.Result {
 		for _, pair := range stream.Values {
 			if len(pair) != 2 {
 				continue
 			}
-			out.Lines = append(out.Lines, LogLine{Time: nanosToRFC3339(pair[0]), Line: pair[1], Labels: stream.Stream})
+			line, originalChars := truncateLine(pair[1], lineChars)
+			if len(out.Lines) > 0 && out.ResultBytes+len(line) > LogsMaxResultBytes {
+				cut = true
+				break
+			}
+			out.ResultBytes += len(line)
+			out.Lines = append(out.Lines, LogLine{
+				Time:          nanos(pair[0]),
+				Line:          line,
+				Labels:        stream.Stream,
+				OriginalChars: originalChars,
+			})
+		}
+		if cut {
+			break
 		}
 	}
 	if len(out.Lines) > limit {
 		out.Lines = out.Lines[:limit]
-		out.Truncated = true
+		cut = true
+		// The count includes the lines just dropped, so it is rebuilt for what
+		// the caller actually receives.
+		out.ResultBytes = 0
+		for _, line := range out.Lines {
+			out.ResultBytes += len(line.Line)
+		}
 	}
+	out.Truncated = cut
 	return out, nil
 }
 
@@ -753,16 +850,38 @@ type PanelTarget struct {
 }
 
 type Panel struct {
-	ID      int64         `json:"id"`
-	Title   string        `json:"title,omitempty"`
-	Type    string        `json:"type,omitempty"`
-	Targets []PanelTarget `json:"targets,omitempty"`
+	ID          int64  `json:"id"`
+	UID         string `json:"uid,omitempty"`
+	Title       string `json:"title,omitempty"`
+	Type        string `json:"type,omitempty"`
+	Description string `json:"description,omitempty"`
+	// Datasource is the panel-level default. Grafana sets the datasource here
+	// once for a whole panel as often as it sets it per target, and a worker
+	// that means to run the query needs to know which one, so both are kept.
+	Datasource json.RawMessage `json:"datasource,omitempty"`
+	Targets    []PanelTarget   `json:"targets,omitempty"`
+}
+
+// DashboardVariable is one template variable a dashboard defines, with the
+// value Grafana has selected for it. A panel expression is rarely runnable as it
+// stands — instance="$node" needs a value — and the dashboard is the only place
+// that value lives, so it travels with the panels instead of being guessed.
+// Grafana-computed placeholders such as $__rate_interval are not variables and
+// are not listed; the caller chooses those.
+type DashboardVariable struct {
+	Name    string `json:"name"`
+	Type    string `json:"type,omitempty"`
+	Label   string `json:"label,omitempty"`
+	Current string `json:"current,omitempty"`
+	Text    string `json:"text,omitempty"`
+	Multi   bool   `json:"multi,omitempty"`
 }
 
 type DashboardDetail struct {
-	Title  string  `json:"title"`
-	UID    string  `json:"uid,omitempty"`
-	Panels []Panel `json:"panels"`
+	Title     string              `json:"title"`
+	UID       string              `json:"uid,omitempty"`
+	Panels    []Panel             `json:"panels"`
+	Variables []DashboardVariable `json:"variables,omitempty"`
 }
 
 // DashboardQueries reads one dashboard's panel queries, so a worker can run the
@@ -781,16 +900,74 @@ func (s *Session) DashboardQueries(ctx context.Context, uid string) (DashboardDe
 			UID    string  `json:"uid"`
 			Title  string  `json:"title"`
 			Panels []Panel `json:"panels"`
+			// A variable's selected value arrives as a string, a number, or an
+			// array for a multi-value variable, so it is read raw and rendered.
+			Templating struct {
+				List []struct {
+					Name    string `json:"name"`
+					Type    string `json:"type"`
+					Label   string `json:"label"`
+					Multi   bool   `json:"multi"`
+					Current struct {
+						Text  string          `json:"text"`
+						Value json.RawMessage `json:"value"`
+					} `json:"current"`
+				} `json:"list"`
+			} `json:"templating"`
 		} `json:"dashboard"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return DashboardDetail{}, s.unexpected("/dashboards/uid/{uid}")
 	}
 	out := DashboardDetail{Title: envelope.Dashboard.Title, UID: envelope.Dashboard.UID, Panels: flattenPanels(envelope.Dashboard.Panels)}
+	for _, v := range envelope.Dashboard.Templating.List {
+		if strings.TrimSpace(v.Name) == "" {
+			continue
+		}
+		out.Variables = append(out.Variables, DashboardVariable{
+			Name:    v.Name,
+			Type:    v.Type,
+			Label:   v.Label,
+			Current: rawString(v.Current.Value),
+			Text:    v.Current.Text,
+			Multi:   v.Multi,
+		})
+	}
 	if out.Panels == nil {
 		out.Panels = []Panel{}
 	}
+	out.Panels = s.resolvePanelDatasources(ctx, out.Panels)
 	return out, nil
+}
+
+// resolvePanelDatasources fills in datasource references that name a template
+// variable, so a worker holding a panel query also holds the uid to run it
+// against. It is skipped entirely when every reference is already a uid.
+func (s *Session) resolvePanelDatasources(ctx context.Context, panels []Panel) []Panel {
+	needsLookup := false
+	for _, panel := range panels {
+		if hasVariableRef(panel.Datasource) {
+			needsLookup = true
+			break
+		}
+		for _, target := range panel.Targets {
+			if hasVariableRef(target.Datasource) {
+				needsLookup = true
+				break
+			}
+		}
+	}
+	for i := range panels {
+		if needsLookup {
+			panels[i].Datasource = s.resolveDatasourceRef(ctx, panels[i].Datasource)
+		}
+		for j := range panels[i].Targets {
+			if needsLookup {
+				panels[i].Targets[j].Datasource = s.resolveDatasourceRef(ctx, panels[i].Targets[j].Datasource)
+			}
+		}
+	}
+	return panels
 }
 
 // flattenPanels walks one level of row panels, which is where Grafana nests the
@@ -909,10 +1086,6 @@ func (s *Session) Verify(ctx context.Context) error {
 	var path string
 	var params url.Values
 	switch s.cfg.Provider {
-	case ProviderVictoriaMetrics:
-		path, params = "/labels", url.Values{"limit": {"1"}}
-	case ProviderLoki:
-		path, params = "/labels", url.Values{"limit": {"1"}}
 	case ProviderGlitchTip:
 		path = "/organizations/"
 	case ProviderGrafana:
@@ -974,12 +1147,35 @@ func rawFloat(raw json.RawMessage) (float64, error) {
 	return 0, fmt.Errorf("not a number")
 }
 
-func nanosToRFC3339(value string) string {
+// truncateLine keeps the first limit characters of one log line, counting
+// characters rather than bytes so a multi-byte character is never cut in half.
+// It returns the stored line's length in characters when it had to cut, and 0
+// when the line came back whole, so a caller can tell that a line is a prefix
+// without a second field saying the same thing.
+func truncateLine(line string, limit int) (string, int) {
+	// Runes never outnumber bytes, so a line that fits in bytes fits in
+	// characters and needs no conversion at all.
+	if limit <= 0 || len(line) <= limit {
+		return line, 0
+	}
+	count := 0
+	for i := range line {
+		if count == limit {
+			return line[:i], utf8.RuneCountInString(line)
+		}
+		count++
+	}
+	return line, 0
+}
+
+// nanos reads a Loki entry timestamp, which arrives as a decimal string of
+// nanoseconds since the epoch, and returns it as the same digits.
+func nanos(value string) string {
 	n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
 	if err != nil {
-		return value
+		return ""
 	}
-	return time.Unix(0, n).UTC().Format(time.RFC3339Nano)
+	return strconv.FormatInt(n, 10)
 }
 
 // contextLine pulls the source line out of a Sentry frame's context, which is

@@ -26,10 +26,6 @@ type Health struct {
 func healthPath(cfg Config) string {
 	base := strings.TrimSuffix(cfg.BaseURL, "/")
 	switch cfg.Provider {
-	case ProviderVictoriaMetrics:
-		return base + cfg.ClusterPrefix + "/health"
-	case ProviderLoki:
-		return base + "/ready"
 	case ProviderGlitchTip:
 		return base + "/api/0/"
 	case ProviderGrafana:
@@ -45,8 +41,6 @@ func healthPath(cfg Config) string {
 // means the connection works, not that some unrelated path does.
 func readPath(cfg Config) string {
 	switch cfg.Provider {
-	case ProviderVictoriaMetrics, ProviderLoki:
-		return cfg.Endpoint() + "/labels"
 	case ProviderGlitchTip:
 		return cfg.Endpoint() + "/organizations/"
 	case ProviderGrafana:
@@ -60,8 +54,6 @@ func readPath(cfg Config) string {
 // readProof names what the authenticated call read, for the dashboard to show.
 func readProof(p Provider) string {
 	switch p {
-	case ProviderVictoriaMetrics, ProviderLoki:
-		return "label names"
 	case ProviderGlitchTip:
 		return "the organization list"
 	case ProviderGrafana:

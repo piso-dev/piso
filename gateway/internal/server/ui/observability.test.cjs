@@ -72,11 +72,11 @@ test('Observability wizard traverses all panels, preserves the draft and saves',
  assert.equal(h.calls[0].body.token, 'user:pass');
  assert.equal(h.calls[0].body.config.provider, 'grafana');
  assert.equal(h.calls[0].body.config.auth, 'basic');
- assert.equal(h.calls[0].body.config.baseURL, 'https://grafana.example.test');
+ assert.equal(h.calls[0].body.config.baseUrl, 'https://grafana.example.test');
  assert.equal(h.calls[0].body.config.hints.deployments, 'denied');
  assert.equal(h.run('observabilityDraft'), null);
 });
-test('Observability wizard validates the credential, the URL and the cluster prefix', async (t) => {
+test('Observability wizard validates the credential and the URL', async (t) => {
  const h = harness(t);
  h.run('observabilityStart()');
  h.run('observabilityGo(1)');
@@ -97,15 +97,25 @@ test('Observability wizard validates the credential, the URL and the cluster pre
  h.run('observabilityGo(3)');
  assert.equal(h.dom.window.document.querySelector('#observability-step-title').textContent, 'Capability hints');
 });
-test('the VictoriaMetrics cluster prefix must be a path', async (t) => {
+test('the Grafana datasource uids are captured and saved', async (t) => {
  const h = harness(t);
  h.run('observabilityStart()');
- h.field('name', 'Metrics');
+ h.field('name', 'Grafana');
  h.run('observabilityGo(1)');
- h.field('token', 'secret-token');
- h.field('clusterPrefix', 'select/0/prometheus');
+ assert.match(h.dom.window.document.body.textContent, /Metrics datasource uid/);
+ assert.match(h.dom.window.document.body.textContent, /Logs datasource uid/);
+ h.field('auth', 'none');
+ h.field('metricsDatasource', 'metrics-uid');
+ h.field('logsDatasource', 'logs-uid');
  h.run('observabilityGo(2)');
- assert.match(h.dom.window.document.body.textContent, /cluster prefix must start with/);
+ h.field('baseURL', 'https://grafana.example.test');
+ h.field('confirmHost', true);
+ h.run('observabilityGo(3)');
+ await h.run('observabilitySave()');
+ assert.equal(h.calls.length, 1);
+ assert.equal(h.calls[0].body.config.metricsDatasource, 'metrics-uid');
+ assert.equal(h.calls[0].body.config.logsDatasource, 'logs-uid');
+ assert.equal(h.calls[0].body.config.baseUrl, 'https://grafana.example.test');
 });
 test('a credential-free backend does not demand a credential', async (t) => {
  const h = harness(t);
@@ -154,7 +164,7 @@ test('Observability rows separate metadata and actions and open capability hints
 });
 test('Observability hints default to unknown and empty worker scope means all workers', (t) => {
  const h = harness(t);
- h.sandbox.list = () => [{id:'obs-1', name:'Production', workers:[], config:{provider:'loki', baseUrl:'https://loki.example.test'}}];
+ h.sandbox.list = () => [{id:'obs-1', name:'Production', workers:[], config:{provider:'grafana', baseUrl:'https://grafana.example.test'}}];
  h.run('renderObservability("")');
  assert.equal(h.dom.window.document.querySelector('.git-record-workers').textContent, 'All workers');
  h.run('observabilityShowCapabilities("obs-1")');
@@ -202,6 +212,21 @@ test('Check backend probes the URL and sends the credential only after confirmat
  h.field('confirmHost', true);
  await h.run('observabilityCheckBackend()');
  assert.equal(calls[1].body.token, 'secret-token');
+});
+test('a confirmed check lists the datasources the credential can query', async (t) => {
+ const h = harness(t);
+ h.run('observabilityStart()');
+ h.field('name', 'Production');
+ h.run('observabilityGo(1)');
+ h.field('auth', 'none');
+ h.run('observabilityGo(2)');
+ h.field('baseURL', 'https://grafana.example.test');
+ h.field('confirmHost', true);
+ h.sandbox.api = async () => ({state: 'ok', proof: 'the dashboard search index', datasources: [{name: 'VM', type: 'prometheus', uid: 'vm-uid'}]});
+ await h.run('observabilityCheckBackend()');
+ const text = h.dom.window.document.querySelector('.git-probe-result').textContent;
+ assert.match(text, /Datasources this credential can query/);
+ assert.match(text, /vm-uid/);
 });
 test('changing the Observability URL clears a previous backend check', async (t) => {
  const h = harness(t);

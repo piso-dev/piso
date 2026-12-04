@@ -26,8 +26,6 @@ func TestProbeHealthUsesEachProvidersPublicPath(t *testing.T) {
 		provider Provider
 		path     string
 	}{
-		{ProviderVictoriaMetrics, "/health"},
-		{ProviderLoki, "/ready"},
 		{ProviderGlitchTip, "/api/0/"},
 		{ProviderGrafana, "/api/health"},
 		{ProviderCoolify, "/api/v1/health"},
@@ -48,16 +46,6 @@ func TestProbeHealthUsesEachProvidersPublicPath(t *testing.T) {
 		if len(*seen) != 1 || (*seen)[0] != "GET "+tc.path {
 			t.Fatalf("%s: probe hit %v, want GET %s", tc.provider, *seen, tc.path)
 		}
-	}
-}
-
-func TestProbeHealthKeepsTheClusterPrefix(t *testing.T) {
-	srv, seen := probeServer(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) })
-	if _, err := ProbeHealth(context.Background(), srv.Client(), Config{Provider: ProviderVictoriaMetrics, BaseURL: srv.URL, ClusterPrefix: "/select/0/prometheus"}); err != nil {
-		t.Fatal(err)
-	}
-	if want := "GET /select/0/prometheus/health"; (*seen)[0] != want {
-		t.Fatalf("probe hit %q, want %q", (*seen)[0], want)
 	}
 }
 
@@ -89,7 +77,7 @@ func TestProbeHealthRejectsAnInvalidConfigBeforeDialing(t *testing.T) {
 	if _, err := ProbeHealth(context.Background(), srv.Client(), Config{Provider: "prometheus", BaseURL: srv.URL}); err == nil {
 		t.Fatal("an unknown provider was accepted")
 	}
-	if _, err := ProbeHealth(context.Background(), srv.Client(), Config{Provider: ProviderLoki, BaseURL: "not a url"}); err == nil {
+	if _, err := ProbeHealth(context.Background(), srv.Client(), Config{Provider: ProviderGrafana, BaseURL: "not a url"}); err == nil {
 		t.Fatal("a malformed base url was accepted")
 	}
 	if len(*seen) != 0 {
@@ -103,8 +91,6 @@ func TestProbeReadReadsThroughTheProviderAPI(t *testing.T) {
 		path     string
 		proof    string
 	}{
-		{ProviderVictoriaMetrics, "/api/v1/labels", "label names"},
-		{ProviderLoki, "/loki/api/v1/labels", "label names"},
 		{ProviderGlitchTip, "/api/0/organizations/", "the organization list"},
 		{ProviderGrafana, "/api/search", "the dashboard search index"},
 		{ProviderCoolify, "/api/v1/version", "the instance version"},
@@ -135,7 +121,7 @@ func TestProbeReadSendsBasicAuthWhenConfigured(t *testing.T) {
 		}
 		w.WriteHeader(200)
 	})
-	if _, err := ProbeRead(context.Background(), srv.Client(), Config{Provider: ProviderLoki, BaseURL: srv.URL, Auth: AuthBasic}, "user:pass"); err != nil {
+	if _, err := ProbeRead(context.Background(), srv.Client(), Config{Provider: ProviderGrafana, BaseURL: srv.URL, Auth: AuthBasic}, "user:pass"); err != nil {
 		t.Fatal(err)
 	}
 }
