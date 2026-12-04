@@ -22,7 +22,7 @@ func saveNamecheapWithWorkers(t *testing.T, s *Server, workers []string) nameche
 	t.Helper()
 	w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/namecheap", map[string]any{
 		"name": "Namecheap", "apiKey": "test-real-key", "workers": workers, "confirmHost": true,
-		"config": namecheap.Config{ApiUser: "acct", ClientIP: "203.0.113.10"},
+		"config": namecheap.Config{ApiUser: "acct", ClientIP: "203.0.113.10", Allow: []string{namecheap.OpDNSWrite}},
 	})
 	if w.Code != 201 {
 		t.Fatalf("save: %d %s", w.Code, w.Body.String())

@@ -79,6 +79,11 @@ func (dnsSetHostsProvider) Revalidate(secret SecretRec, rec ExternalActionRec, h
 	if err != nil {
 		return err
 	}
+	// The grant is re-checked at execution, not only at proposal: a connection
+	// edited to drop dnsWrite after a human approved must not still write.
+	if !cfg.Permits(namecheap.OpDNSWrite) {
+		return fmt.Errorf("the Namecheap connection no longer permits DNS writes")
+	}
 	// The sandbox and production APIs are separate origins, so a connection
 	// switched between them after review is a different destination.
 	if cfg.AllowedHost() != t.Host {
@@ -98,10 +103,12 @@ func (dnsSetHostsProvider) Execute(ctx context.Context, client *http.Client, sec
 	}
 	set, applyErr := namecheap.ApplyHosts(ctx, client, cfg, secret.Value, t.Domain, t.BaseRevision, t.Records)
 	if applyErr != nil {
-		// A drifted zone or an over-full host list is not transient: retrying
-		// the same record set would overwrite whatever changed the zone, or
-		// fail the same way. Re-read and propose again.
-		drift := errors.Is(applyErr, namecheap.ErrRevisionConflict) || errors.Is(applyErr, namecheap.ErrTooManyRecords)
+		// A drifted zone, an over-full host list, or one carrying a Dynamic DNS
+		// record is not transient: retrying the same record set would overwrite
+		// whatever changed the zone, fail the same way, or clear the flag.
+		drift := errors.Is(applyErr, namecheap.ErrRevisionConflict) ||
+			errors.Is(applyErr, namecheap.ErrTooManyRecords) ||
+			errors.Is(applyErr, namecheap.ErrDynamicDNS)
 		return nil, &ActionError{Retryable: !drift, Err: applyErr}
 	}
 	return json.Marshal(dnsSetHostsResult{Set: set})

@@ -28,7 +28,7 @@ func (h *Handler) registerNamecheap() {
 	})
 	h.Register(Tool{
 		Name:        "namecheap_dns_get",
-		Description: "Read the live DNS host records for one domain from a Namecheap connection. Returns the records plus a revision hash identifying this exact set. A later write must pass that revision back, so a record set that changed in between is refused instead of overwritten. Read-only.",
+		Description: "Read the live DNS host records for one domain from a Namecheap connection. Returns the records plus a revision hash identifying this exact set. A proposal pins that revision, so a zone that changes before a human approves is refused rather than overwritten. Read-only.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -42,18 +42,17 @@ func (h *Handler) registerNamecheap() {
 	})
 	h.Register(Tool{
 		Name:        "namecheap_dns_propose",
-		Description: "Propose replacing a domain's complete DNS host record set, for a human to approve in the dashboard. Namecheap cannot add or edit a record on its own: the whole list is replaced, so send the exact set the zone should have, not a delta, and say what changed in rationale. Pass the revision from namecheap_dns_get as baseRevision; if the zone changed since you read it, the proposal is refused instead of overwriting the newer records. The reply lists the difference between the live set and yours. This does not write anything.",
+		Description: "Propose a delta change to a domain's DNS host records, for a human to approve in the dashboard. Send only the records that change (add, set, remove); the gateway reads the live zone, applies the ops, and stores the resulting full set, because Namecheap replaces the whole host list. If the zone changes before a human approves, the write is refused rather than applied over it. The reply lists the difference between the live set and the result. This does not write anything.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"domain":       map[string]any{"type": "string", "description": "Registrable domain, for example example.com"},
-				"baseRevision": map[string]any{"type": "string", "description": "The revision returned by namecheap_dns_get, which you based the record set on"},
-				"records":      map[string]any{"type": "array", "description": "The complete host record set the zone should have afterwards", "items": recordSchema()},
+				"ops":          map[string]any{"type": "array", "description": "The changes to apply. Records no op names are preserved.", "items": opSchema()},
 				"rationale":    map[string]any{"type": "string", "description": "Why the change is wanted, in one or two plain sentences"},
 				"requestId":    map[string]any{"type": "string", "description": "Idempotency key. Repeating it with the same payload returns the same proposal."},
 				"connectionId": map[string]any{"type": "string", "description": "Optional Namecheap connection id. Required only when more than one connection can reach the domain."},
 			},
-			"required":             []string{"domain", "baseRevision", "records", "rationale", "requestId"},
+			"required":             []string{"domain", "ops", "rationale", "requestId"},
 			"additionalProperties": false,
 		},
 		Call: h.toolNamecheapDNSPropose,
@@ -119,17 +118,20 @@ func (h *Handler) registerNamecheap() {
 	})
 }
 
-func recordSchema() map[string]any {
+// opSchema is one delta operation. The gateway turns a list of these into the
+// full record set it stores, so a worker never resends the whole zone.
+func opSchema() map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"name":    map[string]any{"type": "string", "description": "Host name: @ for the root, otherwise the label or fully qualified name Namecheap stores"},
-			"type":    map[string]any{"type": "string", "description": "A, AAAA, CNAME, MX, TXT, NS, SRV, CAA, or URL"},
-			"address": map[string]any{"type": "string", "description": "The record value: an address, a target, or the text of the record"},
+			"op":      map[string]any{"type": "string", "enum": []string{"add", "set", "remove"}},
+			"name":    map[string]any{"type": "string", "description": "Host name: @ for the root, otherwise the label Namecheap stores"},
+			"type":    map[string]any{"type": "string", "description": "A, AAAA, ALIAS, CNAME, MX, TXT, NS, SRV, CAA, URL, URL301 or FRAME"},
+			"address": map[string]any{"type": "string", "description": "The record value. For CAA and SRV, the full RDATA exactly as namecheap_dns_get returned it. Omit only for remove, to match any value at the name and type."},
 			"mxPref":  map[string]any{"type": "integer", "description": "MX preference. Only meaningful for MX; defaults to 10."},
 			"ttl":     map[string]any{"type": "integer", "description": "TTL in seconds. Defaults to 1800."},
 		},
-		"required":             []string{"name", "type", "address"},
+		"required":             []string{"op", "name", "type"},
 		"additionalProperties": false,
 	}
 }
@@ -312,21 +314,20 @@ func namecheapProposalView(r store.DNSChangeRec) NamecheapDNSProposal {
 
 func (h *Handler) toolNamecheapDNSPropose(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
 	var in struct {
-		Domain       string             `json:"domain"`
-		BaseRevision string             `json:"baseRevision"`
-		Records      []namecheap.Record `json:"records"`
-		Rationale    string             `json:"rationale"`
-		RequestID    string             `json:"requestId"`
-		ConnectionID string             `json:"connectionId"`
+		Domain       string         `json:"domain"`
+		Ops          []namecheap.Op `json:"ops"`
+		Rationale    string         `json:"rationale"`
+		RequestID    string         `json:"requestId"`
+		ConnectionID string         `json:"connectionId"`
 	}
 	if err := namecheapArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(in.Domain) == "" || strings.TrimSpace(in.BaseRevision) == "" {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "domain and baseRevision are required; read the zone with namecheap_dns_get first"}
+	if strings.TrimSpace(in.Domain) == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "domain is required"}
 	}
-	if err := namecheap.ValidateRecords(in.Records); err != nil {
-		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
+	if len(in.Ops) == 0 {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "at least one op is required; use add, set or remove"}
 	}
 	if caller.InternetDisabled {
 		return nil, &rpcError{Code: codeServer, Message: "internet access is disabled for this worker"}
@@ -342,20 +343,26 @@ func (h *Handler) toolNamecheapDNSPropose(caller store.WorkerRec, args json.RawM
 	if err != nil {
 		return nil, &rpcError{Code: codeServer, Message: err.Error()}
 	}
+	if !cfg.Permits(namecheap.OpDNSWrite) {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "the Namecheap connection does not permit DNS writes"}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), namecheap.Timeout)
 	defer cancel()
 	live, err := namecheap.GetHosts(ctx, h.NamecheapHTTPClient, cfg, rec.Value, in.Domain)
 	if err != nil {
 		return nil, &rpcError{Code: codeServer, Message: err.Error()}
 	}
-	if live.Revision != in.BaseRevision {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "the zone changed since baseRevision was read; read it again and recompute the record set"}
+	if namecheap.HasDDNS(live.Records) {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "the zone has a Dynamic DNS record; Namecheap's API cannot preserve it through a whole-set write, so manage this zone in the Namecheap UI"}
 	}
-	if namecheap.Revision(in.Records) == live.Revision {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "the record set is identical to the live zone; there is nothing to approve"}
+	desired, changes, err := namecheap.ApplyOps(live.Records, in.Ops)
+	if err != nil {
+		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
 	}
-	changes := namecheap.Changes(live.Records, in.Records)
-	proposal, _, err := h.Store.ProposeDNSChange(caller, in.RequestID, rec.ID, in.Domain, in.BaseRevision, in.Records, changes, in.Rationale)
+	if namecheap.Revision(desired) == live.Revision {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "the ops leave the zone unchanged; there is nothing to approve"}
+	}
+	proposal, _, err := h.Store.ProposeDNSChange(caller, in.RequestID, rec.ID, in.Domain, live.Revision, desired, changes, in.Rationale)
 	if err != nil {
 		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
 	}

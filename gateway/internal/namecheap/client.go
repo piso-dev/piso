@@ -32,6 +32,12 @@ var ErrTooManyRecords = fmt.Errorf("more than %d records; Namecheap replaces the
 // because a second create would be a second charge.
 var ErrUnconfirmed = errors.New("the request was not confirmed; Namecheap may have applied it")
 
+// ErrDynamicDNS means the live zone holds a Namecheap Dynamic DNS record.
+// setHosts has no parameter for the flag and replaces the whole list, so any
+// write would clear it and pin the host to its last address. The write is
+// refused instead; the zone has to be managed in the Namecheap UI.
+var ErrDynamicDNS = errors.New("the zone has a Dynamic DNS record, which a whole-set write cannot preserve")
+
 // Record is one host entry. Name is the label relative to the domain: "@" for
 // the apex, "*" for a wildcard, otherwise a subdomain label.
 type Record struct {
@@ -40,6 +46,10 @@ type Record struct {
 	Address string `json:"address"`
 	MXPref  int    `json:"mxPref,omitempty"`
 	TTL     int    `json:"ttl,omitempty"`
+	// DDNS reports Namecheap's Dynamic DNS flag on a live record. It is read
+	// only: setHosts has no parameter for it, and because it replaces the whole
+	// list it would clear the flag, so a zone carrying one is refused instead.
+	DDNS bool `json:"ddns,omitempty"`
 }
 
 // recordTypes are the host record types this client will send. Namecheap
@@ -47,7 +57,7 @@ type Record struct {
 // written blind, because setHosts replaces the zone and a rejected type would
 // fail the whole write after it had already been approved.
 var recordTypes = map[string]bool{
-	"A": true, "AAAA": true, "CNAME": true, "MX": true, "TXT": true,
+	"A": true, "AAAA": true, "ALIAS": true, "CNAME": true, "MX": true, "TXT": true,
 	"NS": true, "SRV": true, "CAA": true, "URL": true, "URL301": true, "FRAME": true,
 }
 
@@ -265,9 +275,49 @@ type xmlBalancesResult struct {
 }
 
 type xmlHostsResult struct {
-	Domain      string    `xml:"Domain,attr"`
-	UsingOurDNS string    `xml:"IsUsingOurDNS,attr"`
-	Hosts       []xmlHost `xml:"Host"`
+	Domain      string `xml:"Domain,attr"`
+	UsingOurDNS string `xml:"IsUsingOurDNS,attr"`
+	Hosts       []xmlHost
+}
+
+// UnmarshalXML decodes the getHosts result. Namecheap documents the record
+// element as <Host>, but the live API returns <host>, and encoding/xml matches
+// element names case-sensitively. Matching the record and the two attributes
+// without case accepts either spelling; every other result element is decoded
+// through the struct tags as usual.
+func (r *xmlHostsResult) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	for _, a := range start.Attr {
+		switch {
+		case strings.EqualFold(a.Name.Local, "Domain"):
+			r.Domain = a.Value
+		case strings.EqualFold(a.Name.Local, "IsUsingOurDNS"):
+			r.UsingOurDNS = a.Value
+		}
+	}
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			return err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			if strings.EqualFold(t.Name.Local, "host") {
+				var h xmlHost
+				if err := d.DecodeElement(&h, &t); err != nil {
+					return err
+				}
+				r.Hosts = append(r.Hosts, h)
+				continue
+			}
+			if err := d.Skip(); err != nil {
+				return err
+			}
+		case xml.EndElement:
+			if t.Name == start.Name {
+				return nil
+			}
+		}
+	}
 }
 
 type xmlSetHostsResult struct {
@@ -280,6 +330,7 @@ type xmlHost struct {
 	Address string `xml:"Address,attr"`
 	MXPref  string `xml:"MXPref,attr"`
 	TTL     string `xml:"TTL,attr"`
+	DDNS    string `xml:"IsDDNSEnabled,attr"`
 }
 
 type xmlDomain struct {
@@ -320,10 +371,22 @@ func GetHosts(ctx context.Context, client *http.Client, cfg Config, apiKey, doma
 			Address: strings.TrimSpace(h.Address),
 			MXPref:  atoiOr(h.MXPref, 0),
 			TTL:     atoiOr(h.TTL, 0),
+			DDNS:    truthy(h.DDNS),
 		})
 	}
 	set.Revision = Revision(set.Records)
 	return set, nil
+}
+
+// HasDDNS reports whether any record in the set carries Namecheap's Dynamic
+// DNS flag, which a whole-set write cannot preserve.
+func HasDDNS(records []Record) bool {
+	for _, r := range records {
+		if r.DDNS {
+			return true
+		}
+	}
+	return false
 }
 
 // ListDomains lists the domains on the account. It is a read-only call and is
@@ -531,6 +594,12 @@ func ApplyHosts(ctx context.Context, client *http.Client, cfg Config, apiKey, do
 	live, err := GetHosts(ctx, client, cfg, apiKey, domain)
 	if err != nil {
 		return RecordSet{}, err
+	}
+	// A Dynamic DNS record cannot survive a whole-set write: setHosts has no
+	// parameter for the flag and replaces the list, clearing it. Refuse rather
+	// than silently pin the host to its last address.
+	if HasDDNS(live.Records) {
+		return RecordSet{}, ErrDynamicDNS
 	}
 	if baseRevision != "" && live.Revision != baseRevision {
 		return RecordSet{}, ErrRevisionConflict

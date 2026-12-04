@@ -48,7 +48,7 @@ const namecheapHosts = `<?xml version="1.0" encoding="utf-8"?>
 
 func seedNamecheap(t *testing.T, st *store.Store, workers []string) {
 	t.Helper()
-	cfg := namecheap.Config{ApiUser: "acct", ClientIP: "203.0.113.10"}
+	cfg := namecheap.Config{ApiUser: "acct", ClientIP: "203.0.113.10", Allow: []string{namecheap.OpDNSWrite}}
 	// A real Namecheap connection is gateway-only: no placeholder and no env
 	// key, so this also proves the tools find it by assignment alone.
 	if err := st.AddSecret(store.SecretRec{
@@ -159,6 +159,16 @@ func TestNamecheapReportsInternetDisabled(t *testing.T) {
 	}
 }
 
+const namecheapDDNSHosts = `<?xml version="1.0" encoding="utf-8"?>
+<ApiResponse Status="OK" xmlns="http://api.namecheap.com/xml.response">
+  <Errors />
+  <CommandResponse Type="namecheap.domains.dns.getHosts">
+    <DomainDNSGetHostsResult Domain="example.com" IsUsingOurDNS="true">
+      <host HostId="1" Name="@" Type="A" Address="203.0.113.1" MXPref="10" TTL="1800" IsDDNSEnabled="true" />
+    </DomainDNSGetHostsResult>
+  </CommandResponse>
+</ApiResponse>`
+
 // namecheapProposeHarness seeds a connection whose zone read returns
 // namecheapHosts, and returns the handler, store, and the live revision.
 func namecheapProposeHarness(t *testing.T) (*Handler, *store.Store, string) {
@@ -178,9 +188,9 @@ func namecheapProposeHarness(t *testing.T) (*Handler, *store.Store, string) {
 }
 
 func TestNamecheapDNSProposeShowsTheDiffAndIsScoped(t *testing.T) {
-	h, st, revision := namecheapProposeHarness(t)
+	h, st, _ := namecheapProposeHarness(t)
 	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
-	args := fmt.Sprintf(`{"domain":"example.com","baseRevision":%q,"rationale":"Point www at the new host","requestId":"req-1","records":[{"name":"@","type":"A","address":"203.0.113.1","ttl":1800},{"name":"www","type":"CNAME","address":"example.com.","ttl":3600}]}`, revision)
+	args := `{"domain":"example.com","rationale":"Point www at the new host","requestId":"req-1","ops":[{"op":"add","name":"www","type":"CNAME","address":"example.com.","ttl":3600}]}`
 	result, rpcErr := h.toolNamecheapDNSPropose(caller, []byte(args))
 	if rpcErr != nil {
 		t.Fatalf("propose: %s", rpcErr.Message)
@@ -215,19 +225,56 @@ func TestNamecheapDNSProposeShowsTheDiffAndIsScoped(t *testing.T) {
 	}
 }
 
-func TestNamecheapDNSProposeRefusesStaleOrEmptyChanges(t *testing.T) {
-	h, st, revision := namecheapProposeHarness(t)
+func TestNamecheapDNSProposeRefusesBadDeltas(t *testing.T) {
+	h, st, _ := namecheapProposeHarness(t)
 	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
-	stale := fmt.Sprintf(`{"domain":"example.com","baseRevision":"deadbeef","rationale":"x","requestId":"req-1","records":[{"name":"www","type":"A","address":"203.0.113.9"}]}`)
-	if _, rpcErr := h.toolNamecheapDNSPropose(caller, []byte(stale)); rpcErr == nil {
-		t.Fatal("a stale baseRevision was accepted")
-	}
-	noop := fmt.Sprintf(`{"domain":"example.com","baseRevision":%q,"rationale":"x","requestId":"req-2","records":[{"name":"@","type":"A","address":"203.0.113.1","ttl":1800}]}`, revision)
+	// add of the record that is already there exactly is a no-op.
+	noop := `{"domain":"example.com","rationale":"x","requestId":"req-1","ops":[{"op":"add","name":"@","type":"A","address":"203.0.113.1","ttl":1800}]}`
 	if _, rpcErr := h.toolNamecheapDNSPropose(caller, []byte(noop)); rpcErr == nil {
 		t.Fatal("an unchanged record set was proposed")
 	}
-	if _, rpcErr := h.toolNamecheapDNSPropose(caller, []byte(`{"domain":"example.com","baseRevision":"x","rationale":"x","requestId":"req-3","records":[{"name":"www","type":"BOGUS","address":"x"}]}`)); rpcErr == nil {
+	// A remove that matches nothing means the worker's view is stale.
+	missing := `{"domain":"example.com","rationale":"x","requestId":"req-2","ops":[{"op":"remove","name":"old","type":"CNAME"}]}`
+	if _, rpcErr := h.toolNamecheapDNSPropose(caller, []byte(missing)); rpcErr == nil {
+		t.Fatal("a remove that matched nothing was accepted")
+	}
+	if _, rpcErr := h.toolNamecheapDNSPropose(caller, []byte(`{"domain":"example.com","rationale":"x","requestId":"req-3","ops":[{"op":"add","name":"www","type":"BOGUS","address":"x"}]}`)); rpcErr == nil {
 		t.Fatal("an unwritable record type was accepted")
+	}
+	if len(st.DNSChanges()) != 0 {
+		t.Fatal("a refused proposal was stored")
+	}
+}
+
+func TestNamecheapDNSProposeRequiresTheWriteGrant(t *testing.T) {
+	st := activityStore(t)
+	// Same connection, but without dnsWrite in the granted operations.
+	cfg := namecheap.Config{ApiUser: "acct", ClientIP: "203.0.113.10"}
+	if err := st.AddSecret(store.SecretRec{ID: "nc1", Name: "namecheap", Kind: namecheap.Kind, Namecheap: &cfg, Value: "secret-key", GatewayOnly: true, Workers: []string{"demo"}}); err != nil {
+		t.Fatal(err)
+	}
+	h := New(st, nil, t.TempDir())
+	h.NamecheapHTTPClient = &http.Client{Transport: namecheapTransport(func(*http.Request) (*http.Response, error) {
+		return namecheapReply(namecheapHosts), nil
+	})}
+	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	args := `{"domain":"example.com","rationale":"x","requestId":"req-1","ops":[{"op":"add","name":"www","type":"CNAME","address":"example.com."}]}`
+	if _, rpcErr := h.toolNamecheapDNSPropose(caller, []byte(args)); rpcErr == nil {
+		t.Fatal("a connection without dnsWrite proposed a DNS write")
+	}
+}
+
+func TestNamecheapDNSProposeRefusesDynamicDNS(t *testing.T) {
+	st := activityStore(t)
+	seedNamecheap(t, st, []string{"demo"})
+	h := New(st, nil, t.TempDir())
+	h.NamecheapHTTPClient = &http.Client{Transport: namecheapTransport(func(*http.Request) (*http.Response, error) {
+		return namecheapReply(namecheapDDNSHosts), nil
+	})}
+	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	args := `{"domain":"example.com","rationale":"x","requestId":"req-1","ops":[{"op":"add","name":"www","type":"CNAME","address":"example.com."}]}`
+	if _, rpcErr := h.toolNamecheapDNSPropose(caller, []byte(args)); rpcErr == nil {
+		t.Fatal("a zone with a Dynamic DNS record was proposed to")
 	}
 	if len(st.DNSChanges()) != 0 {
 		t.Fatal("a refused proposal was stored")

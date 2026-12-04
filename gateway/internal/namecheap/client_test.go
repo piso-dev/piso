@@ -43,10 +43,10 @@ const hostsReply = `<?xml version="1.0" encoding="utf-8"?>
   <Errors />
   <RequestedCommand>namecheap.domains.dns.getHosts</RequestedCommand>
   <CommandResponse Type="namecheap.domains.dns.getHosts">
-    <DomainDNSGetHostsResult Domain="example.com" IsUsingOurDNS="true">
-      <Host HostId="1" Name="@" Type="A" Address="203.0.113.1" MXPref="10" TTL="1800" />
-      <Host HostId="2" Name="www" Type="CNAME" Address="example.com." MXPref="10" TTL="3600" />
-      <Host HostId="3" Name="@" Type="MX" Address="mail.example.com" MXPref="5" TTL="1800" />
+    <DomainDNSGetHostsResult Domain="example.com" EmailType="MX" IsUsingOurDNS="true">
+      <host HostId="1" Name="@" Type="A" Address="203.0.113.1" MXPref="10" TTL="1800" AssociatedAppTitle="URL Forwarding" />
+      <host HostId="2" Name="www" Type="CNAME" Address="example.com." MXPref="10" TTL="3600" />
+      <host HostId="3" Name="@" Type="MX" Address="mail.example.com" MXPref="5" TTL="1800" />
     </DomainDNSGetHostsResult>
   </CommandResponse>
 </ApiResponse>`
@@ -76,6 +76,27 @@ func TestGetHostsParsesRecordsAndRevision(t *testing.T) {
 	}
 	if again.Revision != set.Revision {
 		t.Fatalf("revision is not stable: %s vs %s", set.Revision, again.Revision)
+	}
+}
+
+// Namecheap's documentation spells the record element <Host> while the live API
+// returns <host>; both must parse, because encoding/xml is case-sensitive.
+func TestGetHostsAcceptsUppercaseHostElement(t *testing.T) {
+	const upper = `<?xml version="1.0" encoding="utf-8"?>
+<ApiResponse Status="OK" xmlns="http://api.namecheap.com/xml.response">
+  <CommandResponse Type="namecheap.domains.dns.getHosts">
+    <DomainDNSGetHostsResult Domain="example.com" IsUsingOurDNS="true">
+      <Host HostId="1" Name="@" Type="A" Address="203.0.113.1" MXPref="10" TTL="1800" />
+    </DomainDNSGetHostsResult>
+  </CommandResponse>
+</ApiResponse>`
+	client := &http.Client{Transport: reply(200, upper)}
+	set, err := GetHosts(context.Background(), client, testConfig(t), "key", "example.com")
+	if err != nil {
+		t.Fatalf("GetHosts: %v", err)
+	}
+	if len(set.Records) != 1 || set.Records[0].Address != "203.0.113.1" {
+		t.Fatalf("uppercase <Host> not parsed: %+v", set.Records)
 	}
 }
 
@@ -581,5 +602,40 @@ func TestConfigGrantsAndRegistrantValidation(t *testing.T) {
 	}
 	if _, err := (Config{ApiUser: "acct", ClientIP: "203.0.113.10", MaxPriceUSD: -1}).Normalize(); err == nil {
 		t.Fatal("a negative price cap must be refused")
+	}
+}
+
+func TestGetHostsReadsDynamicDNSFlag(t *testing.T) {
+	const ddns = `<?xml version="1.0" encoding="utf-8"?>
+<ApiResponse Status="OK" xmlns="http://api.namecheap.com/xml.response">
+  <CommandResponse Type="namecheap.domains.dns.getHosts">
+    <DomainDNSGetHostsResult Domain="example.com" IsUsingOurDNS="true">
+      <host HostId="1" Name="@" Type="A" Address="203.0.113.1" MXPref="10" TTL="1800" IsDDNSEnabled="true" />
+    </DomainDNSGetHostsResult>
+  </CommandResponse>
+</ApiResponse>`
+	client := &http.Client{Transport: reply(200, ddns)}
+	set, err := GetHosts(context.Background(), client, testConfig(t), "key", "example.com")
+	if err != nil {
+		t.Fatalf("GetHosts: %v", err)
+	}
+	if len(set.Records) != 1 || !set.Records[0].DDNS || !HasDDNS(set.Records) {
+		t.Fatalf("ddns flag not parsed: %+v", set.Records)
+	}
+}
+
+func TestApplyHostsRefusesADynamicDNSZone(t *testing.T) {
+	const ddns = `<?xml version="1.0" encoding="utf-8"?>
+<ApiResponse Status="OK" xmlns="http://api.namecheap.com/xml.response">
+  <CommandResponse Type="namecheap.domains.dns.getHosts">
+    <DomainDNSGetHostsResult Domain="example.com" IsUsingOurDNS="true">
+      <host HostId="1" Name="@" Type="A" Address="203.0.113.1" MXPref="10" TTL="1800" IsDDNSEnabled="true" />
+    </DomainDNSGetHostsResult>
+  </CommandResponse>
+</ApiResponse>`
+	client := &http.Client{Transport: reply(200, ddns)}
+	_, err := ApplyHosts(context.Background(), client, testConfig(t), "key", "example.com", "", []Record{{Name: "@", Type: "A", Address: "203.0.113.9"}})
+	if !errors.Is(err, ErrDynamicDNS) {
+		t.Fatalf("want ErrDynamicDNS, got %v", err)
 	}
 }
