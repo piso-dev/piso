@@ -21,7 +21,7 @@ func TestHealLeavesPlainTokenGitRowsUntouched(t *testing.T) {
 	if err := st.AddSecret(rec); err != nil {
 		t.Fatal(err)
 	}
-	healGitBundles(st)
+	healBundles(st)
 	got, ok := st.SecretByID("sec_legacy")
 	if !ok {
 		t.Fatal("legacy row disappeared")
@@ -48,7 +48,7 @@ func TestHealDecodesStoredBundle(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	healGitBundles(st)
+	healBundles(st)
 	got, ok := st.SecretByID("sec_stuck")
 	if !ok {
 		t.Fatal("stuck row disappeared")
@@ -76,7 +76,7 @@ func TestHealDecodesStoredBundle(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := st.SecretByID("sec_fine")
-	healGitBundles(st)
+	healBundles(st)
 	after, _ := st.SecretByID("sec_fine")
 	if before.Value != after.Value {
 		t.Fatal("revoked row was rewritten")
@@ -101,7 +101,7 @@ func TestHealThenPublishSendsHealedBundle(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	healGitBundles(st)
+	healBundles(st)
 	got, ok := st.SecretByID("sec_stuck")
 	if !ok || got.Git == nil {
 		t.Fatal("row not healed")

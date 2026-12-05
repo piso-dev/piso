@@ -17,6 +17,7 @@ import (
 	"piso/gateway/internal/coolify"
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/namecheap"
+	"piso/gateway/internal/observability"
 	"piso/gateway/internal/store"
 	tc "piso/internal/technocore"
 )
@@ -192,39 +193,120 @@ func fetchGateways(id tc.Identity) ([]remoteGateway, error) {
 // coordinator resource id before anything tries to use it: the allow-list and
 // the claim code live on the coordinator, keyed by that id.
 func PublishNow(st *store.Store, dataDir string) error {
-	healGitBundles(st)
+	healBundles(st)
 	return publishAllSecrets(st, dataDir)
 }
 
-// healGitBundles upgrades legacy rows that carry the Git kind but no decoded
-// config: gateways that predate sealed Git bundles stored the bundle JSON in
-// Value verbatim, so the connection is present but invisible to /api/v1/git.
-// The stored plaintext decodes locally; no coordinator round-trip is needed.
-// Rows whose plaintext is not a bundle are left untouched, and decoding never
-// fails the publish pass.
-func healGitBundles(st *store.Store) {
+// sealedBundleKind reports whether a secret carries its connection config
+// inside the sealed plaintext rather than in envelope metadata. Such a bundle
+// is authoritative for its own worker scope: the envelope's workers list is
+// only a fallback for a bundle that predates worker scoping.
+func sealedBundleKind(kind string) bool {
+	switch kind {
+	case gitaccess.Kind, coolify.Kind, namecheap.Kind, observability.Kind:
+		return true
+	}
+	return false
+}
+
+// healBundles upgrades legacy rows that carry a sealed-bundle kind but no
+// decoded config: gateways that predate sealed bundles stored the bundle JSON
+// in Value verbatim, so the connection is present but invisible to the adapter
+// API and skipped by the publish pass. The stored plaintext decodes locally;
+// no coordinator round-trip is needed.
+//
+// The peer is the usual victim: an older build applied a bundle it could not
+// decode, and a later build would otherwise preserve that row as if it were an
+// unpublished local edit. Healing before every pull is what makes an upgrade
+// converge without waiting for the source to republish. Rows whose plaintext
+// is not a bundle are left untouched, and decoding never fails the reconcile
+// pass.
+func healBundles(st *store.Store) {
 	for _, rec := range st.Secrets() {
-		if rec.Kind != gitaccess.Kind || rec.Git != nil || rec.Revoked || rec.Value == "" {
+		if rec.Revoked || rec.Value == "" {
 			continue
 		}
-		bundle, err := gitaccess.Decode(rec.Value)
-		if err != nil {
+		local, hosts, ok := decodeLegacyBundle(rec, rec.Kind)
+		if !ok {
 			continue
 		}
-		local := rec
-		local.Git = &bundle.Config
-		local.Workers = bundle.Workers
-		local.Value = bundle.Token
 		// Sealed config is authoritative, matching applyEnvelope.
-		if _, hosts, err := bundle.Config.Normalize(); err == nil {
+		if len(hosts) > 0 {
 			local.AllowedHosts = hosts
 		}
 		if err := st.ReplaceSecret(local); err != nil {
-			log.Printf("technocore: heal git bundle %s: %v", rec.ID, err)
-		} else {
-			log.Printf("technocore: healed legacy Git connection %s", rec.ID)
+			log.Printf("technocore: heal %s bundle %s: %v", rec.Kind, rec.ID, err)
+			continue
 		}
+		log.Printf("technocore: healed legacy %s connection %s", rec.Kind, rec.ID)
 	}
+}
+
+// decodeLegacyBundle recognizes a row written before its kind had a sealed
+// bundle: the config pointer is nil but Value still holds the bundle JSON. It
+// returns the healed row and the hosts implied by the bundle. A row that is
+// already decoded, has no value, or does not decode is not a legacy bundle,
+// so a caller can use it both to repair and to tell a stale format apart from
+// an unpublished local edit.
+func decodeLegacyBundle(rec store.SecretRec, kind string) (store.SecretRec, []string, bool) {
+	if kind == "" {
+		kind = rec.Kind
+	}
+	local := rec
+	var hosts []string
+	switch kind {
+	case gitaccess.Kind:
+		if rec.Git != nil {
+			return rec, nil, false
+		}
+		bundle, err := gitaccess.Decode(rec.Value)
+		if err != nil {
+			return rec, nil, false
+		}
+		local.Git, local.Workers, local.Value = &bundle.Config, bundle.Workers, bundle.Token
+		if _, h, err := bundle.Config.Normalize(); err == nil {
+			hosts = h
+		}
+	case coolify.Kind:
+		if rec.Coolify != nil {
+			return rec, nil, false
+		}
+		bundle, err := coolify.Decode(rec.Value)
+		if err != nil {
+			return rec, nil, false
+		}
+		local.Coolify, local.Workers, local.Value = &bundle.Config, bundle.Workers, bundle.Token
+		if h := bundle.Config.AllowedHost(); h != "" {
+			hosts = []string{h}
+		}
+	case namecheap.Kind:
+		if rec.Namecheap != nil {
+			return rec, nil, false
+		}
+		bundle, err := namecheap.Decode(rec.Value)
+		if err != nil {
+			return rec, nil, false
+		}
+		local.Namecheap, local.Workers, local.Value = &bundle.Config, bundle.Workers, bundle.APIKey
+		if h := bundle.Config.AllowedHost(); h != "" {
+			hosts = []string{h}
+		}
+	case observability.Kind:
+		if rec.Observability != nil {
+			return rec, nil, false
+		}
+		bundle, err := observability.Decode(rec.Value)
+		if err != nil {
+			return rec, nil, false
+		}
+		local.Observability, local.Workers, local.Value = &bundle.Config, bundle.Workers, bundle.Token
+		if h := bundle.Config.AllowedHost(); h != "" {
+			hosts = []string{h}
+		}
+	default:
+		return rec, nil, false
+	}
+	return local, hosts, true
 }
 
 // sharePlaintext seals tokens and connection metadata for enrolled gateways.
@@ -255,6 +337,17 @@ func sharePlaintext(st *store.Store, rec store.SecretRec) (string, bool) {
 			return "", false
 		}
 		plain, err := namecheap.Encode(*rec.Namecheap, rec.Value, rec.Workers)
+		return plain, err == nil
+	case observability.Kind:
+		if rec.Observability == nil {
+			return "", false
+		}
+		// An AuthNone connection has no credential to seal; the config alone is
+		// what a peer needs, so an empty Value is publishable for that style.
+		if rec.Value == "" && rec.Observability.Auth != observability.AuthNone {
+			return "", false
+		}
+		plain, err := observability.Encode(*rec.Observability, rec.Value, rec.Workers)
 		return plain, err == nil
 	}
 	return rec.Value, rec.Value != ""

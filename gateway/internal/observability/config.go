@@ -24,6 +24,7 @@
 package observability
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
@@ -217,4 +218,49 @@ func joinAuths() string {
 		out[i] = string(a)
 	}
 	return strings.Join(out, ", ")
+}
+
+// Bundle is the sealed form of a connection that travels between gateways:
+// the non-secret Config, the credential, and the worker scope. The coordinator
+// envelope provides confidentiality — it is wrapped for every enrolled
+// gateway's key — and this carries the structured payload so a peer receives
+// the provider, origin, auth style, pinned datasource uids and service map
+// alongside the token. Without it a peer holds an inert token it cannot route.
+//
+// An AuthNone connection has no credential: Value is empty, so Token is empty
+// too. The Config is still required, because it is what tells a peer which
+// backend the connection speaks to and where.
+type Bundle struct {
+	Version int      `json:"version"`
+	Config  Config   `json:"config"`
+	Token   string   `json:"token"`
+	Workers []string `json:"workers,omitempty"`
+}
+
+// Encode serializes a connection for publication.
+func Encode(c Config, token string, workers []string) (string, error) {
+	b, err := json.Marshal(Bundle{Version: 1, Config: c, Token: token, Workers: workers})
+	return string(b), err
+}
+
+// Decode reads a published connection and normalizes its config. An AuthNone
+// connection legitimately carries no token, so an empty token is only an error
+// when the normalized config says a credential is required.
+func Decode(plain string) (Bundle, error) {
+	var b Bundle
+	if err := json.Unmarshal([]byte(plain), &b); err != nil {
+		return b, fmt.Errorf("invalid observability connection bundle")
+	}
+	if b.Version != 1 {
+		return b, fmt.Errorf("invalid observability connection bundle")
+	}
+	c, err := b.Config.Normalize()
+	b.Config = c
+	if err != nil {
+		return b, err
+	}
+	if c.Auth != AuthNone && b.Token == "" {
+		return b, fmt.Errorf("invalid observability connection bundle")
+	}
+	return b, nil
 }

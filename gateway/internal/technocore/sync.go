@@ -17,6 +17,7 @@ import (
 	"piso/gateway/internal/coolify"
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/namecheap"
+	"piso/gateway/internal/observability"
 	"piso/gateway/internal/store"
 	tc "piso/internal/technocore"
 )
@@ -252,6 +253,7 @@ func Pull(st *store.Store, dataDir string) error {
 	if id.Status != tc.StatusActive {
 		return fmt.Errorf("gateway is not enrolled")
 	}
+	healBundles(st)
 	return syncSecrets(st, dataDir, id)
 }
 
@@ -425,7 +427,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 	if v, ok := obj.Metadata["scopeVersion"].(int); ok {
 		scopeVersion = v
 	}
-	if kind == gitaccess.Kind || kind == coolify.Kind || kind == namecheap.Kind {
+	if sealedBundleKind(kind) {
 		// Sealed bundles carry their own worker scope and version, so the
 		// envelope metadata cannot make them ambiguous.
 		scopeVersion = 1
@@ -457,7 +459,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 			return appliedEnvelope{}, err
 		}
 		coolifyConfig, coolifyWorkers, plain = &bundle.Config, bundle.Workers, bundle.Token
-		if hosts == nil || len(hosts) == 0 {
+		if (hosts == nil || len(hosts) == 0) && bundle.Config.AllowedHost() != "" {
 			hosts = []string{bundle.Config.AllowedHost()}
 		}
 	}
@@ -469,7 +471,19 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 			return appliedEnvelope{}, err
 		}
 		namecheapConfig, namecheapWorkers, plain = &bundle.Config, bundle.Workers, bundle.APIKey
-		if hosts == nil || len(hosts) == 0 {
+		if (hosts == nil || len(hosts) == 0) && bundle.Config.AllowedHost() != "" {
+			hosts = []string{bundle.Config.AllowedHost()}
+		}
+	}
+	var observabilityConfig *observability.Config
+	var observabilityWorkers []string
+	if kind == observability.Kind && obj.Status != statusRevoked {
+		bundle, err := observability.Decode(plain)
+		if err != nil {
+			return appliedEnvelope{}, err
+		}
+		observabilityConfig, observabilityWorkers, plain = &bundle.Config, bundle.Workers, bundle.Token
+		if (hosts == nil || len(hosts) == 0) && bundle.Config.AllowedHost() != "" {
 			hosts = []string{bundle.Config.AllowedHost()}
 		}
 	}
@@ -525,7 +539,17 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 			localPlain, ok := sharePlaintext(st, local)
 			localGitChanged = !ok || plaintextHash(localPlain) != hash
 		}
-		if obj.ContentVersion == local.ContentVersion && (local.Value != plain || local.Revoked || localGitChanged) {
+		// A row written before its kind had a sealed bundle holds the bundle
+		// JSON in Value with a nil config pointer. That is a stale on-disk
+		// format, not an unpublished local edit, so it must not win the
+		// same-version race: the coordinator's decoded copy replaces it. The
+		// heal pass normally repairs these before a pull, but Pull and a direct
+		// sync can run without one, so recognize it here too.
+		legacyBundle := false
+		if obj.ContentVersion == local.ContentVersion && !local.Revoked {
+			_, _, legacyBundle = decodeLegacyBundle(local, kind)
+		}
+		if obj.ContentVersion == local.ContentVersion && (local.Value != plain || local.Revoked || localGitChanged) && !legacyBundle {
 			// Same version, different bytes: the coordinator has not seen a
 			// write at this version, so the local copy is an edit that has not
 			// been published yet. Keep it; publishAllSecrets resolves the race.
@@ -550,6 +574,10 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 			local.Namecheap = namecheapConfig
 			local.Workers = namecheapWorkers
 		}
+		if kind == observability.Kind {
+			local.Observability = observabilityConfig
+			local.Workers = observabilityWorkers
+		}
 		if len(hosts) > 0 || len(local.AllowedHosts) == 0 {
 			// An envelope with no host list must not erase a binding this
 			// gateway already knows: destination binding is now mandatory, and
@@ -570,10 +598,10 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 			local.Kind = kind
 		}
 		if scopePresent && !preserveScope {
-			// A present workers key is authoritative for non-Git secrets: it
-			// sets or clears scope. For Git bundles the sealed config wins, so
+			// A present workers key is authoritative for ordinary secrets: it
+			// sets or clears scope. A sealed bundle carries its own scope, so
 			// metadata is only adopted when the sealed side carries none.
-			if (kind != gitaccess.Kind && kind != coolify.Kind) || len(local.Workers) == 0 {
+			if !sealedBundleKind(kind) || len(local.Workers) == 0 {
 				local.Workers = scopeWorkers
 			}
 		}
@@ -613,16 +641,17 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 
 	rec := store.SecretRec{
 		ScopeVersion: scopeVersion, ScopeUnresolved: scopeVersion != 1,
-		ID:          secretID,
-		Git:         gitConfig,
-		Coolify:     coolifyConfig,
-		Namecheap:   namecheapConfig,
-		Workers:     gitWorkers,
-		Name:        obj.Name,
-		Kind:        kind,
-		Placeholder: placeholder,
-		Value:       plain,
-		EnvKey:      envKey,
+		ID:            secretID,
+		Git:           gitConfig,
+		Coolify:       coolifyConfig,
+		Namecheap:     namecheapConfig,
+		Observability: observabilityConfig,
+		Workers:       gitWorkers,
+		Name:          obj.Name,
+		Kind:          kind,
+		Placeholder:   placeholder,
+		Value:         plain,
+		EnvKey:        envKey,
 		// The envelope is the coordinator's state, so its env_key is already
 		// confirmed: no publish is owed for this row.
 		PublishedEnvKey: envKey,
@@ -633,7 +662,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 		PublishedHash:   hash,
 		ContentVersion:  obj.ContentVersion,
 	}
-	if scopePresent && (kind != gitaccess.Kind && kind != coolify.Kind && kind != namecheap.Kind || len(gitWorkers) == 0 && len(coolifyWorkers) == 0 && len(namecheapWorkers) == 0) {
+	if scopePresent && (!sealedBundleKind(kind) || len(gitWorkers) == 0 && len(coolifyWorkers) == 0 && len(namecheapWorkers) == 0 && len(observabilityWorkers) == 0) {
 		// Metadata scope for ordinary secrets; fallback for sealed bundles
 		// whose config predates worker scoping.
 		rec.Workers = scopeWorkers
@@ -643,6 +672,9 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 	}
 	if kind == namecheap.Kind && len(namecheapWorkers) > 0 {
 		rec.Workers = namecheapWorkers
+	}
+	if kind == observability.Kind && len(observabilityWorkers) > 0 {
+		rec.Workers = observabilityWorkers
 	}
 	rec.PublishedScopeRev = store.SecretScopeRevision(rec)
 	if obj.Status == statusRevoked {
