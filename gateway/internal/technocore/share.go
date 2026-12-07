@@ -156,6 +156,7 @@ func shareWith(id tc.Identity, gateways []remoteGateway, in ShareInput, method, 
 			// The coordinator already has a newer version: another gateway
 			// wrote first. Not a failure — the caller pulls and retries on top
 			// of what it published.
+			logVersion("stale_refused", in.ID, in.Name, in.BaseVersion, in.BaseVersion, "http=409")
 			return nil, nil, &StaleError{Detail: string(raw)}
 		}
 		return nil, nil, fmt.Errorf("share HTTP %d: %s", res.StatusCode, raw)
@@ -420,6 +421,26 @@ func publishAllSecrets(st *store.Store, dataDir string) error {
 			method = http.MethodPut
 			url += "/" + rec.TechnocoreID
 		}
+		var reasons []string
+		if rec.TechnocoreID == "" {
+			reasons = append(reasons, "new")
+		}
+		if rec.PublishedHash != hash {
+			reasons = append(reasons, "content_changed")
+		}
+		if renamed {
+			reasons = append(reasons, "renamed")
+		}
+		if rec.PublishedScopeRev != scopeRev {
+			reasons = append(reasons, "scope_changed")
+		}
+		if rec.ScopePending {
+			reasons = append(reasons, "scope_pending")
+		}
+		if !sameRecipients(rec.PublishedRecipients, recipients) {
+			reasons = append(reasons, "recipients_changed")
+		}
+		logPublish(rec.ID, rec.Name, method, rec.ContentVersion, strings.Join(reasons, ","))
 		in := ShareInput{
 			// ID ties the stamp back to this exact row. Without it a gateway-only
 			// sealed row has neither a placeholder nor a Value that equals the
@@ -556,6 +577,7 @@ func Revoke(dataDir, resourceID string, baseVersion int) (int, error) {
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return 0, err
 	}
+	logVersion("revoke_accepted", resourceID, "", baseVersion, out.ContentVersion, "coordinator=delete")
 	return out.ContentVersion, nil
 }
 
@@ -692,6 +714,9 @@ func stampAfterShare(st *store.Store, in ShareInput, out map[string]any, recipie
 		applyStamp(&next, in, rid, ids, version)
 		err := st.ReplaceSecretIfUnchanged(rec, next)
 		if err == nil {
+			if version > 0 && version != rec.ContentVersion {
+				logVersion("publish_accepted", next.ID, next.Name, rec.ContentVersion, version, fmt.Sprintf("coordinator=%s", rid))
+			}
 			return nil
 		}
 		if !errors.Is(err, store.ErrSecretConflict) || attempt >= stampRetries {

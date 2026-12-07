@@ -525,12 +525,14 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 			// the local copy is strictly ahead, which means this envelope is
 			// stale.
 			if obj.ContentVersion >= local.ContentVersion {
+				logVersion("tombstone", local.ID, local.Name, local.ContentVersion, obj.ContentVersion, fmt.Sprintf("coordinator=%s", obj.ResourceID))
 				return appliedEnvelope{RowID: local.ID, Kind: kind, Applied: true}, st.RevokeSecret(local.ID, obj.ContentVersion)
 			}
 			return appliedEnvelope{RowID: local.ID, Kind: kind}, nil
 		}
 		if obj.ContentVersion < local.ContentVersion {
 			// Never roll a newer local copy back.
+			logVersion("stale_skip", local.ID, local.Name, local.ContentVersion, obj.ContentVersion, fmt.Sprintf("coordinator=%s", obj.ResourceID))
 			return appliedEnvelope{RowID: local.ID, Kind: kind}, nil
 		}
 		// A version bump with unchanged sealed bytes: revocation and revival
@@ -545,6 +547,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 			local.PublishedHash != "" && hash == local.PublishedHash {
 			localPlain, ok := sharePlaintext(st, local)
 			if ok && plaintextHash(localPlain) != local.PublishedHash {
+				logVersion("rebase_unchanged", local.ID, local.Name, local.ContentVersion, obj.ContentVersion, fmt.Sprintf("coordinator=%s", obj.ResourceID))
 				local.ContentVersion = obj.ContentVersion
 				return appliedEnvelope{RowID: local.ID, Kind: kind}, st.ReplaceSecret(local)
 			}
@@ -574,6 +577,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 			// Same version, different bytes: the coordinator has not seen a
 			// write at this version, so the local copy is an edit that has not
 			// been published yet. Keep it; publishAllSecrets resolves the race.
+			logVersion("local_edit_kept", local.ID, local.Name, local.ContentVersion, obj.ContentVersion, fmt.Sprintf("coordinator=%s", obj.ResourceID))
 			return appliedEnvelope{RowID: local.ID, Kind: kind}, nil
 		}
 		// The coordinator's copy is newer, so it is about to replace the local
@@ -583,7 +587,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 		// nothing left to publish, so the flag would otherwise never clear.
 		if local.PublishedHash != "" {
 			if localPlain, ok := sharePlaintext(st, local); ok && plaintextHash(localPlain) != local.PublishedHash {
-				log.Printf("technocore: discard unpublished local edit for %s (%s): coordinator %s v%d is newer", local.Name, local.ID, obj.ResourceID, obj.ContentVersion)
+				log.Printf("technocore: discard unpublished local edit for %s (%s): coordinator %s v%d is newer than local v%d", local.Name, local.ID, obj.ResourceID, obj.ContentVersion, local.ContentVersion)
 				local.PublishFailures = 0
 				local.PublishError = ""
 			}
@@ -662,6 +666,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 		if !preserveScope {
 			local.PublishedScopeRev = store.SecretScopeRevision(local)
 		}
+		logVersion("pull_authoritative", local.ID, local.Name, local.ContentVersion, obj.ContentVersion, fmt.Sprintf("coordinator=%s", obj.ResourceID))
 		local.ContentVersion = obj.ContentVersion
 		if err := st.ReplaceSecret(local); err != nil {
 			return appliedEnvelope{}, err
@@ -717,6 +722,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 	if err := st.AddSecret(rec); err != nil {
 		return appliedEnvelope{}, err
 	}
+	logVersion("pull_new", rec.ID, rec.Name, 0, rec.ContentVersion, fmt.Sprintf("coordinator=%s", obj.ResourceID))
 	if err := st.SyncRulesForSecret(rec); err != nil {
 		return appliedEnvelope{RowID: rec.ID, Kind: kind, Plain: plain, Applied: true}, err
 	}

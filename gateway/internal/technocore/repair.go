@@ -305,6 +305,9 @@ func repairGroup(st *store.Store, dataDir string, rows []store.SecretRec, remote
 		return plan
 	}
 	plan.Stamped = true
+	if next.ContentVersion != survivor.ContentVersion {
+		logVersion("repair_merge", next.ID, next.Name, survivor.ContentVersion, next.ContentVersion, fmt.Sprintf("coordinator=%s", kept.resourceID))
+	}
 	// Delete the duplicates only if unchanged since the plan read them, so an
 	// edit to a tc_... row during the repair is not lost.
 	for _, r := range rows {

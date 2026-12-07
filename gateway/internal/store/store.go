@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -716,10 +717,12 @@ func (s *Store) RevokeSecret(id string, version int) error {
 			continue
 		}
 		rec := s.state.Secrets[i]
+		old := rec.ContentVersion
 		rec.Value = ""
 		rec.Revoked = true
 		rec.ContentVersion = version
 		s.state.Secrets[i] = rec
+		log.Printf("store: version tombstone resource=%s name=%q old=%d new=%d reason=revoke", rec.ID, rec.Name, old, version)
 		found = true
 	}
 	if !found {
