@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"sort"
 	"strings"
@@ -34,6 +35,60 @@ func (h *Handler) registerCoolify() {
 		Description: "List the Coolify servers reachable with the connections assigned to this worker. Each server carries its Piso topology: roles (each with the operator's explanation) and ipEnv, the name of the team shared variable that holds its internal IP. No API token is returned. Read-only.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
 		Call:        h.toolCoolifyServersList,
+	})
+	h.Register(Tool{
+		Name:        "coolify_deploy_plan_validate",
+		Description: "Validate a proposed deploy plan against the live Coolify topology without changing anything. Checks that every ${VAR} resolves to a declared variable or a team shared variable, that no project variable shadows a team global, that each resource names a known server (by uuid, name, or Piso role), that images are pinned by digest, and that no two resources publish the same host port on one server. Returns every problem, with errors blocking a deploy and warnings advisory. Read-only.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"connectionId": connectionProp,
+				"plan":         deployPlanSchema(),
+			},
+			"required":             []string{"plan"},
+			"additionalProperties": false,
+		},
+		Call: h.toolCoolifyDeployPlanValidate,
+	})
+	h.Register(Tool{
+		Name:        "coolify_deploy_card_create",
+		Description: "Write a durable deploy card: the plan a human reviews before a first deploy. The gateway validates the plan against the live topology and refuses to store one that cannot work. It makes no Coolify mutation. Reuse requestId after a lost response; an identical retry returns the stored card.",
+		InputSchema: deployCardSchema(connectionProp, true),
+		Write:       true,
+		Call:        h.toolCoolifyDeployCardCreate,
+	})
+	h.Register(Tool{
+		Name:        "coolify_deploy_card_get",
+		Description: "Read your own deploy card: its version, status, project, plan, and how many earlier versions it keeps. Read-only. There is no wait mode: the worker proposes and is resumed when a human acts.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"properties":           map[string]any{"id": map[string]any{"type": "string"}},
+			"required":             []string{"id"},
+			"additionalProperties": false,
+		},
+		Call: h.toolCoolifyDeployCardGet,
+	})
+	h.Register(Tool{
+		Name:        "coolify_deploy_card_update",
+		Description: "Revise an undecided deploy card you own. Pass the version you last saw; if a human acted in between the update is refused with a conflict and you must re-read. It changes only compose documents and variable declarations; removing a deployed resource is its own action. Makes no Coolify mutation.",
+		InputSchema: deployCardSchema(connectionProp, false),
+		Write:       true,
+		Call:        h.toolCoolifyDeployCardUpdate,
+	})
+	h.Register(Tool{
+		Name:        "coolify_deploy_card_revert",
+		Description: "Restore the plan a deploy card carried before its last update. This is an edit undo, not a deployment rollback: no running resource changes. Pass the version you last saw. Makes no Coolify mutation.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":              map[string]any{"type": "string"},
+				"expectedVersion": map[string]any{"type": "integer"},
+			},
+			"required":             []string{"id", "expectedVersion"},
+			"additionalProperties": false,
+		},
+		Write: true,
+		Call:  h.toolCoolifyDeployCardRevert,
 	})
 	h.Register(Tool{
 		Name:        "coolify_databases_list",
@@ -464,6 +519,295 @@ func (h *Handler) toolCoolifyDatabasesList(caller store.WorkerRec, args json.Raw
 		conn.Databases = databases
 		return nil
 	})
+}
+
+func (h *Handler) toolCoolifyDeployPlanValidate(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		ConnectionID string             `json:"connectionId"`
+		Plan         coolify.DeployPlan `json:"plan"`
+	}
+	if err := coolifyArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if rpcErr := h.coolifyCaller(caller); rpcErr != nil {
+		return nil, rpcErr
+	}
+	rec, rpcErr := h.coolifyConnectionFor(caller, in.ConnectionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	cfg, err := rec.Coolify.Normalize()
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), coolify.Timeout)
+	defer cancel()
+	planCtx, partial, rpcErr := h.coolifyPlanContext(ctx, cfg, rec.Value)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	problems := coolify.ValidatePlan(in.Plan, planCtx)
+	return map[string]any{
+		"ok":       len(coolify.PlanErrors(problems)) == 0,
+		"problems": problems,
+		"context": map[string]any{
+			"servers": planCtx.Servers,
+			"globals": planCtx.Globals,
+		},
+		"partial": partial,
+	}, nil
+}
+
+// coolifyPlanContext reads the topology a deploy plan is validated against.
+// The servers are required: without them no server reference can be checked,
+// so a failure is an error. The other reads are advisory, and a read that is
+// not permitted is named in partial instead of failing the whole screen.
+func (h *Handler) coolifyPlanContext(ctx context.Context, cfg coolify.Config, token string) (coolify.PlanContext, []string, *rpcError) {
+	planCtx := coolify.PlanContext{}
+	servers, err := coolify.ListServers(ctx, h.CoolifyHTTPClient, cfg, token)
+	if err != nil {
+		return planCtx, nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	for _, srv := range servers {
+		entry := coolify.PlanServer{UUID: srv.UUID, Name: srv.Name}
+		if topo, ok := cfg.ServerTopology(srv.UUID); ok {
+			for _, role := range topo.Roles {
+				entry.Roles = append(entry.Roles, role.Name)
+			}
+		}
+		planCtx.Servers = append(planCtx.Servers, entry)
+	}
+	partial := []string{}
+	if envs, verr := coolify.ListTeamEnvs(ctx, h.CoolifyHTTPClient, cfg, token); verr == nil {
+		for _, e := range envs {
+			planCtx.Globals = append(planCtx.Globals, coolify.PlanGlobal{Key: e.Key, Comment: e.Comment})
+		}
+	} else {
+		partial = append(partial, "team shared variables could not be read")
+	}
+	if apps, aerr := coolify.ListApplications(ctx, h.CoolifyHTTPClient, cfg, token); aerr == nil {
+		for _, app := range apps {
+			planCtx.ExistingResources = append(planCtx.ExistingResources, app.Name)
+		}
+	}
+	if dbs, derr := coolify.ListDatabases(ctx, h.CoolifyHTTPClient, cfg, token); derr == nil {
+		for _, db := range dbs {
+			planCtx.ExistingResources = append(planCtx.ExistingResources, db.Name)
+		}
+	}
+	return planCtx, partial, nil
+}
+
+// toolCoolifyDeployCardCreate validates a plan against the live topology and,
+// only when it has no blocking problems, stores it as a reviewable card. It
+// performs no Coolify mutation.
+func (h *Handler) toolCoolifyDeployCardCreate(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		RequestID    string             `json:"requestId"`
+		ConnectionID string             `json:"connectionId"`
+		Plan         coolify.DeployPlan `json:"plan"`
+		Rationale    string             `json:"rationale"`
+	}
+	if err := coolifyArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if rpcErr := h.coolifyCaller(caller); rpcErr != nil {
+		return nil, rpcErr
+	}
+	rec, rpcErr := h.coolifyConnectionFor(caller, in.ConnectionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	cfg, err := rec.Coolify.Normalize()
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), coolify.Timeout)
+	defer cancel()
+	planCtx, partial, rpcErr := h.coolifyPlanContext(ctx, cfg, rec.Value)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	problems := coolify.ValidatePlan(in.Plan, planCtx)
+	if len(coolify.PlanErrors(problems)) != 0 {
+		return map[string]any{"ok": false, "problems": problems, "partial": partial}, nil
+	}
+	planJSON, err := json.Marshal(in.Plan)
+	if err != nil {
+		return nil, &rpcError{Code: codeInternal, Message: "could not encode the plan"}
+	}
+	card, _, err := h.Store.ProposeDeployCard(caller, rec.ID, in.RequestID, in.Plan.Project, in.Plan.ProjectUUID, planJSON, in.Rationale)
+	if err != nil {
+		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
+	}
+	return map[string]any{"ok": true, "card": deployCardView(card), "problems": problems, "partial": partial}, nil
+}
+
+func (h *Handler) toolCoolifyDeployCardGet(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		ID string `json:"id"`
+	}
+	if err := coolifyArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if h.Store == nil {
+		return nil, &rpcError{Code: codeInternal, Message: "deploy card unavailable"}
+	}
+	card, ok := h.Store.DeployCard(in.ID)
+	if !ok || card.Worker != caller.Name {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "deploy card not found"}
+	}
+	return deployCardView(card), nil
+}
+
+func (h *Handler) toolCoolifyDeployCardUpdate(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		ID              string             `json:"id"`
+		ExpectedVersion int                `json:"expectedVersion"`
+		Plan            coolify.DeployPlan `json:"plan"`
+		Rationale       string             `json:"rationale"`
+	}
+	if err := coolifyArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if h.Store == nil {
+		return nil, &rpcError{Code: codeInternal, Message: "deploy card unavailable"}
+	}
+	card, ok := h.Store.DeployCard(in.ID)
+	if !ok || card.Worker != caller.Name {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "deploy card not found"}
+	}
+	// The new plan is screened against the same connection the card was
+	// created on, so an edit cannot slip past the topology check.
+	rec, rpcErr := h.coolifyConnectionFor(caller, card.ConnectionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	cfg, err := rec.Coolify.Normalize()
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), coolify.Timeout)
+	defer cancel()
+	planCtx, partial, rpcErr := h.coolifyPlanContext(ctx, cfg, rec.Value)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	problems := coolify.ValidatePlan(in.Plan, planCtx)
+	if len(coolify.PlanErrors(problems)) != 0 {
+		return map[string]any{"ok": false, "problems": problems, "partial": partial}, nil
+	}
+	planJSON, err := json.Marshal(in.Plan)
+	if err != nil {
+		return nil, &rpcError{Code: codeInternal, Message: "could not encode the plan"}
+	}
+	updated, err := h.Store.UpdateDeployCard(caller, in.ID, in.ExpectedVersion, in.Plan.Project, in.Plan.ProjectUUID, planJSON, in.Rationale)
+	if err != nil {
+		if errors.Is(err, store.ErrDeployCardConflict) {
+			return map[string]any{"ok": false, "conflict": true, "card": deployCardView(card)}, nil
+		}
+		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
+	}
+	return map[string]any{"ok": true, "card": deployCardView(updated), "problems": problems, "partial": partial}, nil
+}
+
+func (h *Handler) toolCoolifyDeployCardRevert(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		ID              string `json:"id"`
+		ExpectedVersion int    `json:"expectedVersion"`
+	}
+	if err := coolifyArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if h.Store == nil {
+		return nil, &rpcError{Code: codeInternal, Message: "deploy card unavailable"}
+	}
+	card, ok := h.Store.DeployCard(in.ID)
+	if !ok || card.Worker != caller.Name {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "deploy card not found"}
+	}
+	reverted, err := h.Store.RevertDeployCard(caller, in.ID, in.ExpectedVersion)
+	if err != nil {
+		if errors.Is(err, store.ErrDeployCardConflict) {
+			return map[string]any{"ok": false, "conflict": true, "card": deployCardView(card)}, nil
+		}
+		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
+	}
+	return map[string]any{"ok": true, "card": deployCardView(reverted)}, nil
+}
+
+// deployCardView is the worker-facing shape of a card. The plan is returned as
+// the worker wrote it; no secret is part of it.
+func deployCardView(rec store.DeployCardRec) map[string]any {
+	var plan any
+	_ = json.Unmarshal(rec.Plan, &plan)
+	return map[string]any{
+		"id": rec.ID, "status": rec.Status, "version": rec.Version,
+		"project": rec.Project, "projectUuid": rec.ProjectUUID,
+		"plan": plan, "rationale": rec.Rationale,
+		"historyVersions": len(rec.History),
+		"createdAt":       rec.CreatedAt, "updatedAt": rec.UpdatedAt,
+	}
+}
+
+// deployPlanSchema is the plan shape shared by the validate and card tools.
+func deployPlanSchema() map[string]any {
+	return map[string]any{
+		"type":     "object",
+		"required": []string{"project", "resources"},
+		"properties": map[string]any{
+			"project":     map[string]any{"type": "string", "description": "Lowercase project slug."},
+			"projectUuid": map[string]any{"type": "string", "description": "Existing Coolify project id, when the plan targets one."},
+			"envVars": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type":     "object",
+					"required": []string{"name"},
+					"properties": map[string]any{
+						"name":        map[string]any{"type": "string"},
+						"description": map[string]any{"type": "string"},
+						"required":    map[string]any{"type": "boolean"},
+						"secret":      map[string]any{"type": "boolean"},
+						"default":     map[string]any{"type": "string"},
+					},
+				},
+			},
+			"resources": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type":     "object",
+					"required": []string{"name", "server", "compose"},
+					"properties": map[string]any{
+						"name":        map[string]any{"type": "string"},
+						"server":      map[string]any{"type": "string", "description": "Server uuid, Coolify name, or Piso role."},
+						"compose":     map[string]any{"type": "string"},
+						"deployOrder": map[string]any{"type": "integer", "description": "Lower groups deploy first; data stores before apps."},
+					},
+				},
+			},
+		},
+		"additionalProperties": false,
+	}
+}
+
+// deployCardSchema is the input schema for a card write. Create names the plan
+// and a requestId; update names the card and the version it last saw.
+func deployCardSchema(connectionProp map[string]any, create bool) map[string]any {
+	props := map[string]any{
+		"plan":      deployPlanSchema(),
+		"rationale": map[string]any{"type": "string"},
+	}
+	required := []string{"plan", "rationale"}
+	if create {
+		props["connectionId"] = connectionProp
+		props["requestId"] = map[string]any{"type": "string"}
+		required = append([]string{"requestId"}, required...)
+	} else {
+		props["id"] = map[string]any{"type": "string"}
+		props["expectedVersion"] = map[string]any{"type": "integer"}
+		required = []string{"id", "expectedVersion", "plan", "rationale"}
+	}
+	return map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false}
 }
 
 func (h *Handler) toolCoolifyDeploymentsList(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"piso/gateway/internal/coolify"
+	"piso/gateway/internal/store"
 )
 
 func saveCoolifyWithWorkers(t *testing.T, s *Server, workers []string) coolifyConnection {
@@ -27,6 +28,35 @@ func saveCoolifyWithWorkers(t *testing.T, s *Server, workers []string) coolifyCo
 		t.Fatal(err)
 	}
 	return connection
+}
+
+func TestCoolifyDeployCardsAreListedForReview(t *testing.T) {
+	s := testServer(t)
+	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
+	plan, err := json.Marshal(map[string]any{
+		"project":   "acme-shop",
+		"resources": []map[string]any{{"name": "api", "server": "s1", "compose": "services:\n"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	card, _, err := s.Store.ProposeDeployCard(
+		store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}, connection.ID, "req-1", "acme-shop", "", plan, "first deploy")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	list := doJSON(t, s.ControlHandler(), "GET", "/api/v1/coolify-deploy-cards", nil)
+	if list.Code != 200 || !strings.Contains(list.Body.String(), card.ID) || !strings.Contains(list.Body.String(), "acme-shop") {
+		t.Fatalf("list: %d %s", list.Code, list.Body.String())
+	}
+	one := doJSON(t, s.ControlHandler(), "GET", "/api/v1/coolify-deploy-cards/"+card.ID, nil)
+	if one.Code != 200 || !strings.Contains(one.Body.String(), card.ID) {
+		t.Fatalf("get: %d %s", one.Code, one.Body.String())
+	}
+	if missing := doJSON(t, s.ControlHandler(), "GET", "/api/v1/coolify-deploy-cards/nope", nil); missing.Code != 404 {
+		t.Fatalf("unknown card: %d %s", missing.Code, missing.Body.String())
+	}
 }
 
 func TestCoolifyConnectionSaveAndList(t *testing.T) {

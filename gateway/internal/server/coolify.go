@@ -378,6 +378,25 @@ func (s *Server) registerCoolify(mux *http.ServeMux) {
 		writeJSON(w, 200, map[string]any{"variable": env, "updated": updated, "replicated": changed})
 	})
 
+	// Deploy cards. A worker authors a reviewable plan; the dashboard lists
+	// them. Execution is a later slice, so the routes here are read-only: there
+	// is no approve route that would pretend a plan had been deployed.
+	mux.HandleFunc("GET /api/v1/coolify-deploy-cards", func(w http.ResponseWriter, r *http.Request) {
+		out := []coolifyDeployCard{}
+		for _, rec := range s.Store.DeployCards() {
+			out = append(out, coolifyDeployCardView(rec))
+		}
+		writeJSON(w, 200, out)
+	})
+	mux.HandleFunc("GET /api/v1/coolify-deploy-cards/{id}", func(w http.ResponseWriter, r *http.Request) {
+		rec, ok := s.Store.DeployCard(r.PathValue("id"))
+		if !ok {
+			writeJSON(w, 404, map[string]string{"error": "deploy card not found"})
+			return
+		}
+		writeJSON(w, 200, coolifyDeployCardView(rec))
+	})
+
 	// Deployment proposals. These are the human control plane only: a worker
 	// can propose and read its own request, never approve or execute one.
 	mux.HandleFunc("GET /api/v1/coolify/deployments", func(w http.ResponseWriter, r *http.Request) {
@@ -473,6 +492,36 @@ type coolifyDeployment struct {
 	UpdatedAt        time.Time      `json:"updatedAt"`
 	StartedAt        time.Time      `json:"startedAt,omitempty"`
 	Target           map[string]any `json:"target,omitempty"`
+}
+
+// coolifyDeployCard is the dashboard shape of a deploy card. The plan carries
+// no secret value: a variable is declared by name, and the human enters its
+// value when the card is executed.
+type coolifyDeployCard struct {
+	ID              string         `json:"id"`
+	Worker          string         `json:"worker"`
+	Slug            string         `json:"slug"`
+	ConnectionID    string         `json:"connectionId"`
+	Project         string         `json:"project"`
+	ProjectUUID     string         `json:"projectUuid,omitempty"`
+	Plan            map[string]any `json:"plan"`
+	Rationale       string         `json:"rationale"`
+	Version         int            `json:"version"`
+	Status          string         `json:"status"`
+	HistoryVersions int            `json:"historyVersions"`
+	CreatedAt       time.Time      `json:"createdAt"`
+	UpdatedAt       time.Time      `json:"updatedAt"`
+}
+
+func coolifyDeployCardView(rec store.DeployCardRec) coolifyDeployCard {
+	var plan map[string]any
+	_ = json.Unmarshal(rec.Plan, &plan)
+	return coolifyDeployCard{
+		ID: rec.ID, Worker: rec.Worker, Slug: rec.Slug, ConnectionID: rec.ConnectionID,
+		Project: rec.Project, ProjectUUID: rec.ProjectUUID, Plan: plan, Rationale: rec.Rationale,
+		Version: rec.Version, Status: rec.Status, HistoryVersions: len(rec.History),
+		CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt,
+	}
 }
 
 func (s *Server) handleSaveCoolify(w http.ResponseWriter, r *http.Request) {
