@@ -70,10 +70,10 @@ func TestCoolifyTopologySurvivesAStalePull(t *testing.T) {
 	}
 }
 
-// A recipient change (a new gateway enrolling reissues wraps) bumps the
-// content_version without changing the sealed bundle. An unpublished topology
-// edit must still survive that pull: the versions differ, so the same-version
-// check above cannot see it.
+// A version bump with unchanged sealed bytes: revocation and revival are
+// status changes, so they move content_version even though the bundle is
+// byte-identical. An unpublished topology edit must survive that pull: the
+// versions differ, so the same-version check above cannot see it.
 func TestCoolifyTopologySurvivesARecipientBump(t *testing.T) {
 	st := testStore(t)
 	id, err := tc.Generate("https://s", "gw")
