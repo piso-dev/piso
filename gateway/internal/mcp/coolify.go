@@ -31,7 +31,7 @@ func (h *Handler) registerCoolify() {
 	})
 	h.Register(Tool{
 		Name:        "coolify_servers_list",
-		Description: "List the Coolify servers reachable with the connections assigned to this worker. Returns uuid, name, address, port, proxy type, and unreachable count. No API token is returned. Read-only.",
+		Description: "List the Coolify servers reachable with the connections assigned to this worker. Each server carries its Piso topology: roles (each with the operator's explanation) and ipEnv, the name of the team shared variable that holds its internal IP. No API token is returned. Read-only.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
 		Call:        h.toolCoolifyServersList,
 	})
@@ -328,9 +328,18 @@ type CoolifyConnection struct {
 	ConnectionID string                `json:"connectionId"`
 	Name         string                `json:"name"`
 	Applications []coolify.Application `json:"applications,omitempty"`
-	Servers      []coolify.Server      `json:"servers,omitempty"`
+	Servers      []CoolifyServer       `json:"servers,omitempty"`
 	Databases    []coolify.Database    `json:"databases,omitempty"`
 	Deployments  []coolify.Deployment  `json:"deployments,omitempty"`
+}
+
+// CoolifyServer is one Coolify server plus the Piso topology Coolify does not
+// model: the roles it plays and the name of the team shared variable that
+// carries its internal IP. The variable's value lives at Coolify, never here.
+type CoolifyServer struct {
+	coolify.Server
+	Roles []coolify.RoleConfig `json:"roles,omitempty"`
+	IPEnv string               `json:"ipEnv,omitempty"`
 }
 
 type CoolifyError struct {
@@ -433,7 +442,15 @@ func (h *Handler) toolCoolifyServersList(caller store.WorkerRec, args json.RawMe
 		if err != nil {
 			return err
 		}
-		conn.Servers = servers
+		out := make([]CoolifyServer, 0, len(servers))
+		for _, srv := range servers {
+			view := CoolifyServer{Server: srv}
+			if topo, ok := cfg.ServerTopology(srv.UUID); ok {
+				view.Roles, view.IPEnv = topo.Roles, topo.IPEnv
+			}
+			out = append(out, view)
+		}
+		conn.Servers = out
 		return nil
 	})
 }

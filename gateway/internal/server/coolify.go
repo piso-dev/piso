@@ -2,13 +2,17 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
 
 	"piso/gateway/internal/coolify"
 	"piso/gateway/internal/store"
+	"piso/gateway/internal/technocore"
 )
 
 // A Coolify connection is the same shape as a Git connection: a secret whose
@@ -28,6 +32,38 @@ type coolifyConnection struct {
 
 func coolifyView(rec store.SecretRec) coolifyConnection {
 	return coolifyConnection{rec.ID, rec.Name, *rec.Coolify, rec.Workers}
+}
+
+// coolifyConnection resolves a visible Coolify connection by id.
+func (s *Server) coolifyConnection(id string) (store.SecretRec, bool) {
+	rec, ok := s.Store.SecretByID(id)
+	if !ok || rec.Kind != coolify.Kind || rec.Coolify == nil || rec.Revoked || !s.Store.SecretVisibleOnGateway(rec) {
+		return store.SecretRec{}, false
+	}
+	return rec, true
+}
+
+// ipValueRev tags the team-variable value a server references so a value-only
+// change is still a versioned change. The value lives at Coolify; the tag is a
+// digest of it, which is enough to tell one value from another and reveals
+// nothing a peer could not read from Coolify itself.
+func ipValueRev(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:8])
+}
+
+// coolifyServerView is one server plus its Piso topology, for the dashboard's
+// topology editor. IPValue is the current value of the team shared variable,
+// read back for display; it is never stored in Piso.
+type coolifyServerView struct {
+	UUID        string               `json:"uuid"`
+	Name        string               `json:"name"`
+	IP          string               `json:"ip,omitempty"`
+	Port        int                  `json:"port,omitempty"`
+	Roles       []coolify.RoleConfig `json:"roles,omitempty"`
+	IPEnv       string               `json:"ipEnv,omitempty"`
+	IPValue     string               `json:"ipValue,omitempty"`
+	IPEnvExists bool                 `json:"ipEnvExists,omitempty"`
 }
 
 func (s *Server) registerCoolify(mux *http.ServeMux) {
@@ -113,6 +149,233 @@ func (s *Server) registerCoolify(mux *http.ServeMux) {
 			return
 		}
 		w.WriteHeader(204)
+	})
+
+	// Topology. Roles and the internal-IP variable name are Piso metadata that
+	// Coolify does not model. They ride the connection bundle, so every enrolled
+	// gateway sees the same topology. The team shared variable itself lives at
+	// Coolify; only its name is recorded here.
+	mux.HandleFunc("GET /api/v1/coolify/{id}/servers", func(w http.ResponseWriter, r *http.Request) {
+		rec, ok := s.coolifyConnection(r.PathValue("id"))
+		if !ok {
+			writeJSON(w, 404, map[string]string{"error": "Coolify connection not found"})
+			return
+		}
+		cfg, err := rec.Coolify.Normalize()
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), coolify.Timeout)
+		defer cancel()
+		servers, err := coolify.ListServers(ctx, s.httpClient(), cfg, rec.Value)
+		if err != nil {
+			writeJSON(w, 502, map[string]string{"error": err.Error()})
+			return
+		}
+		// The team shared variables are the source of truth for a server's
+		// internal IP. Piso stores only the reference (the variable name) on the
+		// server; the value is fetched here and returned alongside the list, so
+		// the dashboard can show each server's current value. A token that may
+		// not list them must not hide the server list, so a failure leaves the
+		// values blank.
+		envs := []coolify.TeamEnv{}
+		if listed, verr := coolify.ListTeamEnvs(ctx, s.httpClient(), cfg, rec.Value); verr == nil {
+			envs = listed
+		}
+		values := map[string]string{}
+		for _, e := range envs {
+			values[e.Key] = e.Value
+		}
+		out := make([]coolifyServerView, 0, len(servers))
+		for _, srv := range servers {
+			view := coolifyServerView{UUID: srv.UUID, Name: srv.Name, IP: srv.IP, Port: srv.Port}
+			if topo, ok := cfg.ServerTopology(srv.UUID); ok {
+				view.Roles, view.IPEnv = topo.Roles, topo.IPEnv
+			}
+			if view.IPEnv != "" {
+				if value, ok := values[view.IPEnv]; ok {
+					view.IPValue, view.IPEnvExists = value, true
+				}
+			}
+			out = append(out, view)
+		}
+		writeJSON(w, 200, map[string]any{"servers": out, "ipVariables": envs})
+	})
+	mux.HandleFunc("PUT /api/v1/coolify/{id}/servers", func(w http.ResponseWriter, r *http.Request) {
+		rec, ok := s.coolifyConnection(r.PathValue("id"))
+		if !ok {
+			writeJSON(w, 404, map[string]string{"error": "Coolify connection not found"})
+			return
+		}
+		var in struct {
+			Servers []coolify.ServerConfig `json:"servers"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&in) != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid server topology"})
+			return
+		}
+		// A role with no name is a mistake, not an empty role.
+		for _, srv := range in.Servers {
+			for _, role := range srv.Roles {
+				if strings.TrimSpace(role.Name) == "" {
+					writeJSON(w, 400, map[string]string{"error": "a role needs a name"})
+					return
+				}
+			}
+		}
+		cfg := *rec.Coolify
+		stored := rec.Coolify
+		cfg.Servers = in.Servers
+		// The editor sends the reference and the roles, never the value tag:
+		// the tag describes a value held at Coolify, so the editor has nothing
+		// to send. Preserve the stored tag when the reference it belongs to is
+		// unchanged, so saving a role does not discard the fact that the value
+		// was set. POST /team-envs is the writer that records the tag itself.
+		for i, srv := range cfg.Servers {
+			if prev, ok := stored.ServerTopology(srv.UUID); ok && prev.IPEnv == strings.TrimSpace(srv.IPEnv) {
+				cfg.Servers[i].IPValueRev = prev.IPValueRev
+			}
+		}
+		normalized, err := cfg.Normalize()
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		next := rec
+		next.Coolify = &normalized
+		// No HTTP happens in this handler, so the window for a concurrent write
+		// is the gap between reading the row and writing it back. It is narrow
+		// but real: a reconcile pull can land a token rotation there, and an
+		// unconditional write would resurrect the bundle that was read. The
+		// accessor returns a deep copy, so the comparison here is against a
+		// pristine snapshot rather than a slice this handler already edited.
+		if err := s.Store.ReplaceSecretIfUnchanged(rec, next); err != nil {
+			status := 500
+			if errors.Is(err, store.ErrSecretConflict) {
+				status = 409
+			}
+			writeJSON(w, status, map[string]string{"error": "could not save the server topology"})
+			return
+		}
+		// A topology edit lives inside the sealed bundle, so the reconcile pass
+		// is what gets it to the coordinator. Waiting for the timer left a long
+		// window in which the next pull replaced the edit with the old bundle.
+		technocore.Nudge()
+		writeJSON(w, 200, map[string]any{"servers": normalized.Servers})
+	})
+
+	// Team shared variables. The value is written at Coolify and never stored
+	// in Piso; a worker learns the variable by name from the topology, not from
+	// here. The upsert is list-then-patch-or-post because the update endpoint is
+	// keyed by integer id, not by name.
+	mux.HandleFunc("GET /api/v1/coolify/{id}/team-envs", func(w http.ResponseWriter, r *http.Request) {
+		rec, ok := s.coolifyConnection(r.PathValue("id"))
+		if !ok {
+			writeJSON(w, 404, map[string]string{"error": "Coolify connection not found"})
+			return
+		}
+		cfg, err := rec.Coolify.Normalize()
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), coolify.Timeout)
+		defer cancel()
+		envs, err := coolify.ListTeamEnvs(ctx, s.httpClient(), cfg, rec.Value)
+		if err != nil {
+			writeJSON(w, 502, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"variables": envs})
+	})
+	mux.HandleFunc("POST /api/v1/coolify/{id}/team-envs", func(w http.ResponseWriter, r *http.Request) {
+		rec, ok := s.coolifyConnection(r.PathValue("id"))
+		if !ok {
+			writeJSON(w, 404, map[string]string{"error": "Coolify connection not found"})
+			return
+		}
+		var in struct {
+			UUID  string `json:"uuid"`
+			Key   string `json:"key"`
+			Value string `json:"value"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&in) != nil || strings.TrimSpace(in.Key) == "" || strings.TrimSpace(in.UUID) == "" {
+			writeJSON(w, 400, map[string]string{"error": "a server, variable name, and value are required"})
+			return
+		}
+		cfg, err := rec.Coolify.Normalize()
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), coolify.Timeout)
+		defer cancel()
+		env, updated, err := coolify.UpsertTeamEnv(ctx, s.httpClient(), cfg, rec.Value, in.Key, coolify.TeamEnv{Value: in.Value})
+		if err != nil {
+			writeJSON(w, 502, map[string]string{"error": err.Error()})
+			return
+		}
+		// This endpoint owns both halves of the reference for the named server:
+		// the variable name it points at and the tag of the value in it. Writing
+		// them in one row write is what makes the change reachable. It was
+		// previously two steps -- this call, then PUT /servers from the dashboard
+		// -- and neither wrote the tag for a server that had no stored topology
+		// yet: this loop only tagged servers that already referenced the key, and
+		// the PUT only preserved a tag that already existed. So a fresh Set on an
+		// unconfigured server recorded nothing, published nothing, and every peer
+		// kept the old value forever.
+		rev := ipValueRev(in.Value)
+		key := strings.TrimSpace(in.Key)
+		uuid := strings.TrimSpace(in.UUID)
+		// Build the new row from a deep copy of the config. A shallow copy of
+		// the Config struct shares the Servers backing array with rec, so
+		// editing an entry would also edit the snapshot that
+		// ReplaceSecretIfUnchanged compares against, and the conflict check
+		// would reject the write. Copy the slice and each entry's roles first.
+		next := rec
+		nextCfg := *rec.Coolify
+		nextCfg.Servers = make([]coolify.ServerConfig, len(rec.Coolify.Servers))
+		for i, srv := range rec.Coolify.Servers {
+			entry := srv
+			entry.Roles = append([]coolify.RoleConfig(nil), srv.Roles...)
+			nextCfg.Servers[i] = entry
+		}
+		next.Coolify = &nextCfg
+		idx := -1
+		for i := range next.Coolify.Servers {
+			if next.Coolify.Servers[i].UUID == uuid {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			// The server list comes from Coolify, so a server can be visible in
+			// the dashboard while the stored topology has no entry for it yet.
+			next.Coolify.Servers = append(next.Coolify.Servers, coolify.ServerConfig{UUID: uuid})
+			idx = len(next.Coolify.Servers) - 1
+		}
+		changed := next.Coolify.Servers[idx].IPEnv != key || next.Coolify.Servers[idx].IPValueRev != rev
+		next.Coolify.Servers[idx].IPEnv = key
+		next.Coolify.Servers[idx].IPValueRev = rev
+		normalized, err := next.Coolify.Normalize()
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		next.Coolify = &normalized
+		if changed {
+			if err := s.Store.ReplaceSecretIfUnchanged(rec, next); err != nil {
+				writeJSON(w, 502, map[string]string{"error": "the variable was written at Coolify but its change could not be recorded locally"})
+				return
+			}
+			technocore.Nudge()
+		}
+		writeJSON(w, 200, map[string]any{"variable": env, "updated": updated, "replicated": changed})
 	})
 
 	// Deployment proposals. These are the human control plane only: a worker
@@ -253,6 +516,13 @@ func (s *Server) handleSaveCoolify(w http.ResponseWriter, r *http.Request) {
 		rec.ID = "sec_" + randID()
 		rec.CreatedAt = time.Now().UTC()
 	}
+	// The connection wizard edits the token, URL and hints. The topology has
+	// its own section and must survive a token rotation, so an edit that omits
+	// it keeps what is stored. A new connection inherits the vocabulary so the
+	// set stays single across the tab.
+	if editing && rec.Coolify != nil && len(config.Servers) == 0 {
+		config.Servers = rec.Coolify.Servers
+	}
 	if in.Token != "" {
 		rec.Value = in.Token
 	}
@@ -279,6 +549,7 @@ func (s *Server) handleSaveCoolify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]string{"error": "could not save Coolify connection"})
 		return
 	}
+	technocore.Nudge()
 	status := 201
 	if editing {
 		status = 200

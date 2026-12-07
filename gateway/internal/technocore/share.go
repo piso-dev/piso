@@ -429,12 +429,16 @@ func publishAllSecrets(st *store.Store, dataDir string) error {
 		out, wrapped, err := shareWith(id, gateways, in, method, url)
 		if err != nil {
 			log.Printf("technocore: publish %s: %v", rec.Placeholder, err)
+			// Keep the edit pending so a later pass retries it, and remember that
+			// it has now failed, so a permanent loss is visible instead of silent.
+			st.MarkPublishFailed(rec.ID, err.Error())
 			if first == nil {
 				first = err
 			}
 			continue
 		}
 		stampAfterShare(st, in, out, wrapped)
+		st.ClearPublishFailed(rec.ID)
 		log.Printf("technocore: published %s as %s", rec.Placeholder, resourceIDOf(out))
 	}
 	return first

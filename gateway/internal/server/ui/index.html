@@ -2714,6 +2714,25 @@
       .git-record { padding: 28px 24px; display: grid; gap: 24px; }
       .git-record-head { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 16px; }
       .git-record-head h3 { font-size: 21px; line-height: 1.3; overflow-wrap: anywhere; }
+      .git-section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 24px 0 6px; }
+      .git-section-title { margin: 0; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; opacity: .7; }
+      .server-list { display: flex; flex-direction: column; gap: 18px; margin-top: 12px; }
+      .server-block { padding: 18px 20px; border: 1px solid var(--line, #d9dce1); border-radius: 10px; }
+      .server-name { margin: 0 0 14px; font-size: 16px; }
+      .topo-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin: 0 0 14px; }
+      .topo-row:last-child { margin-bottom: 0; }
+      .topo-field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
+      .topo-field input { min-width: 190px; padding: 7px 9px; }
+      .role-head { margin: 20px 0 10px; }
+      .role-title { margin: 0 0 3px; font-size: 14px; }
+      .role-subtitle { margin: 0; font-size: 12px; opacity: .7; }
+      .role-list { display: flex; flex-direction: column; gap: 10px; margin: 4px 0 16px; }
+      .role-line { display: flex; align-items: baseline; gap: 12px; }
+      .role-name { font-weight: 600; min-width: 120px; }
+      .role-desc { flex: 1; opacity: .85; }
+      .role-remove { margin-left: auto; }
+      .topo-status { margin: 8px 0 0; }
+      .topo-note { margin: 8px 0 0; font-size: 12px; opacity: .8; }
       .git-record-meta { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1.5fr); gap: 20px 32px; margin: 0; }
       .git-record-meta > div { min-width: 0; }
       .git-record-meta dt { color: var(--muted); font-size: 13px; margin-bottom: 8px; }
@@ -6385,6 +6404,10 @@ function gitBindInputs() {
       ];
       let coolifyDraft = null;
       const coolifyProbes = new Map();
+      // Topology working state: the live server list plus the roles being
+      // edited, and the team-variable form. Neither is persisted here; roles
+      // save to the connection bundle, the IP value to Coolify.
+      const coolifyTopology = new Map();
       const coolifyStepTitles = ['Token', 'Instance', 'Capability hints'];
       function coolifyStart(id = '') {
         const connection = list('coolify').find(x => x.id === id);
@@ -6550,6 +6573,152 @@ function gitBindInputs() {
         }).join('');
         mountDialog('Capability hints', `<p class="git-capabilities-context">${esc(c.name)}<br><code>${esc(c.config?.baseURL || '')}</code></p><p>Operator-provided guidance; not verified or enforced by Piso. Coolify authorizes every operation. Unknown means no guidance was provided.</p><dl class="git-capabilities-list">${hints}</dl><div class="actions dialog-actions">${button('Done', 'close')}</div>`);
       }
+      // The server list is the write half of the tab. Roles (each with the
+      // operator's explanation) and the internal-IP variable name are Piso
+      // metadata that sync with the connection bundle; the variable's value is
+      // written at Coolify and never stored in Piso.
+      function coolifyEnsureServers(id) {
+        if (coolifyTopology.has(id)) return;
+        coolifyTopology.set(id, {loading: true, servers: [], error: ''});
+        coolifyFetchServers(id);
+      }
+      async function coolifyFetchServers(id) {
+        try {
+          const out = await api('coolify/' + enc(id) + '/servers');
+          coolifyTopology.set(id, {servers: (out.servers || []).map(s => ({uuid: s.uuid, name: s.name, ipEnv: s.ipEnv || '', ipValue: s.ipValue || '', ipEnvExists: !!s.ipEnvExists, roles: s.roles || []})), ipVariables: out.ipVariables || [], error: ''});
+        } catch (error) {
+          coolifyTopology.set(id, {servers: [], error: error.message});
+        }
+        renderContent();
+      }
+      function coolifyLoadServers(id) {
+        coolifyTopology.delete(id);
+        coolifyEnsureServers(id);
+      }
+      function coolifyServersPanel(c) {
+        const t = coolifyTopology.get(c.id);
+        if (!t || t.loading) return '<p class="topo-status" role="status">Loading servers…</p>';
+        if (t.error) return `<p class="git-probe-error" role="alert">${esc(t.error)}</p><div class="actions">${button('Retry', 'coolify-load-servers', c.id, 'quiet')}</div>`;
+        if (!t.servers.length) return '<p class="muted">No servers were returned for this connection.</p>';
+        const options = (t.ipVariables || []).map(v => `<option value="${esc(v.key)}"></option>`).join('');
+        return `<datalist id="coolify-ipvars-${esc(c.id)}">${options}</datalist><div class="server-list">${t.servers.map(s => coolifyServerBlock(c, s)).join('')}</div>`;
+      }
+      function coolifyServerBlock(c, s) {
+        const roles = (s.roles || []).map(r => `<div class="role-line">
+            <span class="role-name">${esc(r.name)}</span>
+            <span class="role-desc">${esc(r.description || '')}</span>
+            <button type="button" class="quiet role-remove" data-action="coolify-remove-role" data-id="${esc(c.id)}" data-server="${esc(s.uuid)}" data-role="${esc(r.name)}" aria-label="Remove role ${esc(r.name)}">Remove</button>
+          </div>`).join('');
+        return `<div class="server-block" data-server="${esc(s.uuid)}">
+          <h5 class="server-name">${esc(s.name || s.uuid)}</h5>
+          <div class="topo-row">
+            <label class="topo-field">IP variable<input data-coolify-topo data-id="${esc(c.id)}" data-server="${esc(s.uuid)}" data-field="ipEnv" value="${esc(s.ipEnv || '')}" list="coolify-ipvars-${esc(c.id)}" placeholder="SERVER_2_IP" autocomplete="off"></label>
+            <label class="topo-field">Value<input data-coolify-topo data-id="${esc(c.id)}" data-server="${esc(s.uuid)}" data-field="ipValue" value="${esc(s.ipValue || '')}" placeholder="10.0.0.2" autocomplete="off" title="Written at Coolify only. Piso records that the value changed so every gateway sees the new revision; it never stores the value."></label>
+            <button type="button" data-action="coolify-set-ip" data-id="${esc(c.id)}" data-server="${esc(s.uuid)}">Set</button>
+          </div>
+          ${s.ipEnv && !s.ipEnvExists ? `<p class="topo-note muted">No team variable named <code>${esc(s.ipEnv)}</code> at Coolify yet.</p>` : ''}
+          ${s.ipSet ? `<p class="topo-status" role="status">${s.ipUpdated ? 'Updated' : 'Created'} <code>${esc(s.ipEnv)}</code> at Coolify. Other gateways record the change and resources pick it up after a redeploy or restart.</p>` : ''}
+          ${s.ipError ? `<p class="git-probe-error" role="alert">${esc(s.ipError)}</p>` : ''}
+          <div class="role-head">
+            <h6 class="role-title">Roles</h6>
+            <p class="role-subtitle">What this server is for. A worker plans the deployment around these.</p>
+          </div>
+          <div class="role-list">${roles || '<p class="muted">No roles yet.</p>'}</div>
+          <div class="topo-row role-add">
+            <label class="topo-field">Role<input data-coolify-topo data-id="${esc(c.id)}" data-server="${esc(s.uuid)}" data-field="draftName" value="${esc(s.draftName || '')}" placeholder="database" autocomplete="off"></label>
+            <label class="topo-field">Description<input data-coolify-topo data-id="${esc(c.id)}" data-server="${esc(s.uuid)}" data-field="draftDescription" value="${esc(s.draftDescription || '')}" placeholder="Primary Postgres; holds application data" autocomplete="off"></label>
+            <button type="button" data-action="coolify-add-role" data-id="${esc(c.id)}" data-server="${esc(s.uuid)}">Add</button>
+          </div>
+          ${s.roleError ? `<p class="git-probe-error" role="alert">${esc(s.roleError)}</p>` : ''}
+        </div>`;
+      }
+      async function coolifySaveTopology(id) {
+        const t = coolifyTopology.get(id);
+        if (!t) return;
+        await api('coolify/' + enc(id) + '/servers', 'PUT', {servers: (t.servers || []).map(s => ({uuid: s.uuid, ipEnv: (s.ipEnv || '').trim(), roles: (s.roles || []).map(r => ({name: r.name, description: r.description || ''}))}))});
+        await changed(['coolify']);
+      }
+      // The action reads the row's live inputs, not just the mirrored state: a
+      // value typed since the last render is the one the operator means. The
+      // fields are cleared through both the DOM and the state so a repaint
+      // cannot restore what was just submitted.
+      function coolifyRowValue(source, field, fallback) {
+        const el = source?.closest('.server-block')?.querySelector(`[data-field="${field}"]`);
+        return el ? el.value : (fallback || '');
+      }
+      async function coolifySetIP(id, serverUuid, source) {
+        const t = coolifyTopology.get(id);
+        const s = t?.servers.find(x => x.uuid === serverUuid);
+        if (!s) return;
+        const key = coolifyRowValue(source, 'ipEnv', s.ipEnv).trim();
+        const value = coolifyRowValue(source, 'ipValue', s.ipValue);
+        s.ipEnv = key; s.ipValue = value;
+        s.ipError = ''; s.ipSet = false;
+        if (!key) { s.ipError = 'Enter an IP variable name.'; renderContent(); return; }
+        try {
+          // One writer for the row. The handler records the variable name and the
+          // tag of its value together, so nothing here has to save the topology
+          // afterwards: that second write was a competing writer that dropped the
+          // tag whenever the server had no stored topology yet.
+          const out = await api('coolify/' + enc(id) + '/team-envs', 'POST', {uuid: serverUuid, key, value});
+          s.ipSet = true; s.ipUpdated = !!(out && out.updated);
+          await changed(['coolify']);
+        } catch (error) { s.ipError = error.message; }
+        renderContent();
+      }
+      async function coolifyAddRole(id, serverUuid, source) {
+        const t = coolifyTopology.get(id);
+        const s = t?.servers.find(x => x.uuid === serverUuid);
+        if (!s) return;
+        const name = coolifyRowValue(source, 'draftName', s.draftName).trim();
+        const description = coolifyRowValue(source, 'draftDescription', s.draftDescription).trim();
+        s.roleError = '';
+        if (!name) { s.roleError = 'Enter a role name.'; renderContent(); return; }
+        if ((s.roles || []).some(r => r.name === name)) { s.roleError = `"${name}" is already on this server.`; renderContent(); return; }
+        s.roles = s.roles || [];
+        s.roles.push({name, description});
+        // Clear before the repaint so the add row is ready for the next role.
+        source?.closest('.server-block')?.querySelectorAll('[data-field="draftName"], [data-field="draftDescription"]').forEach(el => { el.value = ''; });
+        s.draftName = ''; s.draftDescription = '';
+        try { await coolifySaveTopology(id); } catch (error) { s.roleError = error.message; }
+        renderContent();
+      }
+      async function coolifyRemoveRole(id, serverUuid, roleName) {
+        const t = coolifyTopology.get(id);
+        const s = t?.servers.find(x => x.uuid === serverUuid);
+        if (!s) return;
+        s.roles = (s.roles || []).filter(r => r.name !== roleName);
+        s.roleError = '';
+        try { await coolifySaveTopology(id); } catch (error) { s.roleError = error.message; }
+        renderContent();
+      }
+      function coolifyBindTopology() {
+        const box = $('#content');
+        if (!box || box.dataset.coolifyBound) return;
+        box.dataset.coolifyBound = '1';
+        box.addEventListener('input', e => {
+          const el = e.target.closest('[data-coolify-topo]');
+          if (!el) return;
+          const t = coolifyTopology.get(el.dataset.id);
+          const s = t?.servers.find(x => x.uuid === el.dataset.server);
+          if (!s) return;
+          s[el.dataset.field] = el.value;
+          if (el.dataset.field === 'ipEnv' || el.dataset.field === 'ipValue') { s.ipSet = false; s.ipError = ''; }
+          if (el.dataset.field === 'ipEnv') {
+            // The team variable is the source of truth: picking a known name
+            // fills the value from what Coolify currently holds.
+            const match = (t.ipVariables || []).find(v => v.key === el.value.trim());
+            const valueEl = el.closest('.server-block')?.querySelector('[data-field="ipValue"]');
+            if (match) {
+              s.ipValue = match.value || '';
+              s.ipEnvExists = true;
+              if (valueEl) valueEl.value = s.ipValue;
+            } else {
+              s.ipEnvExists = false;
+            }
+          }
+        });
+      }
       function renderCoolify(intro) {
         // Refreshes must not discard an unsaved token or hint.
         if (coolifyDraft && $('#coolify-wizard')) return;
@@ -6573,10 +6742,14 @@ function gitBindInputs() {
           ${p.error ? `<p class="git-probe-error" role="alert">${esc(p.error)}</p><p class="muted">Check the token and instance URL, then test again.</p>` : ''}
           ${p.ok ? `<p>${p.applications === 1 ? '1 application' : `${p.applications} applications`} listed. The token can read the instance; deploying is not verified.</p>` : ''}
         </div>` : ''}
+        <div class="git-section-head"><h4 class="git-section-title">Servers</h4>${button('Reload', 'coolify-load-servers', c.id, 'quiet')}</div>
+        ${coolifyServersPanel(c)}
       </section>`;
         }).join('');
+        rows.forEach(c => coolifyEnsureServers(c.id));
         replaceContent(intro + (coolifyDraft ? coolifyWizard() : connections || empty('Add a Coolify connection', 'Supply an instance URL and API token. The token stays in the gateway and never reaches a worker.')));
         if (coolifyDraft) coolifyBindInputs();
+        coolifyBindTopology();
       }
       function coolifyRedraw() {
         $('#coolify-wizard')?.remove(); renderContent();
@@ -7598,7 +7771,11 @@ function gitBindInputs() {
             if (sub === "secrets") {
               title = worker ? r.envKey : r.name;
               description = worker ? r.name : r.envKey;
-              status = r.scopeUnresolved ? badge("Legacy scope needs confirmation", "warn") : badge(worker ? (globalSecret(r) ? "All current and future workers" : "This worker") : "Vault");
+              status = r.scopeUnresolved
+                ? badge("Legacy scope needs confirmation", "warn")
+                : r.publishError
+                  ? badge("Last change did not reach the coordinator", "warn")
+                  : badge(worker ? (globalSecret(r) ? "All current and future workers" : "This worker") : "Vault");
               body = facts([
                 ["ID", r.id],
                 ["Environment key", r.envKey],
@@ -7610,6 +7787,7 @@ function gitBindInputs() {
                     : "No host rules listed",
                 ],
                 ["Granted to", r.scopeUnresolved ? "Blocked until scope is confirmed" : r.gatewayOnly ? "Gateway only" : globalSecret(r) ? "All current and future workers" : r.workers],
+                ...(r.publishError ? [["Not published", `${r.publishError} (${r.publishFailures} attempt${r.publishFailures === 1 ? "" : "s"})`]] : []),
               ]);
               actions =
                 button("Edit credential", "secret-edit", r.id, "small") +
@@ -9749,6 +9927,10 @@ function gitBindInputs() {
         if (name === "coolify-check") return coolifyCheckInstance();
         if (name === "coolify-probe") return coolifyProbe(id);
         if (name === "coolify-remove") return coolifyRemove(id);
+        if (name === "coolify-load-servers") return coolifyLoadServers(id);
+        if (name === "coolify-set-ip") return coolifySetIP(id, source?.dataset?.server, source);
+        if (name === "coolify-add-role") return coolifyAddRole(id, source?.dataset?.server, source);
+        if (name === "coolify-remove-role") return coolifyRemoveRole(id, source?.dataset?.server, source?.dataset?.role);
         if (name === "namecheap-capabilities") return namecheapShowCapabilities(id);
         if (name === "namecheap-add" || name === "namecheap-edit") { $('#namecheap-wizard')?.remove(); return namecheapStart(id); }
         if (name === "namecheap-goto") return namecheapGo(id);

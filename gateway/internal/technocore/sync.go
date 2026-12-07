@@ -42,6 +42,7 @@ type envelope struct {
 func Run(st *store.Store, dataDir string) {
 	path := tc.Path(dataDir)
 	rec := newReconciler(st, dataDir)
+	SetNudgeHook(rec.Nudge)
 	go rec.loop()
 	backoff := time.Second
 	for {
@@ -487,7 +488,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 			hosts = []string{bundle.Config.AllowedHost()}
 		}
 	}
-	local, found := matchLocalSecret(st, obj.ResourceID, secretID, placeholder, plain)
+	local, found := matchLocalSecret(st, obj.ResourceID, secretID, placeholder, plain, kind)
 	if found {
 		// A rename the coordinator has not accepted yet is the metadata twin of
 		// an unpublished plaintext edit: at the same content_version the
@@ -520,13 +521,13 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 			return appliedEnvelope{RowID: local.ID, Kind: kind}, nil
 		}
 		// Adding a gateway (or updating public metadata) bumps the envelope
-		// version without changing the sealed Git bundle. If this gateway has
-		// a pending token/config edit, advance its publication base but keep
-		// the edit. Otherwise pull-before-publish silently restores the old
-		// token even after the dashboard reported a successful replacement.
-		// Only rebase unchanged upstream content: a genuinely changed bundle
-		// and revocation still follow the authoritative version rules.
-		if kind == gitaccess.Kind && obj.ContentVersion > local.ContentVersion &&
+		// version without changing the sealed bundle. If this gateway has a
+		// pending token/config edit, advance its publication base but keep the
+		// edit. Otherwise pull-before-publish silently restores the old token
+		// or drops a config-only edit such as a Coolify topology change. Only
+		// rebase unchanged upstream content: a genuinely changed bundle and
+		// revocation still follow the authoritative version rules.
+		if sealedBundleKind(kind) && obj.ContentVersion > local.ContentVersion &&
 			local.PublishedHash != "" && hash == local.PublishedHash {
 			localPlain, ok := sharePlaintext(st, local)
 			if ok && plaintextHash(localPlain) != local.PublishedHash {
@@ -534,10 +535,16 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 				return appliedEnvelope{RowID: local.ID, Kind: kind}, st.ReplaceSecret(local)
 			}
 		}
-		localGitChanged := false
-		if kind == gitaccess.Kind && obj.ContentVersion == local.ContentVersion {
+		// A sealed bundle carries its config inside the sealed plaintext, not in
+		// Value (which holds only the credential). A config-only edit therefore
+		// leaves Value identical while the bundle bytes change, so the token
+		// comparison below would miss it and the pull would overwrite the edit
+		// before publishAllSecrets ever sees it. Compare the whole bundle for
+		// every sealed kind, not just Git.
+		localBundleChanged := false
+		if sealedBundleKind(kind) && obj.ContentVersion == local.ContentVersion {
 			localPlain, ok := sharePlaintext(st, local)
-			localGitChanged = !ok || plaintextHash(localPlain) != hash
+			localBundleChanged = !ok || plaintextHash(localPlain) != hash
 		}
 		// A row written before its kind had a sealed bundle holds the bundle
 		// JSON in Value with a nil config pointer. That is a stale on-disk
@@ -549,7 +556,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 		if obj.ContentVersion == local.ContentVersion && !local.Revoked {
 			_, _, legacyBundle = decodeLegacyBundle(local, kind)
 		}
-		if obj.ContentVersion == local.ContentVersion && (local.Value != plain || local.Revoked || localGitChanged) && !legacyBundle {
+		if obj.ContentVersion == local.ContentVersion && (local.Value != plain || local.Revoked || localBundleChanged) && !legacyBundle {
 			// Same version, different bytes: the coordinator has not seen a
 			// write at this version, so the local copy is an edit that has not
 			// been published yet. Keep it; publishAllSecrets resolves the race.
@@ -694,7 +701,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 // stamped resource id, synced tc_ id, placeholder, or identical plaintext.
 // Matching by value is what stops independently minted piso_ suffixes from
 // becoming a second local row after inbound sync.
-func matchLocalSecret(st *store.Store, resourceID, secretID, placeholder, plain string) (store.SecretRec, bool) {
+func matchLocalSecret(st *store.Store, resourceID, secretID, placeholder, plain, kind string) (store.SecretRec, bool) {
 	if rec, ok := st.SecretByTechnocoreID(resourceID); ok {
 		return rec, true
 	}
@@ -706,7 +713,11 @@ func matchLocalSecret(st *store.Store, resourceID, secretID, placeholder, plain 
 			return rec, true
 		}
 	}
-	if plain == "" {
+	// A sealed bundle's credential is not its identity: two coordinator
+	// resources can share a token while carrying different connection configs.
+	// Matching by the token would collapse them onto one row and let a stale
+	// one overwrite a newer config. Only non-sealed secrets match by value.
+	if sealedBundleKind(kind) || plain == "" {
 		return store.SecretRec{}, false
 	}
 	for _, rec := range st.Secrets() {

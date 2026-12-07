@@ -409,6 +409,10 @@ func (s *Server) routes(mux *http.ServeMux) {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
+		// Publish now instead of at the next 45 s tick. Without this the edit
+		// could be overwritten by a pull that runs first, and the dashboard
+		// would show a change that never reached the coordinator.
+		technocore.Nudge()
 		writeJSON(w, 200, map[string]any{"secret": storeRecToSummary(rec), "retried": retried, "warnings": secretHostWarnings(rec.AllowedHosts)})
 	})
 	mux.HandleFunc("DELETE /api/v1/secrets/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -422,6 +426,10 @@ func (s *Server) routes(mux *http.ServeMux) {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
+		// The tombstone is published as a version-ordered change, so it must
+		// follow the delete promptly: until it lands, a peer's next edit would
+		// re-create the secret.
+		technocore.Nudge()
 		w.WriteHeader(204)
 	})
 
@@ -889,6 +897,7 @@ func storeRecToSummary(rc store.SecretRec) model.SecretSummary {
 		ID: rc.ID, Name: rc.Name, Placeholder: rc.Placeholder, Kind: rc.Kind, EnvKey: rc.EnvKey,
 		AllowedHosts: rc.AllowedHosts, Workers: rc.Workers, GatewayOnly: rc.GatewayOnly, CreatedAt: rc.CreatedAt,
 		TechnocoreID: rc.TechnocoreID, ScopeRevision: store.SecretScopeRevision(rc),
+		PublishFailures: rc.PublishFailures, PublishError: rc.PublishError,
 	}
 }
 

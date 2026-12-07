@@ -146,6 +146,44 @@ func TestCoolifyConnectionErrorsAreReportedNotFatal(t *testing.T) {
 	}
 }
 
+func TestCoolifyServersListCarriesTopology(t *testing.T) {
+	st := activityStore(t)
+	cfg, err := (coolify.Config{
+		BaseURL: "https://coolify.example.com",
+		Servers: []coolify.ServerConfig{{UUID: "srv-1", Roles: []coolify.RoleConfig{{Name: "database", Description: "primary"}}, IPEnv: "SERVER_1_IP"}},
+	}).Normalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddSecret(store.SecretRec{
+		ID: "conn", Kind: coolify.Kind, Coolify: &cfg, Value: "real-token",
+		Workers: []string{"demo"}, GatewayOnly: true, AllowedHosts: []string{"coolify.example.com"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h := New(st, nil, t.TempDir())
+	var seen []string
+	h.CoolifyHTTPClient = coolifyTransport(t, map[string]string{
+		"/api/v1/servers": `[{"uuid":"srv-1","name":"db","ip":"10.0.0.1","port":22},{"uuid":"srv-2","name":"web"}]`,
+	}, &seen)
+
+	result, rpcErr := h.tools["coolify_servers_list"].Call(store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}, json.RawMessage(`{}`))
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	listing := result.(*CoolifyListing)
+	if len(listing.Connections) != 1 || len(listing.Connections[0].Servers) != 2 {
+		t.Fatalf("unexpected servers: %+v", listing.Connections)
+	}
+	first := listing.Connections[0].Servers[0]
+	if first.Name != "db" || len(first.Roles) != 1 || first.Roles[0].Name != "database" || first.Roles[0].Description != "primary" || first.IPEnv != "SERVER_1_IP" {
+		t.Fatalf("topology missing from server: %+v", first)
+	}
+	if second := listing.Connections[0].Servers[1]; second.Roles != nil || second.IPEnv != "" {
+		t.Fatalf("an unassigned server carried a role: %+v", second)
+	}
+}
+
 func TestCoolifyInternetDisabled(t *testing.T) {
 	h := New(coolifyStore(t, []string{"demo"}, true), nil, t.TempDir())
 	if _, err := h.tools["coolify_applications_list"].Call(store.WorkerRec{Name: "piso-worker-demo", Slug: "demo", InternetDisabled: true}, json.RawMessage(`{}`)); err == nil {

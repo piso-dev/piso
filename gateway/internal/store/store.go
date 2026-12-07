@@ -247,6 +247,11 @@ type SecretRec struct {
 	// only treated as an unpublished rename once the coordinator has answered
 	// at least once.
 	PublishedEnvKey string `json:"publishedEnvKey,omitempty"`
+	// PublishFailures counts consecutive publication attempts the coordinator
+	// refused for this row, and PublishError is the most recent reason. Without
+	// them an unpublishable edit looked exactly like a published one on disk.
+	PublishFailures int    `json:"publishFailures,omitempty"`
+	PublishError    string `json:"publishError,omitempty"`
 }
 
 type RuleRec struct {
@@ -729,7 +734,7 @@ func (s *Store) SecretByID(id string) (SecretRec, bool) {
 	defer s.mu.RUnlock()
 	for _, rec := range s.state.Secrets {
 		if rec.ID == id {
-			return rec, true
+			return cloneSecretRec(rec), true
 		}
 	}
 	return SecretRec{}, false
@@ -741,7 +746,7 @@ func (s *Store) SecretByEnvKey(envKey string) (SecretRec, bool) {
 	defer s.mu.RUnlock()
 	for _, rec := range s.state.Secrets {
 		if rec.EnvKey != "" && rec.EnvKey == envKey {
-			return rec, true
+			return cloneSecretRec(rec), true
 		}
 	}
 	return SecretRec{}, false
@@ -753,7 +758,7 @@ func (s *Store) SecretByPlaceholder(placeholder string) (SecretRec, bool) {
 	defer s.mu.RUnlock()
 	for _, rec := range s.state.Secrets {
 		if rec.Placeholder == placeholder {
-			return rec, true
+			return cloneSecretRec(rec), true
 		}
 	}
 	return SecretRec{}, false
@@ -767,7 +772,7 @@ func (s *Store) SecretPlaceholderTaken(placeholder string) (SecretRec, bool) {
 	defer s.mu.RUnlock()
 	for _, rec := range s.state.Secrets {
 		if rec.Placeholder == placeholder {
-			return rec, true
+			return cloneSecretRec(rec), true
 		}
 	}
 	return SecretRec{}, false
@@ -783,7 +788,7 @@ func (s *Store) SecretByTechnocoreID(id string) (SecretRec, bool) {
 	defer s.mu.RUnlock()
 	for _, rec := range s.state.Secrets {
 		if rec.TechnocoreID == id {
-			return rec, true
+			return cloneSecretRec(rec), true
 		}
 	}
 	return SecretRec{}, false
@@ -804,6 +809,44 @@ func (s *Store) SetEnvKey(id, envKey string) error {
 		return s.writePlaceholdersEnvLocked()
 	}
 	return fmt.Errorf("secret %s not found", id)
+}
+
+// MarkPublishFailed records that the coordinator refused this row's publication.
+// The count is what makes a permanently losing write visible: without it an
+// unpublishable edit looked exactly like a published one on disk.
+func (s *Store) MarkPublishFailed(id, reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, rec := range s.state.Secrets {
+		if rec.ID != id {
+			continue
+		}
+		s.state.Secrets[i].PublishFailures++
+		s.state.Secrets[i].PublishError = reason
+		// Failures are diagnostic, not an authorization decision, so a write
+		// failure here must never block the reconcile pass that recorded it.
+		_ = s.save()
+		return
+	}
+}
+
+// ClearPublishFailed forgets a recorded publication failure after the
+// coordinator accepts the row again.
+func (s *Store) ClearPublishFailed(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, rec := range s.state.Secrets {
+		if rec.ID != id {
+			continue
+		}
+		if rec.PublishFailures == 0 && rec.PublishError == "" {
+			return
+		}
+		s.state.Secrets[i].PublishFailures = 0
+		s.state.Secrets[i].PublishError = ""
+		_ = s.save()
+		return
+	}
 }
 
 // defaultPiProviderID is the provider key used for the pre-stack single
@@ -1851,9 +1894,75 @@ func recordOnlyPattern(r Record, patternID string) bool {
 
 // ---- copy helpers (defensive: callers can't mutate store state) ----
 
+// cloneSecretRec returns a deep copy of one vault row.
+//
+// Every accessor returns a clone. The rows are handed to handlers that edit them
+// in place -- the Coolify topology editor sets IPEnv and IPValueRev on the row it
+// read -- and a shallow copy shares the *Config pointer and the Servers backing
+// array with live state. Such an edit therefore wrote through to the store
+// before the handler's conflict check ran, so ReplaceSecretIfUnchanged compared a
+// slice the caller had already mutated: reflect.DeepEqual always saw the two as
+// equal and no concurrent write was ever detected. copyRecs had the same problem
+// one level down, so Secrets() handed out shared slices too, including to the
+// publish pass that iterates it.
+func cloneSecretRec(rec SecretRec) SecretRec {
+	out := rec
+	out.AllowedHosts = append([]string(nil), rec.AllowedHosts...)
+	out.Workers = append([]string(nil), rec.Workers...)
+	out.PublishedRecipients = append([]string(nil), rec.PublishedRecipients...)
+	if rec.Git != nil {
+		cfg := *rec.Git
+		cfg.Hints = cloneStringMap(rec.Git.Hints)
+		out.Git = &cfg
+	}
+	if rec.Coolify != nil {
+		cfg := *rec.Coolify
+		cfg.Hints = cloneStringMap(rec.Coolify.Hints)
+		cfg.Servers = make([]coolify.ServerConfig, len(rec.Coolify.Servers))
+		for i, srv := range rec.Coolify.Servers {
+			entry := srv
+			entry.Roles = append([]coolify.RoleConfig(nil), srv.Roles...)
+			cfg.Servers[i] = entry
+		}
+		out.Coolify = &cfg
+	}
+	if rec.Namecheap != nil {
+		cfg := *rec.Namecheap
+		cfg.Allow = append([]string(nil), rec.Namecheap.Allow...)
+		cfg.Hints = cloneStringMap(rec.Namecheap.Hints)
+		if rec.Namecheap.Registrant != nil {
+			contact := *rec.Namecheap.Registrant
+			cfg.Registrant = &contact
+		}
+		out.Namecheap = &cfg
+	}
+	if rec.Observability != nil {
+		cfg := *rec.Observability
+		cfg.Services = cloneStringMap(rec.Observability.Services)
+		cfg.Hints = cloneStringMap(rec.Observability.Hints)
+		out.Observability = &cfg
+	}
+	return out
+}
+
+// cloneStringMap copies a map, preserving nil so a nil field does not become an
+// empty one (which would change the encoded bundle bytes and mint a version).
+func cloneStringMap(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
 func copyRecs(in []SecretRec) []SecretRec {
 	out := make([]SecretRec, len(in))
-	copy(out, in)
+	for i, rec := range in {
+		out[i] = cloneSecretRec(rec)
+	}
 	return out
 }
 func copyRuleRecs(in []RuleRec) []RuleRec { out := make([]RuleRec, len(in)); copy(out, in); return out }

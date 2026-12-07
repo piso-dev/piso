@@ -243,3 +243,133 @@ test('Check instance reports a wrong URL instead of a generic failure', async (t
  await h.run('coolifyCheckInstance()');
  assert.equal(h.dom.window.document.querySelector('[role="alert"]').textContent, 'host not found');
 });
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+test('Coolify card shows connection details first and loads servers', async (t) => {
+ const h = harness(t);
+ h.sandbox.list = () => [{id:'coolify-1', name:'Production', workers:['alpha'], config:{baseURL:'https://coolify.example.test'}}];
+ h.sandbox.api = async (path) => {
+  h.calls.push({path});
+  if (path === 'coolify/coolify-1/servers')
+   return {servers:[{uuid:'srv-1', name:'db', ipEnv:'SERVER_1_IP', ipValue:'10.0.0.2', roles:[{name:'database', description:'primary DB'}]}]};
+  return {};
+ };
+ h.run('renderCoolify("")');
+ await flush();
+ const doc = h.dom.window.document;
+ assert.deepEqual([...doc.querySelectorAll('.git-record-meta dt')].map((el) => el.textContent), ['Instance URL', 'Worker scope']);
+ assert.ok(doc.querySelector('[data-action="coolify-edit"]'), 'token controls stay at the top');
+ assert.equal(doc.querySelectorAll('.server-block').length, 1);
+ assert.equal(doc.querySelector('.server-name').textContent, 'db');
+ assert.equal(doc.querySelector('[data-field="ipEnv"]').value, 'SERVER_1_IP');
+ assert.equal(doc.querySelector('[data-field="ipValue"]').value, '10.0.0.2');
+ assert.equal(doc.querySelector('.role-name').textContent, 'database');
+ assert.equal(doc.querySelector('.role-desc').textContent, 'primary DB');
+ assert.ok(doc.querySelector('[data-action="coolify-set-ip"]'));
+ assert.ok(doc.querySelector('[data-action="coolify-add-role"]'));
+ assert.ok(doc.querySelector('[data-action="coolify-remove-role"]'));
+ assert.equal(doc.querySelector('.role-title').textContent, 'Roles');
+ assert.ok(doc.querySelector('.role-subtitle'), 'the roles section has a subtitle');
+});
+
+test('Coolify add role reads and clears the row inputs', async (t) => {
+ const h = harness(t);
+ h.sandbox.list = () => [{id:'coolify-1', name:'Production', workers:[], config:{baseURL:'https://coolify.example.test'}}];
+ h.sandbox.api = async (path, method, body) => {
+  h.calls.push({path, method, body});
+  if (path === 'coolify/coolify-1/servers' && (!method || method === 'GET'))
+   return {servers:[{uuid:'srv-1', name:'db', roles:[]}]};
+  return {};
+ };
+ h.run('renderCoolify("")');
+ await flush();
+ const doc = h.dom.window.document;
+ doc.querySelector('[data-field="draftName"]').value = 'database';
+ doc.querySelector('[data-field="draftDescription"]').value = 'primary DB';
+ h.sandbox.addBtn = doc.querySelector('[data-action="coolify-add-role"]');
+ await h.run('coolifyAddRole("coolify-1", "srv-1", addBtn)');
+ const put = h.calls.filter((c) => c.method === 'PUT').pop();
+ assert.deepEqual(JSON.parse(JSON.stringify(put.body.servers[0].roles)), [{name:'database', description:'primary DB'}]);
+ assert.equal(doc.querySelector('[data-field="draftName"]').value, '', 'the name field is cleared');
+ assert.equal(doc.querySelector('[data-field="draftDescription"]').value, '', 'the description field is cleared');
+});
+
+test('Coolify Set writes the IP variable and its server in one call', async (t) => {
+ const h = harness(t);
+ h.sandbox.list = () => [{id:'coolify-1', name:'Production', workers:[], config:{baseURL:'https://coolify.example.test'}}];
+ h.sandbox.api = async (path, method, body) => {
+  h.calls.push({path, method, body});
+  if (path === 'coolify/coolify-1/servers' && (!method || method === 'GET'))
+   return {servers:[{uuid:'srv-1', name:'db', ipEnv:'SERVER_1_IP', ipValue:'10.0.0.2', roles:[]}]};
+  return method === 'POST' ? {updated:true, replicated:true} : {};
+ };
+ h.run('renderCoolify("")');
+ await flush();
+ await h.run('coolifySetIP("coolify-1", "srv-1")');
+ const post = h.calls.find((c) => c.method === 'POST');
+ assert.equal(post.path, 'coolify/coolify-1/team-envs');
+ assert.deepEqual(JSON.parse(JSON.stringify(post.body)), {uuid:'srv-1', key:'SERVER_1_IP', value:'10.0.0.2'});
+ // Saving the topology here would be a second writer for the same row, and it
+ // is what dropped the value tag on a server with no stored topology yet.
+ assert.equal(h.calls.filter((c) => c.method === 'PUT').length, 0, 'Set must not also save the topology');
+ assert.match(h.dom.window.document.body.textContent, /Updated SERVER_1_IP at Coolify/);
+});
+
+test('Coolify roles add and remove persist to the topology', async (t) => {
+ const h = harness(t);
+ h.sandbox.list = () => [{id:'coolify-1', name:'Production', workers:[], config:{baseURL:'https://coolify.example.test'}}];
+ h.sandbox.api = async (path, method, body) => {
+  h.calls.push({path, method, body});
+  if (path === 'coolify/coolify-1/servers' && (!method || method === 'GET'))
+   return {servers:[{uuid:'srv-1', name:'db', ipEnv:'SERVER_1_IP', ipValue:'10.0.0.2', roles:[]}]};
+  return {};
+ };
+ h.run('renderCoolify("")');
+ await flush();
+ h.run('coolifyTopology.get("coolify-1").servers[0].draftName = "database"');
+ h.run('coolifyTopology.get("coolify-1").servers[0].draftDescription = "primary DB"');
+ await h.run('coolifyAddRole("coolify-1", "srv-1")');
+ let put = h.calls.filter((c) => c.method === 'PUT').pop();
+ assert.deepEqual(JSON.parse(JSON.stringify(put.body.servers[0].roles)), [{name:'database', description:'primary DB'}]);
+ assert.equal(h.dom.window.document.querySelector('.role-name').textContent, 'database');
+ await h.run('coolifyRemoveRole("coolify-1", "srv-1", "database")');
+ put = h.calls.filter((c) => c.method === 'PUT').pop();
+ assert.deepEqual(JSON.parse(JSON.stringify(put.body.servers[0].roles)), []);
+});
+
+test('Coolify add role refuses a blank name', async (t) => {
+ const h = harness(t);
+ h.sandbox.list = () => [{id:'coolify-1', name:'Production', workers:[], config:{baseURL:'https://coolify.example.test'}}];
+ h.sandbox.api = async (path, method, body) => {
+  h.calls.push({path, method, body});
+  if (path === 'coolify/coolify-1/servers' && (!method || method === 'GET'))
+   return {servers:[{uuid:'srv-1', name:'db', roles:[]}]};
+  return {};
+ };
+ h.run('renderCoolify("")');
+ await flush();
+ await h.run('coolifyAddRole("coolify-1", "srv-1")');
+ assert.ok(!h.calls.some((c) => c.method === 'PUT'), 'nothing was saved');
+ assert.match(h.dom.window.document.body.textContent, /Enter a role name/);
+});
+
+test('Coolify IP variables come from Coolify and fill the value by reference', async (t) => {
+ const h = harness(t);
+ h.sandbox.list = () => [{id:'coolify-1', name:'Production', workers:[], config:{baseURL:'https://coolify.example.test'}}];
+ h.sandbox.api = async (path, method, body) => {
+  h.calls.push({path, method, body});
+  if (path === 'coolify/coolify-1/servers' && (!method || method === 'GET'))
+   return {servers:[{uuid:'srv-1', name:'db', ipEnv:'SERVER_1_IP', ipValue:'10.0.0.2', ipEnvExists:true, roles:[]}], ipVariables:[{id:3,key:'SERVER_1_IP',value:'10.0.0.2'},{id:4,key:'SERVER_2_IP',value:'10.0.0.3'}]};
+  return {};
+ };
+ h.run('renderCoolify("")');
+ await flush();
+ const doc = h.dom.window.document;
+ assert.equal(doc.querySelector('[data-field="ipEnv"]').value, 'SERVER_1_IP');
+ assert.equal(doc.querySelector('[data-field="ipValue"]').value, '10.0.0.2');
+ assert.ok(doc.querySelector('datalist#coolify-ipvars-coolify-1 option[value="SERVER_2_IP"]'), 'the fetched variables populate the reference list');
+ const envEl = doc.querySelector('[data-field="ipEnv"]');
+ envEl.value = 'SERVER_2_IP';
+ envEl.dispatchEvent(new h.dom.window.Event('input', {bubbles: true}));
+ assert.equal(doc.querySelector('[data-field="ipValue"]').value, '10.0.0.3', 'the value follows the selected reference');
+});
