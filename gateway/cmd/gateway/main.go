@@ -73,6 +73,12 @@ func remoteIP(r *http.Request) string {
 }
 
 func main() {
+	// repair-sealed is an operator command, not part of the server. It runs in
+	// this process so it uses the same store code; stop the gateway first, or a
+	// running gateway will overwrite the state it writes.
+	if len(os.Args) > 1 && os.Args[1] == "repair-sealed" {
+		os.Exit(repairSealedCmd(os.Args[2:]))
+	}
 	var (
 		statePath      = flag.String("state", envOr("PISO_STATE_FILE", ".piso/state.json"), "state file (secrets/rules/domains/exceptions/routes)")
 		patternsPath   = flag.String("patterns", envOr("PISO_PATTERNS_FILE", ".piso/patterns.json"), "credential pattern library file")
@@ -120,7 +126,12 @@ func main() {
 	// long poll and to own the allow-list, and the coordinator client needs the
 	// data directory, so the clients are attached after DataDir is known.
 	srv.AttachCoordinator()
-	go technocore.Run(st, srv.DataDir)
+	// Install the reconcile trigger before any HTTP server starts, so a dashboard
+	// write can never arrive before the nudge hook exists. A nudge with no hook
+	// is a safe no-op, but that window would silently delay the pass to the next
+	// 45 s tick.
+	reconciler := technocore.StartReconciler(st, srv.DataDir)
+	go technocore.Run(st, srv.DataDir, reconciler)
 	go srv.RunAIBoostSharing(context.Background())
 	go srv.RunProviderPricing(context.Background())
 	go srv.RunExternalActions(context.Background())

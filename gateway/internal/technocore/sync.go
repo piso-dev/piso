@@ -31,19 +31,21 @@ type envelope struct {
 	Algorithm      string         `json:"algorithm"`
 	ContentVersion int            `json:"content_version"`
 	ContentHash    string         `json:"content_hash"`
-	Ciphertext     string         `json:"ciphertext"`
-	Nonce          string         `json:"nonce"`
-	WrappedDataKey string         `json:"wrapped_data_key"`
+	// ContentUpdatedAt is the coordinator's recency signal for the sealed
+	// plaintext. It moves only when content_hash changes, so it orders two
+	// copies of one connection by when their content was last written. Nil on
+	// an older coordinator that does not send it.
+	ContentUpdatedAt *time.Time `json:"content_updated_at"`
+	Ciphertext       string     `json:"ciphertext"`
+	Nonce            string     `json:"nonce"`
+	WrappedDataKey   string     `json:"wrapped_data_key"`
 }
 
 // Run watches identity.json. While unpaired it polls pairing status.
 // Once enrolled it holds a WebSocket and refreshes envelopes on ready /
 // envelopes_changed.
-func Run(st *store.Store, dataDir string) {
+func Run(st *store.Store, dataDir string, rec *Reconciler) {
 	path := tc.Path(dataDir)
-	rec := newReconciler(st, dataDir)
-	SetNudgeHook(rec.Nudge)
-	go rec.loop()
 	backoff := time.Second
 	for {
 		id, err := tc.Load(path)
@@ -258,6 +260,35 @@ func Pull(st *store.Store, dataDir string) error {
 	return syncSecrets(st, dataDir, id)
 }
 
+// fetchEnvelopes reads every envelope the coordinator has wrapped for this
+// gateway. It is the read half of syncSecrets, shared with the sealed-connection
+// repair pass.
+func fetchEnvelopes(id tc.Identity) ([]envelope, error) {
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(id.ServerURL, "/")+"/api/v1/sync/secrets", nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := tc.SignRequest(req, id, nil); err != nil {
+		return nil, err
+	}
+	res, err := serverHTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 8<<20))
+	if res.StatusCode != 200 {
+		return nil, fmt.Errorf("sync HTTP %d: %s", res.StatusCode, raw)
+	}
+	var out struct {
+		Objects []envelope `json:"objects"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out.Objects, nil
+}
+
 // syncSecrets replaces the local tc_ snapshot with a complete coordinator
 // response. A non-200, a transport error, or a body that does not parse
 // returns before any delete, so a restart blip cannot wipe the vault.
@@ -265,26 +296,8 @@ func syncSecrets(st *store.Store, dataDir string, id tc.Identity) error {
 	if err := st.ConfigureSecretSharing(id.PrincipalID, id.Name, nil); err != nil {
 		return err
 	}
-	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(id.ServerURL, "/")+"/api/v1/sync/secrets", nil)
+	objects, err := fetchEnvelopes(id)
 	if err != nil {
-		return err
-	}
-	if err := tc.SignRequest(req, id, nil); err != nil {
-		return err
-	}
-	res, err := serverHTTP.Do(req)
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(res.Body, 8<<20))
-	if res.StatusCode != 200 {
-		return fmt.Errorf("sync HTTP %d: %s", res.StatusCode, raw)
-	}
-	var out struct {
-		Objects []envelope `json:"objects"`
-	}
-	if err := json.Unmarshal(raw, &out); err != nil {
 		return err
 	}
 	// Names are display metadata, not an authorization prerequisite. Refresh
@@ -297,7 +310,7 @@ func syncSecrets(st *store.Store, dataDir string, id tc.Identity) error {
 	seen := map[string]bool{}
 	applied := 0
 	skipped := 0
-	for _, obj := range out.Objects {
+	for _, obj := range objects {
 		// AI Boost is materialized only by its encrypted vault client, never
 		// as a plaintext SecretRec in state.json.
 		if obj.Metadata["kind"] == "ai-boost" {
@@ -561,6 +574,18 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 			// write at this version, so the local copy is an edit that has not
 			// been published yet. Keep it; publishAllSecrets resolves the race.
 			return appliedEnvelope{RowID: local.ID, Kind: kind}, nil
+		}
+		// The coordinator's copy is newer, so it is about to replace the local
+		// one. If the local row carried an unpublished edit, it is lost here.
+		// Say so, and clear a stale publish failure on the row itself: the
+		// ReplaceSecret below persists the clear, and after the overwrite there is
+		// nothing left to publish, so the flag would otherwise never clear.
+		if local.PublishedHash != "" {
+			if localPlain, ok := sharePlaintext(st, local); ok && plaintextHash(localPlain) != local.PublishedHash {
+				log.Printf("technocore: discard unpublished local edit for %s (%s): coordinator %s v%d is newer", local.Name, local.ID, obj.ResourceID, obj.ContentVersion)
+				local.PublishFailures = 0
+				local.PublishError = ""
+			}
 		}
 		// The coordinator's version is authoritative, so the plaintext and the
 		// worker-facing flags come from the envelope either way.

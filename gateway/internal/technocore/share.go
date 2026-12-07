@@ -95,7 +95,12 @@ func Share(st *store.Store, dataDir string, in ShareInput) (map[string]any, erro
 	if err != nil {
 		return nil, err
 	}
-	stampAfterShare(st, in, out, recipients)
+	// The raw share endpoint publishes plaintext that may not belong to any
+	// local row, so "no row to stamp" is not an error for this caller. Every
+	// other stamp failure is real and must reach the caller.
+	if err := stampAfterShare(st, in, out, recipients); err != nil && !errors.Is(err, errNoLocalRowForStamp) {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -416,6 +421,11 @@ func publishAllSecrets(st *store.Store, dataDir string) error {
 			url += "/" + rec.TechnocoreID
 		}
 		in := ShareInput{
+			// ID ties the stamp back to this exact row. Without it a gateway-only
+			// sealed row has neither a placeholder nor a Value that equals the
+			// sealed plaintext, so stampAfterShare cannot find it and the resource
+			// id is never recorded.
+			ID:           rec.ID,
 			Name:         rec.Name,
 			Kind:         rec.Kind,
 			Placeholder:  rec.Placeholder,
@@ -437,9 +447,19 @@ func publishAllSecrets(st *store.Store, dataDir string) error {
 			}
 			continue
 		}
-		stampAfterShare(st, in, out, wrapped)
+		// The coordinator accepted the envelope, but if the local row cannot be
+		// stamped the resource id is lost. Treat that like a failed publish: keep
+		// the failure visible, do not clear it, and do not report success.
+		if err := stampAfterShare(st, in, out, wrapped); err != nil {
+			log.Printf("technocore: publish %s: stamp failed: %v", rec.Placeholder, err)
+			st.MarkPublishFailed(rec.ID, err.Error())
+			if first == nil {
+				first = err
+			}
+			continue
+		}
 		st.ClearPublishFailed(rec.ID)
-		log.Printf("technocore: published %s as %s", rec.Placeholder, resourceIDOf(out))
+		log.Printf("technocore: published %s as %s (%s)", rec.Placeholder, resourceIDOf(out), method)
 	}
 	return first
 }
@@ -620,13 +640,23 @@ func resourceIDOf(out map[string]any) string {
 	return strings.TrimSpace(v)
 }
 
-func stampAfterShare(st *store.Store, in ShareInput, out map[string]any, recipients []string) {
+// errNoLocalRowForStamp reports that a successful share could not be tied back
+// to a local vault row. The reconcile pass treats it as a failure, but the raw
+// share endpoint publishes plaintext that owns no row, so it ignores this one
+// case.
+var errNoLocalRowForStamp = errors.New("no local vault row to stamp")
+
+// stampAfterShare records the coordinator's acceptance on the local row:
+// resource id, content hash, recipient set, and content version. It returns an
+// error when the row cannot be found or written, so a silent stamp failure is
+// no longer indistinguishable from a successful publish.
+func stampAfterShare(st *store.Store, in ShareInput, out map[string]any, recipients []string) error {
 	if st == nil {
-		return
+		return fmt.Errorf("no store to stamp")
 	}
 	rid := resourceIDOf(out)
 	if rid == "" {
-		return
+		return fmt.Errorf("coordinator returned no resource id")
 	}
 	var rec store.SecretRec
 	var ok bool
@@ -645,13 +675,47 @@ func stampAfterShare(st *store.Store, in ShareInput, out map[string]any, recipie
 		}
 	}
 	if !ok {
-		return
+		return fmt.Errorf("%w for published secret %q", errNoLocalRowForStamp, in.Name)
 	}
 	ids := append([]string(nil), recipients...)
 	slices.Sort(ids)
+	version := 0
+	if v, ok := out["content_version"].(float64); ok {
+		version = int(v)
+	}
+	// A concurrent edit can land between the read above and the write below --
+	// a topology save while the publish is in flight. Retry on conflict so the
+	// stamp is applied to the row as it now stands instead of overwriting the
+	// edit with the copy read before it.
+	for attempt := 0; ; attempt++ {
+		next := rec
+		applyStamp(&next, in, rid, ids, version)
+		err := st.ReplaceSecretIfUnchanged(rec, next)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, store.ErrSecretConflict) || attempt >= stampRetries {
+			return fmt.Errorf("stamp %s: %w", in.Name, err)
+		}
+		fresh, ok := st.SecretByID(rec.ID)
+		if !ok {
+			return fmt.Errorf("stamp %s: %w", in.Name, err)
+		}
+		rec = fresh
+	}
+}
+
+// stampRetries bounds the conflict retry in stampAfterShare. A conflict means a
+// dashboard write landed during the publish; a few attempts outlast any single
+// writer.
+const stampRetries = 4
+
+// applyStamp sets the publication stamps on a copy of the row. It touches
+// nothing but the stamps, so a concurrent config or credential edit survives.
+func applyStamp(rec *store.SecretRec, in ShareInput, rid string, recipients []string, version int) {
 	rec.TechnocoreID = rid
 	rec.PublishedHash = plaintextHash(in.Plaintext)
-	rec.PublishedRecipients = ids
+	rec.PublishedRecipients = recipients
 	// The coordinator has now accepted this env name, which is what stops
 	// publishAllSecrets from sending the same rename on every pass.
 	rec.PublishedEnvKey = in.EnvKey
@@ -660,14 +724,11 @@ func stampAfterShare(st *store.Store, in ShareInput, out map[string]any, recipie
 	// look stale so the next pass pushes it.
 	rec.PublishedScopeRev = store.SecretScopeRevision(store.SecretRec{Workers: in.Workers, GatewayOnly: in.GatewayOnly, AllowedHosts: in.AllowedHosts, EnvKey: in.EnvKey})
 	// Do not acknowledge an access edit made while publication was in flight.
-	if store.SecretScopeRevision(rec) == rec.PublishedScopeRev {
+	if store.SecretScopeRevision(*rec) == rec.PublishedScopeRev {
 		rec.ScopePending = false
 	}
 	rec.Revoked = false
-	if v, ok := out["content_version"].(float64); ok {
-		rec.ContentVersion = int(v)
-	}
-	if err := st.ReplaceSecret(rec); err != nil {
-		log.Printf("technocore: stamp %s: %v", rec.Placeholder, err)
+	if version > 0 {
+		rec.ContentVersion = version
 	}
 }

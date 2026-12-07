@@ -51,6 +51,10 @@ type State struct {
 	Contexts      []WorkerCtx          `json:"contexts,omitempty"`
 	ModelCatalogs []WorkerModelCatalog `json:"workerModelCatalogs,omitempty"`
 	McpServers    []McpServerRec       `json:"mcpServers,omitempty"`
+	// RepairSealedAt records when the operator ran the sealed-connection repair.
+	// It is a one-shot marker: a later run reports that it already ran instead of
+	// silently repeating a destructive pass.
+	RepairSealedAt string `json:"repairSealedAt,omitempty"`
 	// Telegram is the gateway's Telegram front door: which bot the allow-list
 	// belongs to, the update cursor, and the accounts allowed to talk to it.
 	Telegram   TelegramLink   `json:"telegram,omitempty"`

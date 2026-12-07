@@ -80,6 +80,17 @@ func Nudge() {
 	}
 }
 
+// StartReconciler creates the reconcile loop, installs the process-wide nudge
+// hook, and starts the loop. Call it before the HTTP servers so a dashboard
+// write can never arrive before the hook is installed: a nudge with no hook is
+// a safe no-op, and that window would silently delay the pass to the next tick.
+func StartReconciler(st *store.Store, dataDir string) *Reconciler {
+	rec := newReconciler(st, dataDir)
+	SetNudgeHook(rec.Nudge)
+	go rec.loop()
+	return rec
+}
+
 func (r *Reconciler) loop() {
 	backoff := reconcileMinBackoff
 	next := time.Now()
