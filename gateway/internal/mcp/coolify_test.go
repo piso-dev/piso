@@ -159,6 +159,12 @@ func TestCoolifyServersListSummarisesTopologyAndPorts(t *testing.T) {
 	if strings.Contains(string(encoded), "real-token") {
 		t.Fatal("token leaked into the server summary")
 	}
+	if strings.Contains(string(encoded), "10.0.0.3") {
+		t.Fatal("server IP leaked into the server summary")
+	}
+	if strings.Contains(string(encoded), `"ip"`) {
+		t.Fatal("raw ip field present in the server summary")
+	}
 }
 
 func TestCoolifyGlobalEnvListOmitsValues(t *testing.T) {

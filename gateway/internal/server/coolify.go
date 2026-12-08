@@ -60,7 +60,6 @@ func ipValueRev(value string) string {
 type coolifyServerView struct {
 	UUID        string               `json:"uuid"`
 	Name        string               `json:"name"`
-	IP          string               `json:"ip,omitempty"`
 	Port        int                  `json:"port,omitempty"`
 	Roles       []coolify.RoleConfig `json:"roles,omitempty"`
 	IPEnv       string               `json:"ipEnv,omitempty"`
@@ -191,7 +190,7 @@ func (s *Server) registerCoolify(mux *http.ServeMux) {
 		}
 		out := make([]coolifyServerView, 0, len(servers))
 		for _, srv := range servers {
-			view := coolifyServerView{UUID: srv.UUID, Name: srv.Name, IP: srv.IP, Port: srv.Port}
+			view := coolifyServerView{UUID: srv.UUID, Name: srv.Name, Port: srv.Port}
 			if topo, ok := cfg.ServerTopology(srv.UUID); ok {
 				view.Roles, view.IPEnv = topo.Roles, topo.IPEnv
 			}

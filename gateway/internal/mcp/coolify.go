@@ -203,7 +203,6 @@ type coolifyServerView struct {
 	ID           string               `json:"id"`
 	Name         string               `json:"name"`
 	IPEnv        string               `json:"ipEnv,omitempty"`
-	IP           string               `json:"ip,omitempty"`
 	Reachable    bool                 `json:"reachable"`
 	Roles        []coolify.RoleConfig `json:"roles,omitempty"`
 	Capabilities []string             `json:"capabilities,omitempty"`
@@ -305,7 +304,10 @@ func (h *Handler) toolCoolifyServersList(caller store.WorkerRec, args json.RawMe
 			}
 		}
 		for _, srv := range servers {
-			view := coolifyServerView{ID: srv.UUID, Name: srv.Name, IP: srv.IP, Reachable: srv.UnreachableCount == 0}
+			// The server is represented by its id and the ipEnv reference only:
+			// the env var name is the reference Piso stores, and the value stays
+			// at Coolify. srv.IP is deliberately not carried into the summary.
+			view := coolifyServerView{ID: srv.UUID, Name: srv.Name, Reachable: srv.UnreachableCount == 0}
 			if topo, ok := cfg.ServerTopology(srv.UUID); ok {
 				view.IPEnv = topo.IPEnv
 				view.Roles = topo.Roles
