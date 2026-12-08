@@ -18,8 +18,6 @@ func coolifyStore(t *testing.T, workers []string, gatewayOnly bool) *store.Store
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A gateway-only credential carries no env key or placeholder: the token is
-	// never handed to a worker, so there is nothing to substitute.
 	if err := st.AddSecret(store.SecretRec{
 		ID: "conn", Kind: coolify.Kind, Coolify: &cfg, Value: "real-token",
 		Workers: workers, GatewayOnly: gatewayOnly, AllowedHosts: []string{"coolify.example.com"},
@@ -48,12 +46,11 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestCoolifyToolsAreRegisteredReadOnly(t *testing.T) {
+func TestCoolifyToolSurfaceIsPlanOnly(t *testing.T) {
 	h := New(coolifyStore(t, []string{"demo"}, true), nil, t.TempDir())
 	for _, name := range []string{
-		"coolify_applications_list", "coolify_servers_list", "coolify_databases_list",
-		"coolify_deployments_list", "coolify_application_get", "coolify_deployment_get", "coolify_logs_get",
-		"coolify_deploy_plan_validate",
+		"coolify_servers_list", "coolify_global_env_list", "coolify_deployment_plans_list",
+		"coolify_deployment_plan_get", "coolify_deployment_plan_validate",
 	} {
 		tool, ok := h.tools[name]
 		if !ok {
@@ -63,95 +60,49 @@ func TestCoolifyToolsAreRegisteredReadOnly(t *testing.T) {
 			t.Fatalf("%s is registered as a write tool", name)
 		}
 	}
-	if _, ok := h.tools["coolify_deploy"]; ok {
-		t.Fatal("a deploy tool is registered; mutations must go through the proposal path")
+	for _, name := range []string{
+		"coolify_deployment_plan_create", "coolify_deployment_plan_env_set",
+		"coolify_deployment_plan_resource_add", "coolify_deployment_plan_resource_remove",
+		"coolify_deployment_plan_submit",
+	} {
+		tool, ok := h.tools[name]
+		if !ok {
+			t.Fatalf("%s not registered", name)
+		}
+		if !tool.Write {
+			t.Fatalf("%s must be a write tool", name)
+		}
+	}
+	// The direct-resource surface is gone: a worker mutates plans only.
+	for _, name := range []string{
+		"coolify_propose_deploy", "coolify_propose_restart", "coolify_propose_create_app",
+		"coolify_applications_list", "coolify_databases_list", "coolify_logs_get",
+		"coolify_envs_list", "coolify_deploy_card_create", "coolify_deploy_plan_validate",
+	} {
+		if _, ok := h.tools[name]; ok {
+			t.Fatalf("%s should have been removed", name)
+		}
 	}
 }
 
-func TestCoolifyApplicationsListIsWorkerScoped(t *testing.T) {
-	st := coolifyStore(t, []string{"demo"}, true)
-	h := New(st, nil, t.TempDir())
-	var seen []string
-	h.CoolifyHTTPClient = coolifyTransport(t, map[string]string{
-		"/api/v1/applications": `[{"uuid":"app1","name":"web","config_hash":"h1","git_commit_sha":"abc"}]`,
-	}, &seen)
-
-	result, err := h.tools["coolify_applications_list"].Call(store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}, json.RawMessage(`{}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	listing := result.(*CoolifyListing)
-	if !listing.Complete || len(listing.Errors) != 0 || len(listing.Connections) != 1 {
-		t.Fatalf("unexpected listing: %+v", listing)
-	}
-	if len(listing.Connections[0].Applications) != 1 || listing.Connections[0].Applications[0].UUID != "app1" {
-		t.Fatalf("unexpected applications: %+v", listing.Connections[0].Applications)
-	}
-	encoded, _ := json.Marshal(listing)
-	if strings.Contains(string(encoded), "real-token") {
-		t.Fatal("token leaked into the tool result")
-	}
-
-	// A gateway-only secret is still visible to an assigned worker through the
-	// tool, but not to a worker outside its scope. A list tool reports the empty
-	// set; a single-resource tool refuses.
-	outside, err := h.tools["coolify_applications_list"].Call(store.WorkerRec{Name: "other", Slug: "other"}, json.RawMessage(`{}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if outsideListing := outside.(*CoolifyListing); len(outsideListing.Connections) != 0 {
-		t.Fatalf("worker outside the connection scope saw %d connections", len(outsideListing.Connections))
-	}
-	if _, err := h.tools["coolify_application_get"].Call(store.WorkerRec{Name: "other", Slug: "other"}, json.RawMessage(`{"uuid":"app1"}`)); err == nil {
-		t.Fatal("worker outside the connection scope was allowed to read a resource")
-	}
+func planTransport(t *testing.T, seen *[]string) *http.Client {
+	t.Helper()
+	return coolifyTransport(t, map[string]string{
+		"/api/v1/servers":      `[{"uuid":"srv-app","name":"application-1"}]`,
+		"/api/v1/team/envs":    `[{"id":1,"key":"DB_IP","comment":"database internal ip"}]`,
+		"/api/v1/projects":     `[{"uuid":"proj-1","name":"existing"}]`,
+		"/api/v1/applications": `[]`,
+	}, seen)
 }
 
-func TestCoolifyApplicationGetAndUnknownArguments(t *testing.T) {
-	h := New(coolifyStore(t, []string{"demo"}, true), nil, t.TempDir())
-	var seen []string
-	h.CoolifyHTTPClient = coolifyTransport(t, map[string]string{
-		"/api/v1/applications/app1": `{"uuid":"app1","name":"web","config_hash":"h1"}`,
-	}, &seen)
-	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
-
-	result, err := h.tools["coolify_application_get"].Call(caller, json.RawMessage(`{"uuid":"app1"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if app := result.(coolify.Application); app.UUID != "app1" || app.Revision == "" {
-		t.Fatalf("unexpected application: %+v", app)
-	}
-	if _, err := h.tools["coolify_application_get"].Call(caller, json.RawMessage(`{"uuid":"app1","typo":true}`)); err == nil {
-		t.Fatal("unknown argument accepted")
-	}
-	if _, err := h.tools["coolify_applications_list"].Call(caller, json.RawMessage(`{"uuid":"app1"}`)); err == nil {
-		t.Fatal("arguments accepted by a tool that takes none")
-	}
-}
-
-func TestCoolifyConnectionErrorsAreReportedNotFatal(t *testing.T) {
-	h := New(coolifyStore(t, []string{"demo"}, true), nil, t.TempDir())
-	var seen []string
-	h.CoolifyHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		seen = append(seen, r.URL.Path)
-		return &http.Response{StatusCode: 500, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"message":"boom"}`))}, nil
-	})}
-	result, err := h.tools["coolify_servers_list"].Call(store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}, json.RawMessage(`{}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	listing := result.(*CoolifyListing)
-	if listing.Complete || len(listing.Errors) != 1 || len(listing.Connections) != 0 {
-		t.Fatalf("unexpected listing: %+v", listing)
-	}
-}
-
-func TestCoolifyServersListCarriesTopology(t *testing.T) {
+func TestCoolifyServersListSummarisesTopologyAndPorts(t *testing.T) {
 	st := activityStore(t)
 	cfg, err := (coolify.Config{
 		BaseURL: "https://coolify.example.com",
-		Servers: []coolify.ServerConfig{{UUID: "srv-1", Roles: []coolify.RoleConfig{{Name: "database", Description: "primary"}}, IPEnv: "SERVER_1_IP"}},
+		Servers: []coolify.ServerConfig{{
+			UUID: "srv-app", IPEnv: "APP_IP", PortRange: "8000-8002",
+			Roles: []coolify.RoleConfig{{Name: "application", Description: "web"}},
+		}},
 	}).Normalize()
 	if err != nil {
 		t.Fatal(err)
@@ -165,170 +116,169 @@ func TestCoolifyServersListCarriesTopology(t *testing.T) {
 	h := New(st, nil, t.TempDir())
 	var seen []string
 	h.CoolifyHTTPClient = coolifyTransport(t, map[string]string{
-		"/api/v1/servers": `[{"uuid":"srv-1","name":"db","ip":"10.0.0.1","port":22},{"uuid":"srv-2","name":"web"}]`,
+		"/api/v1/servers":      `[{"uuid":"srv-app","name":"application-1","ip":"10.0.0.3"}]`,
+		"/api/v1/projects":     `[{"uuid":"proj-1","name":"acme"}]`,
+		"/api/v1/applications": `[{"uuid":"app1","name":"api","server_id":"srv-app","ports_mappings":"8000:8080","ports_exposes":"8080","description":"storefront API","git_repository":"https://github.com/acme/shop"}]`,
 	}, &seen)
 
 	result, rpcErr := h.tools["coolify_servers_list"].Call(store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}, json.RawMessage(`{}`))
 	if rpcErr != nil {
 		t.Fatal(rpcErr)
 	}
-	listing := result.(*CoolifyListing)
-	if len(listing.Connections) != 1 || len(listing.Connections[0].Servers) != 2 {
-		t.Fatalf("unexpected servers: %+v", listing.Connections)
+	listing := result.(*coolifyServersListing)
+	if !listing.Complete || len(listing.Connections) != 1 {
+		t.Fatalf("unexpected listing: %+v", listing)
 	}
-	first := listing.Connections[0].Servers[0]
-	if first.Name != "db" || len(first.Roles) != 1 || first.Roles[0].Name != "database" || first.Roles[0].Description != "primary" || first.IPEnv != "SERVER_1_IP" {
-		t.Fatalf("topology missing from server: %+v", first)
+	conn := listing.Connections[0]
+	if len(conn.Projects) != 1 || conn.Projects[0].Name != "acme" {
+		t.Fatalf("projects missing: %+v", conn.Projects)
 	}
-	if second := listing.Connections[0].Servers[1]; second.Roles != nil || second.IPEnv != "" {
-		t.Fatalf("an unassigned server carried a role: %+v", second)
+	if len(conn.Servers) != 1 {
+		t.Fatalf("servers missing: %+v", conn.Servers)
 	}
-}
-
-func TestCoolifyDeployPlanValidateScreensAgainstLiveTopology(t *testing.T) {
-	st := activityStore(t)
-	cfg, err := (coolify.Config{
-		BaseURL: "https://coolify.example.com",
-		Servers: []coolify.ServerConfig{{UUID: "srv-app", Roles: []coolify.RoleConfig{{Name: "application", Description: "runs apps"}}}},
-	}).Normalize()
-	if err != nil {
-		t.Fatal(err)
+	srv := conn.Servers[0]
+	if srv.ID != "srv-app" || srv.IPEnv != "APP_IP" || !srv.Reachable {
+		t.Fatalf("server identity wrong: %+v", srv)
 	}
-	if err := st.AddSecret(store.SecretRec{
-		ID: "conn", Kind: coolify.Kind, Coolify: &cfg, Value: "real-token",
-		Workers: []string{"demo"}, GatewayOnly: true, AllowedHosts: []string{"coolify.example.com"},
-	}); err != nil {
-		t.Fatal(err)
+	if len(srv.Roles) != 1 || srv.Roles[0].Name != "application" || len(srv.Capabilities) != 1 || srv.Capabilities[0] != "application" {
+		t.Fatalf("roles/capabilities wrong: %+v", srv)
 	}
-	h := New(st, nil, t.TempDir())
-	var seen []string
-	h.CoolifyHTTPClient = coolifyTransport(t, map[string]string{
-		"/api/v1/servers":      `[{"uuid":"srv-app","name":"application-1"}]`,
-		"/api/v1/team/envs":    `[{"id":1,"key":"SERVER_DB_IP","comment":"database-1 internal IP"}]`,
-		"/api/v1/applications": `[]`,
-		"/api/v1/databases":    `[]`,
-	}, &seen)
-	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
-
-	plan := coolify.DeployPlan{
-		Project: "acme-shop",
-		EnvVars: []coolify.PlanEnvVar{{Name: "LOG_LEVEL", Description: "level", Default: "info"}},
-		Resources: []coolify.PlanResource{{
-			Name: "api", Server: "application",
-			Compose: "services:\n  api:\n    image: ghcr.io/acme/api@sha256:" + strings.Repeat("a", 64) + "\n    environment:\n      DB: ${SERVER_DB_IP}\n      LEVEL: ${LOG_LEVEL}\n",
-		}},
+	if srv.Ports.Range != "8000-8002" || len(srv.Ports.Used) != 1 || srv.Ports.Used[0].HostPort != 8000 || srv.Ports.Used[0].ContainerPort != 8080 {
+		t.Fatalf("ports wrong: %+v", srv.Ports)
 	}
-	encoded, _ := json.Marshal(plan)
-	result, rpcErr := h.tools["coolify_deploy_plan_validate"].Call(caller, json.RawMessage(`{"plan":`+string(encoded)+`}`))
-	if rpcErr != nil {
-		t.Fatal(rpcErr)
+	if len(srv.Ports.Free) != 1 || srv.Ports.Free[0] != "8001-8002" {
+		t.Fatalf("free ports wrong: %+v", srv.Ports.Free)
 	}
-	out := result.(map[string]any)
-	if out["ok"] != true {
-		t.Fatalf("a valid plan was refused: %+v", out)
+	if len(srv.Applications) != 1 || srv.Applications[0].Name != "api" || srv.Applications[0].Description != "storefront API" {
+		t.Fatalf("applications wrong: %+v", srv.Applications)
 	}
-	globals := out["context"].(map[string]any)["globals"].([]coolify.PlanGlobal)
-	if len(globals) != 1 || globals[0].Key != "SERVER_DB_IP" || globals[0].Comment != "database-1 internal IP" {
-		t.Fatalf("team globals missing from the result: %+v", globals)
+	if len(srv.Applications[0].Ports) != 1 || srv.Applications[0].Ports[0].HostPort != 8000 {
+		t.Fatalf("application ports wrong: %+v", srv.Applications[0].Ports)
 	}
-
-	// An unresolved reference must block the plan, and an unknown server must
-	// too, so the worker learns before a human is asked to review.
-	plan.Resources[0].Compose = "services:\n  api:\n    image: ghcr.io/acme/api@sha256:" + strings.Repeat("a", 64) + "\n    environment:\n      DB: ${DATABASE_PASSWORD}\n"
-	bad, _ := json.Marshal(plan)
-	result, rpcErr = h.tools["coolify_deploy_plan_validate"].Call(caller, json.RawMessage(`{"plan":`+string(bad)+`}`))
-	if rpcErr != nil {
-		t.Fatal(rpcErr)
-	}
-	if result.(map[string]any)["ok"] != false {
-		t.Fatal("an unresolved reference was accepted")
+	encoded, _ := json.Marshal(listing)
+	if strings.Contains(string(encoded), "real-token") {
+		t.Fatal("token leaked into the server summary")
 	}
 }
 
-func TestCoolifyDeployCardCreateUpdateRevert(t *testing.T) {
-	st := activityStore(t)
-	cfg, err := (coolify.Config{BaseURL: "https://coolify.example.com"}).Normalize()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := st.AddSecret(store.SecretRec{
-		ID: "conn", Kind: coolify.Kind, Coolify: &cfg, Value: "real-token",
-		Workers: []string{"demo"}, GatewayOnly: true, AllowedHosts: []string{"coolify.example.com"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	h := New(st, nil, t.TempDir())
+func TestCoolifyGlobalEnvListOmitsValues(t *testing.T) {
+	h := New(coolifyStore(t, []string{"demo"}, true), nil, t.TempDir())
 	var seen []string
 	h.CoolifyHTTPClient = coolifyTransport(t, map[string]string{
-		"/api/v1/servers":      `[{"uuid":"srv-app","name":"application-1"}]`,
-		"/api/v1/team/envs":    `[]`,
-		"/api/v1/applications": `[]`,
-		"/api/v1/databases":    `[]`,
+		"/api/v1/team/envs": `[{"id":1,"key":"SMTP_HOST","comment":"relay"},{"id":2,"key":"STRIPE_KEY","is_shown_once":true}]`,
 	}, &seen)
+	result, rpcErr := h.tools["coolify_global_env_list"].Call(store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}, json.RawMessage(`{}`))
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	listing := result.(*coolifyGlobalEnvListing)
+	if len(listing.Connections) != 1 || len(listing.Connections[0].Variables) != 2 {
+		t.Fatalf("unexpected listing: %+v", listing)
+	}
+	if listing.Connections[0].Variables[0].Name != "SMTP_HOST" || listing.Connections[0].Variables[0].Description != "relay" {
+		t.Fatalf("description missing: %+v", listing.Connections[0].Variables)
+	}
+	if !listing.Connections[0].Variables[1].Locked {
+		t.Fatalf("a shown-once variable must be marked locked: %+v", listing.Connections[0].Variables[1])
+	}
+}
+
+func TestCoolifyDeploymentPlanLifecycle(t *testing.T) {
+	st := coolifyStore(t, []string{"demo"}, true)
+	h := New(st, nil, t.TempDir())
+	var seen []string
+	h.CoolifyHTTPClient = planTransport(t, &seen)
 	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
 
-	plan := coolify.DeployPlan{
-		Project: "acme-shop",
-		Resources: []coolify.PlanResource{{
-			Name: "api", Server: "srv-app",
-			Compose: "services:\n  api:\n    image: ghcr.io/acme/api@sha256:" + strings.Repeat("a", 64) + "\n",
-		}},
-	}
-	planArg, _ := json.Marshal(plan)
-	createArgs := json.RawMessage(`{"requestId":"card-req","plan":` + string(planArg) + `,"rationale":"first deploy"}`)
-
-	result, rpcErr := h.tools["coolify_deploy_card_create"].Call(caller, createArgs)
+	create, rpcErr := h.tools["coolify_deployment_plan_create"].Call(caller, json.RawMessage(`{"requestId":"r1","project":{"name":"acme-shop"}}`))
 	if rpcErr != nil {
 		t.Fatal(rpcErr)
 	}
-	out := result.(map[string]any)
-	if out["ok"] != true {
-		t.Fatalf("valid card was refused: %+v", out)
+	out := create.(map[string]any)
+	if out["ok"] != true || out["plan"].(map[string]any)["version"] != 1 {
+		t.Fatalf("create: %+v", out)
 	}
-	card := out["card"].(map[string]any)
-	if card["version"] != 1 || card["status"] != store.DeployCardProposed {
-		t.Fatalf("unexpected card: %+v", card)
-	}
-	id := card["id"].(string)
+	id := out["plan"].(map[string]any)["id"].(string)
 
-	// A stale version is a conflict the agent must re-read through, not a
-	// silent overwrite.
-	updateArgs := json.RawMessage(`{"id":"` + id + `","expectedVersion":99,"plan":` + string(planArg) + `,"rationale":"edit"}`)
-	stale, rpcErr := h.tools["coolify_deploy_card_update"].Call(caller, updateArgs)
+	env := json.RawMessage(`{"id":"` + id + `","expectedVersion":1,"envs":[{"name":"LOG_LEVEL","description":"level","default":"info"}]}`)
+	envOut, rpcErr := h.tools["coolify_deployment_plan_env_set"].Call(caller, env)
 	if rpcErr != nil {
 		t.Fatal(rpcErr)
 	}
-	if stale.(map[string]any)["conflict"] != true {
-		t.Fatalf("stale update was not a conflict: %+v", stale)
+	if envOut.(map[string]any)["plan"].(map[string]any)["version"] != 2 {
+		t.Fatalf("env_set: %+v", envOut)
 	}
 
-	updateArgs = json.RawMessage(`{"id":"` + id + `","expectedVersion":1,"plan":` + string(planArg) + `,"rationale":"edit"}`)
-	updated, rpcErr := h.tools["coolify_deploy_card_update"].Call(caller, updateArgs)
+	digest := strings.Repeat("a", 64)
+	res := json.RawMessage(`{"id":"` + id + `","expectedVersion":2,"resource":{"name":"api","server":"srv-app","compose":"services:\n  api:\n    image: ghcr.io/acme/api@sha256:` + digest + `\n    environment:\n      LEVEL: ${LOG_LEVEL}\n"}}`)
+	resOut, rpcErr := h.tools["coolify_deployment_plan_resource_add"].Call(caller, res)
 	if rpcErr != nil {
 		t.Fatal(rpcErr)
 	}
-	if v := updated.(map[string]any)["card"].(map[string]any)["version"]; v != 2 {
-		t.Fatalf("update version = %v, want 2", v)
+	if resOut.(map[string]any)["ok"] != true || resOut.(map[string]any)["plan"].(map[string]any)["version"] != 3 {
+		t.Fatalf("resource_add: %+v", resOut)
 	}
 
-	revertArgs := json.RawMessage(`{"id":"` + id + `","expectedVersion":2}`)
-	reverted, rpcErr := h.tools["coolify_deploy_card_revert"].Call(caller, revertArgs)
+	// A stale version returns a conflict that carries the current plan, so the
+	// agent can re-read instead of blindly resending.
+	stale := json.RawMessage(`{"id":"` + id + `","expectedVersion":1,"resource":{"name":"api","server":"srv-app","compose":"services:\n"}}`)
+	staleOut, rpcErr := h.tools["coolify_deployment_plan_resource_add"].Call(caller, stale)
 	if rpcErr != nil {
 		t.Fatal(rpcErr)
 	}
-	if v := reverted.(map[string]any)["card"].(map[string]any)["version"]; v != 3 {
-		t.Fatalf("revert version = %v, want 3", v)
+	if staleOut.(map[string]any)["conflict"] != true || staleOut.(map[string]any)["currentVersion"] != 3 {
+		t.Fatalf("stale write was not a conflict with state: %+v", staleOut)
 	}
 
-	// A card is readable only by the worker that wrote it.
-	if _, rpcErr := h.tools["coolify_deploy_card_get"].Call(store.WorkerRec{Name: "other", Slug: "other"}, json.RawMessage(`{"id":"`+id+`"}`)); rpcErr == nil {
-		t.Fatal("another worker read the card")
+	validate, rpcErr := h.tools["coolify_deployment_plan_validate"].Call(caller, json.RawMessage(`{"id":"`+id+`"}`))
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	if validate.(map[string]any)["ok"] != true {
+		t.Fatalf("validate: %+v", validate)
+	}
+
+	submit, rpcErr := h.tools["coolify_deployment_plan_submit"].Call(caller, json.RawMessage(`{"id":"`+id+`","expectedVersion":3}`))
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	if submit.(map[string]any)["plan"].(map[string]any)["status"] != store.PlanStatusSubmitted {
+		t.Fatalf("submit: %+v", submit)
+	}
+
+	// After submit the plan is frozen even for its owner.
+	if _, rpcErr := h.tools["coolify_deployment_plan_env_set"].Call(caller, json.RawMessage(`{"id":"`+id+`","expectedVersion":4,"envs":[]}`)); rpcErr == nil {
+		t.Fatal("a submitted plan was edited")
+	}
+}
+
+func TestCoolifyDeploymentPlanResourceAddReportsProblems(t *testing.T) {
+	st := coolifyStore(t, []string{"demo"}, true)
+	h := New(st, nil, t.TempDir())
+	var seen []string
+	h.CoolifyHTTPClient = planTransport(t, &seen)
+	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+
+	create, _ := h.tools["coolify_deployment_plan_create"].Call(caller, json.RawMessage(`{"requestId":"r2","project":{"name":"acme-shop"}}`))
+	id := create.(map[string]any)["plan"].(map[string]any)["id"].(string)
+
+	// An unknown server is refused before the write, with the plan unchanged.
+	bad := json.RawMessage(`{"id":"` + id + `","expectedVersion":1,"resource":{"name":"api","server":"no-such","compose":"services:\n  api:\n    image: ghcr.io/acme/api@sha256:` + strings.Repeat("a", 64) + `\n"}}`)
+	out, rpcErr := h.tools["coolify_deployment_plan_resource_add"].Call(caller, bad)
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	if out.(map[string]any)["ok"] != false || len(out.(map[string]any)["problems"].([]coolify.PlanProblem)) == 0 {
+		t.Fatalf("unknown server accepted: %+v", out)
+	}
+	if out.(map[string]any)["plan"].(map[string]any)["version"] != 1 {
+		t.Fatalf("a refused write changed the plan: %+v", out)
 	}
 }
 
 func TestCoolifyInternetDisabled(t *testing.T) {
 	h := New(coolifyStore(t, []string{"demo"}, true), nil, t.TempDir())
-	if _, err := h.tools["coolify_applications_list"].Call(store.WorkerRec{Name: "piso-worker-demo", Slug: "demo", InternetDisabled: true}, json.RawMessage(`{}`)); err == nil {
+	if _, err := h.tools["coolify_servers_list"].Call(store.WorkerRec{Name: "piso-worker-demo", Slug: "demo", InternetDisabled: true}, json.RawMessage(`{}`)); err == nil {
 		t.Fatal("internet-disabled worker was allowed")
 	}
 }

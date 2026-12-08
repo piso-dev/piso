@@ -2929,6 +2929,7 @@
         git: "git",
         coolify: "coolify",
         coolifyDeployments: "coolify/deployments",
+        coolifyDeploymentPlans: "coolify-deployment-plans",
         namecheap: "namecheap",
         observability: "observability",
         repoCreations: "git/repo-creations",
@@ -4434,6 +4435,66 @@
           ${r.deploymentUuid && r.action !== "cancel" ? `<p class="card-note">Deployment <code>${esc(r.deploymentUuid)}</code></p>` : ""}
           <div class="card-actions">${verbs}</div></article>`;
       }
+      const planStatusLabels = { draft: "Draft", submitted: "Submitted", approved: "Approved", rejected: "Rejected", executing: "Deploying", done: "Done", failed: "Failed" };
+      const planOpen = (s) => s === "draft" || s === "submitted";
+      const planRunning = (s) => s === "approved" || s === "executing";
+      function deploymentPlanCard(r) {
+        const project = r.project || {};
+        const tone = r.status === "failed" ? "bad" : r.status === "done" ? "ok" : "info";
+        const projectState = project.created ? "created" : project.uuid ? "existing project" : "not created";
+        const envRows = (r.envVars || []).map(v => {
+          const input = v.secret
+            ? `<input type="password" data-plan-var="${esc(v.name)}" placeholder="${v.set ? "set" : v.required ? "required" : "optional"}" autocomplete="off">`
+            : `<input type="text" data-plan-var="${esc(v.name)}" value="${esc(v.default || "")}" placeholder="optional">`;
+          return `<tr><td><code>${esc(v.name)}</code>${v.required ? " *" : ""}</td><td>${esc(v.description || "")}</td><td>${input}${v.set ? " " + badge("set", "ok") : ""}</td></tr>`;
+        }).join("");
+        const resRows = (r.resources || []).map(x => {
+          const cls = x.state === "failed" ? "bad" : x.state === "running" ? "ok" : "info";
+          const tail = x.error ? `<p class="notice error" role="alert">${esc(x.error)}</p>` : x.url ? `<a href="${esc(x.url)}" target="_blank" rel="noreferrer">${esc(x.url)}</a>` : (x.deploymentUuid ? `<code>${esc(x.deploymentUuid)}</code>` : "");
+          return `<tr><td><code>${esc(x.name)}</code></td><td>${esc(x.server)}</td><td>${badge(x.state, cls)}</td><td>${tail}</td></tr>`;
+        }).join("");
+        const verbs = [];
+        if (r.status === "draft" && !project.created && !project.uuid) verbs.push(button("Create project", "plan-create-project", r.id));
+        if (r.status === "submitted") verbs.push(button("Approve", "plan-approve", r.id, "primary") + button("Reject", "plan-reject", r.id));
+        if (r.status === "approved" && (project.created || project.uuid)) verbs.push(button("Deploy resources", "plan-deploy", r.id, "primary"));
+        if (planRunning(r.status)) verbs.push(button("Refresh status", "plan-refresh", r.id));
+        return `<article class="card inbox" data-type="proposal" data-key="plan-${esc(r.id)}" data-plan="${esc(r.id)}">
+          <div class="card-top"><span class="card-title">Deploy ${esc(project.name || "")}</span><span class="card-note">v${esc(String(r.version))}</span></div>
+          <div class="card-kicker">${typeChip("deployment plan")}${badge(planStatusLabels[r.status] || r.status, tone)}<span>${esc(r.slug || "")}</span></div>
+          <p class="card-note">Project <strong>${esc(project.name || "")}</strong> (${esc(projectState)})</p>
+          ${envRows ? `<table class="plan-table"><thead><tr><th>Variable</th><th>Description</th><th>Value</th></tr></thead><tbody>${envRows}</tbody></table>` : ""}
+          ${resRows ? `<table class="plan-table"><thead><tr><th>Resource</th><th>Server</th><th>State</th><th>Result</th></tr></thead><tbody>${resRows}</tbody></table>` : ""}
+          ${r.lastAction ? `<p class="card-note">Last action: ${esc(r.lastAction.action || "")} (${esc(r.lastAction.by || "")})</p>` : ""}
+          <div class="card-actions">${verbs.join("")}</div></article>`;
+      }
+      const planBusy = new Set();
+      async function deploymentPlanAction(name, id, source) {
+        if (planBusy.has(id)) return;
+        const r = list("coolifyDeploymentPlans").find(x => x.id === id);
+        if (!r) return;
+        planBusy.add(id);
+        if (source) source.disabled = true;
+        try {
+          if (name === "plan-deploy") {
+            const values = {};
+            const scope = source?.closest("[data-plan]") || document.querySelector(`[data-plan="${id}"]`);
+            scope?.querySelectorAll("[data-plan-var]").forEach(el => { if (el.value) values[el.dataset.planVar] = el.value; });
+            await api("coolify-deployment-plans/" + enc(id) + "/deploy", "POST", { expectedVersion: r.version, values }, 600000);
+          } else if (name === "plan-create-project") {
+            await api("coolify-deployment-plans/" + enc(id) + "/create-project", "POST", { expectedVersion: r.version }, 35000);
+          } else if (name === "plan-approve" || name === "plan-reject") {
+            await api("coolify-deployment-plans/" + enc(id) + "/decision", "POST", { expectedVersion: r.version, approve: name === "plan-approve" }, 35000);
+          } else if (name === "plan-refresh") {
+            await api("coolify-deployment-plans/" + enc(id) + "/refresh", "POST", {}, 35000);
+          }
+          notify("Deployment plan updated.");
+        } catch (error) {
+          notify(error.message);
+        } finally {
+          planBusy.delete(id);
+          await changed(["coolifyDeploymentPlans", "activities"]);
+        }
+      }
       const deployDecisionBusy = new Set();
       async function deploymentDecision(name, id, source) {
         if (deployDecisionBusy.has(id)) return;
@@ -4590,12 +4651,12 @@
           .sort((a, b) => (b.priority || 0) - (a.priority || 0) ||
             String(a.createdAt || "").localeCompare(String(b.createdAt || "")));
         return [
-          {def: BOARD[0], cards: inboxCards()},
+          {def: BOARD[0], cards: [...inboxCards(), ...list("coolifyDeploymentPlans").filter(r => planOpen(r.status)).map(deploymentPlanCard)]},
           {def: BOARD[1], cards: queued.map((t) => taskCard(t))},
           {def: BOARD[2], cards: taskUI.active.filter(paused).map((t) => taskCard(t))},
-          {def: BOARD[3], cards: [...byStatus("working"), ...list("repoCreations").filter(r => r.status === "creating").map(repoCreationCard), ...list("coolifyDeployments").filter(r => deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => r.status === "applying").map(dnsChangeCard), ...list("domainRegistrations").filter(r => r.status === "registering").map(domainRegistrationCard)]},
+          {def: BOARD[3], cards: [...byStatus("working"), ...list("repoCreations").filter(r => r.status === "creating").map(repoCreationCard), ...list("coolifyDeploymentPlans").filter(r => planRunning(r.status)).map(deploymentPlanCard), ...list("coolifyDeployments").filter(r => deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => r.status === "applying").map(dnsChangeCard), ...list("domainRegistrations").filter(r => r.status === "registering").map(domainRegistrationCard)]},
           {def: BOARD[4], cards: byStatus("waiting")},
-          {def: BOARD[5], cards: [...taskUI.finished.map((t) => taskCard(t)), ...list("repoCreations").filter(r => ["created", "rejected"].includes(r.status)).map(repoCreationCard), ...list("coolifyDeployments").filter(r => !deployOpen(r.status) && !deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => ["applied", "rejected"].includes(r.status)).map(dnsChangeCard), ...list("domainRegistrations").filter(r => ["registered", "rejected"].includes(r.status)).map(domainRegistrationCard)]},
+          {def: BOARD[5], cards: [...taskUI.finished.map((t) => taskCard(t)), ...list("repoCreations").filter(r => ["created", "rejected"].includes(r.status)).map(repoCreationCard), ...list("coolifyDeploymentPlans").filter(r => ["done", "failed", "rejected"].includes(r.status)).map(deploymentPlanCard), ...list("coolifyDeployments").filter(r => !deployOpen(r.status) && !deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => ["applied", "rejected"].includes(r.status)).map(dnsChangeCard), ...list("domainRegistrations").filter(r => ["registered", "rejected"].includes(r.status)).map(domainRegistrationCard)]},
         ];
       }
       function boardMarkup() {
@@ -9917,6 +9978,7 @@ function gitBindInputs() {
         if (name === "tabs-toggle") return toggleTabs();
         if (["repo-approve", "repo-reject", "repo-retry"].includes(name)) return repoDecision(name.slice(5), id, source);
         if (["deploy-approve", "deploy-reject", "deploy-retry"].includes(name)) return deploymentDecision(name.slice(7), id, source);
+        if (["plan-create-project", "plan-approve", "plan-reject", "plan-deploy", "plan-refresh"].includes(name)) return deploymentPlanAction(name, id, source);
         if (["dns-approve", "dns-reject", "dns-retry"].includes(name)) return dnsDecision(name.slice(4), id, source);
         if (name === "git-capabilities") return gitShowCapabilities(id);
         if (name === "coolify-capabilities") return coolifyShowCapabilities(id);
@@ -10431,6 +10493,7 @@ function gitBindInputs() {
               "git",
               "coolify",
               "coolifyDeployments",
+              "coolifyDeploymentPlans",
               "repoCreations",
               "connections",
               "aiBoost",

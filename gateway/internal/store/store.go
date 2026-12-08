@@ -44,9 +44,10 @@ type State struct {
 	Routes           []RouteRec          `json:"routes"`
 	RepoCreations    []RepoCreationRec   `json:"repoCreations,omitempty"` // legacy: migrated into ExternalActions on load
 	ExternalActions  []ExternalActionRec `json:"externalActions,omitempty"`
-	// DeployCards are worker-authored deploy plans awaiting review. They are
-	// local to the gateway that holds the connection and carry no secret value.
-	DeployCards     []DeployCardRec     `json:"deployCards,omitempty"`
+	// DeploymentPlans are worker-authored deployment plans and their live
+	// stage state. They are local to the gateway that holds the connection and
+	// carry no secret value.
+	DeploymentPlans []DeploymentPlanRec `json:"deploymentPlans,omitempty"`
 	IngressRequests []IngressRequestRec `json:"ingressRequests,omitempty"`
 	Workers         []WorkerRec         `json:"workers,omitempty"`
 	// SecretLinks holds user-confirmed cross-gateway secret shares; see

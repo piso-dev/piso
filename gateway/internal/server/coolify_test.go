@@ -30,32 +30,42 @@ func saveCoolifyWithWorkers(t *testing.T, s *Server, workers []string) coolifyCo
 	return connection
 }
 
-func TestCoolifyDeployCardsAreListedForReview(t *testing.T) {
+func TestCoolifyDeploymentPlansAreListedForReview(t *testing.T) {
 	s := testServer(t)
 	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
-	plan, err := json.Marshal(map[string]any{
-		"project":   "acme-shop",
-		"resources": []map[string]any{{"name": "api", "server": "s1", "compose": "services:\n"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	card, _, err := s.Store.ProposeDeployCard(
-		store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}, connection.ID, "req-1", "acme-shop", "", plan, "first deploy")
+	plan, _, err := s.Store.ProposeDeploymentPlan(
+		store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}, connection.ID, "req-1", "acme-shop", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	list := doJSON(t, s.ControlHandler(), "GET", "/api/v1/coolify-deploy-cards", nil)
-	if list.Code != 200 || !strings.Contains(list.Body.String(), card.ID) || !strings.Contains(list.Body.String(), "acme-shop") {
+	list := doJSON(t, s.ControlHandler(), "GET", "/api/v1/coolify-deployment-plans", nil)
+	if list.Code != 200 || !strings.Contains(list.Body.String(), plan.ID) || !strings.Contains(list.Body.String(), "acme-shop") {
 		t.Fatalf("list: %d %s", list.Code, list.Body.String())
 	}
-	one := doJSON(t, s.ControlHandler(), "GET", "/api/v1/coolify-deploy-cards/"+card.ID, nil)
-	if one.Code != 200 || !strings.Contains(one.Body.String(), card.ID) {
+	one := doJSON(t, s.ControlHandler(), "GET", "/api/v1/coolify-deployment-plans/"+plan.ID, nil)
+	if one.Code != 200 || !strings.Contains(one.Body.String(), plan.ID) {
 		t.Fatalf("get: %d %s", one.Code, one.Body.String())
 	}
-	if missing := doJSON(t, s.ControlHandler(), "GET", "/api/v1/coolify-deploy-cards/nope", nil); missing.Code != 404 {
-		t.Fatalf("unknown card: %d %s", missing.Code, missing.Body.String())
+	if missing := doJSON(t, s.ControlHandler(), "GET", "/api/v1/coolify-deployment-plans/nope", nil); missing.Code != 404 {
+		t.Fatalf("unknown plan: %d %s", missing.Code, missing.Body.String())
+	}
+}
+
+func TestCoolifyDeploymentPlanDeployRequiresAProject(t *testing.T) {
+	s := testServer(t)
+	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
+	plan, _, err := s.Store.ProposeDeploymentPlan(
+		store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}, connection.ID, "req-2", "acme-shop", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Store.DeploymentPlanSubmit(store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}, plan.ID, plan.Version); err != nil {
+		t.Fatal(err)
+	}
+	w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/coolify-deployment-plans/"+plan.ID+"/deploy", map[string]any{"expectedVersion": 2, "values": map[string]any{}})
+	if w.Code != 400 || !strings.Contains(w.Body.String(), "create the project") {
+		t.Fatalf("deploy without a project: %d %s", w.Code, w.Body.String())
 	}
 }
 
@@ -494,5 +504,141 @@ func TestCoolifySetUpdatesAnExistingTopologyEntry(t *testing.T) {
 	}
 	if len(topo.Roles) != 1 || topo.Roles[0].Name != "web" {
 		t.Fatalf("the Set dropped the stored roles: %+v", topo)
+	}
+}
+
+func TestCoolifyDeploymentPlanExecutorRunsStages(t *testing.T) {
+	s := testServer(t)
+	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
+	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+
+	plan, _, err := s.Store.ProposeDeploymentPlan(caller, connection.ID, "req-9", "acme-shop", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan, _, err = s.Store.DeploymentPlanEnvSet(caller, plan.ID, plan.Version, []coolify.PlanEnvVar{
+		{Name: "DB_PASS", Description: "database password", Required: true, Secret: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	digest := strings.Repeat("a", 64)
+	if plan, _, err = s.Store.DeploymentPlanResourceAdd(caller, plan.ID, plan.Version, coolify.PlanResource{
+		Name: "api", Server: "srv-app",
+		Compose: "services:\n  api:\n    image: ghcr.io/acme/api@sha256:" + digest + "\n    environment:\n      DB_PASS: ${DB_PASS}\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if plan, _, err = s.Store.DeploymentPlanSubmit(caller, plan.ID, plan.Version); err != nil {
+		t.Fatal(err)
+	}
+
+	s.HTTP = &http.Client{Transport: coolifyTestTransport(func(r *http.Request) (*http.Response, error) {
+		reply := func(body string) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+		key := r.Method + " " + r.URL.Path
+		switch key {
+		case "POST /api/v1/projects":
+			return reply(`{"uuid":"proj-1","name":"acme-shop"}`)
+		case "GET /api/v1/servers":
+			return reply(`[{"uuid":"srv-app","name":"application-1"}]`)
+		case "POST /api/v1/applications/dockercompose":
+			return reply(`{"uuid":"app-1","name":"api","config_hash":"h","fqdn":"https://api.example.com","build_pack":"dockercompose"}`)
+		case "PATCH /api/v1/applications/app-1/envs":
+			return reply(`{}`)
+		case "POST /api/v1/deploy":
+			return reply(`{"deployments":[{"deployment_uuid":"dep-1","resource_uuid":"app-1","message":"queued"}]}`)
+		case "GET /api/v1/deployments/dep-1":
+			return reply(`{"deployment_uuid":"dep-1","status":"finished"}`)
+		case "GET /api/v1/applications/app-1":
+			return reply(`{"uuid":"app-1","config_hash":"h","fqdn":"https://api.example.com","build_pack":"dockercompose"}`)
+		}
+		t.Fatalf("unexpected executor call: %s", key)
+		return nil, nil
+	})}
+
+	base := "/api/v1/coolify-deployment-plans/" + plan.ID
+	created := doJSON(t, s.ControlHandler(), "POST", base+"/create-project", map[string]any{})
+	if created.Code != 200 || !strings.Contains(created.Body.String(), `"uuid":"proj-1"`) {
+		t.Fatalf("create-project: %d %s", created.Code, created.Body.String())
+	}
+
+	deployed := doJSON(t, s.ControlHandler(), "POST", base+"/deploy", map[string]any{"values": map[string]any{"DB_PASS": "s3cret"}})
+	if deployed.Code != 200 {
+		t.Fatalf("deploy: %d %s", deployed.Code, deployed.Body.String())
+	}
+	var afterDeploy map[string]any
+	if err := json.Unmarshal(deployed.Body.Bytes(), &afterDeploy); err != nil {
+		t.Fatal(err)
+	}
+	res := afterDeploy["resources"].([]any)[0].(map[string]any)
+	if res["state"] != "deploying" || res["applicationUuid"] != "app-1" || res["deploymentUuid"] != "dep-1" {
+		t.Fatalf("resource not recorded after deploy: %+v (%q)", res, deployed.Body.String())
+	}
+	if afterDeploy["envVars"].([]any)[0].(map[string]any)["set"] != true {
+		t.Fatalf("env value not marked set: %+v", afterDeploy["envVars"])
+	}
+
+	refreshed := doJSON(t, s.ControlHandler(), "POST", base+"/refresh", map[string]any{})
+	if refreshed.Code != 200 {
+		t.Fatalf("refresh: %d %s", refreshed.Code, refreshed.Body.String())
+	}
+	var afterRefresh map[string]any
+	if err := json.Unmarshal(refreshed.Body.Bytes(), &afterRefresh); err != nil {
+		t.Fatal(err)
+	}
+	if got := afterRefresh["resources"].([]any)[0].(map[string]any)["state"]; got != "running" {
+		t.Fatalf("resource state after refresh = %v", got)
+	}
+	if afterRefresh["status"] != "done" {
+		t.Fatalf("plan status after refresh = %v", afterRefresh["status"])
+	}
+}
+
+func TestCoolifyDeploymentPlanDeployRequiresAValueForARequiredSecret(t *testing.T) {
+	s := testServer(t)
+	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
+	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	plan, _, err := s.Store.ProposeDeploymentPlan(caller, connection.ID, "req-10", "acme-shop", "proj-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan, _, err = s.Store.DeploymentPlanEnvSet(caller, plan.ID, plan.Version, []coolify.PlanEnvVar{
+		{Name: "DB_PASS", Required: true, Secret: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if plan, _, err = s.Store.DeploymentPlanResourceAdd(caller, plan.ID, plan.Version, coolify.PlanResource{
+		Name: "api", Server: "srv-app",
+		Compose: "services:\n  api:\n    image: ghcr.io/acme/api@sha256:" + strings.Repeat("a", 64) + "\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if plan, _, err = s.Store.DeploymentPlanSubmit(caller, plan.ID, plan.Version); err != nil {
+		t.Fatal(err)
+	}
+	s.HTTP = &http.Client{Transport: coolifyTestTransport(func(r *http.Request) (*http.Response, error) {
+		reply := func(body string) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+		key := r.Method + " " + r.URL.Path
+		switch key {
+		case "GET /api/v1/servers":
+			return reply(`[{"uuid":"srv-app","name":"application-1"}]`)
+		case "POST /api/v1/applications/dockercompose":
+			return reply(`{"uuid":"app-1","name":"api","config_hash":"h"}`)
+		}
+		t.Fatalf("unexpected call: %s", key)
+		return nil, nil
+	})}
+	w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/coolify-deployment-plans/"+plan.ID+"/deploy", map[string]any{"values": map[string]any{}})
+	if w.Code != 200 {
+		t.Fatalf("deploy: %d %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "required variable DB_PASS has no value") {
+		t.Fatalf("missing required value was not reported: %s", w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"state":"failed"`) {
+		t.Fatalf("resource was not marked failed: %s", w.Body.String())
 	}
 }

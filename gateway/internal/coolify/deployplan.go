@@ -76,7 +76,7 @@ type PlanResource struct {
 	// come up before the applications that need them. Separate compose
 	// documents cannot use depends_on across each other, so the order has to
 	// live on the card.
-	DeployOrder int `json:"deployOrder,omitempty"`
+	DeployOrder int `json:"order,omitempty"`
 }
 
 // PlanContext is the observed state a plan is validated against. The caller
@@ -85,9 +85,18 @@ type PlanResource struct {
 type PlanContext struct {
 	Servers []PlanServer
 	Globals []PlanGlobal
+	// Projects are the Coolify projects the connection can see. They let the
+	// validator tell a new proposed project from an existing one.
+	Projects []PlanProject
 	// ExistingResources are names already present in the project. Reusing one
 	// is a redeploy, not an error, so it is reported as a warning.
 	ExistingResources []string
+}
+
+// PlanProject is one existing Coolify project.
+type PlanProject struct {
+	UUID string `json:"uuid"`
+	Name string `json:"name"`
 }
 
 // PlanServer is one server's identity and the roles the operator assigned it.
@@ -114,10 +123,22 @@ var (
 	planPortEntry         = regexp.MustCompile(`(?m)^[ \t]*-[ \t]*["']?(\d+):(\d+)`)
 )
 
-// ValidatePlan returns every problem found. An empty result means the plan
-// passed. Problems are ordered: plan-wide first, then environment variables,
-// then resources in plan order.
+// ValidatePlan returns every problem found, requiring the plan to be complete
+// enough to execute. An empty result means the plan passed.
 func ValidatePlan(plan DeployPlan, ctx PlanContext) []PlanProblem {
+	return validatePlan(plan, ctx, true)
+}
+
+// ValidatePlanDraft is ValidatePlan for a plan still being authored: it checks
+// every piece present but does not require a resource to exist yet, so a plan
+// can be created and built up before it is submitted.
+func ValidatePlanDraft(plan DeployPlan, ctx PlanContext) []PlanProblem {
+	return validatePlan(plan, ctx, false)
+}
+
+// validatePlan returns every problem found. Problems are ordered: plan-wide
+// first, then environment variables, then resources in plan order.
+func validatePlan(plan DeployPlan, ctx PlanContext, requireResources bool) []PlanProblem {
 	out := []PlanProblem{}
 
 	project := strings.TrimSpace(plan.Project)
@@ -125,8 +146,28 @@ func ValidatePlan(plan DeployPlan, ctx PlanContext) []PlanProblem {
 		out = append(out, PlanProblem{PlanError, "plan", "project", "a project name is required"})
 	} else if !planNamePattern.MatchString(project) {
 		out = append(out, PlanProblem{PlanError, "plan", "project", "project must be a lowercase slug (letters, digits, hyphens)"})
+	} else if planUUID := strings.TrimSpace(plan.ProjectUUID); planUUID != "" {
+		// An existing project is named by uuid; it must be one the connection
+		// can see, or the plan points at a project that is not there.
+		found := false
+		for _, p := range ctx.Projects {
+			if p.UUID == planUUID {
+				found = true
+				break
+			}
+		}
+		if !found && len(ctx.Projects) > 0 {
+			out = append(out, PlanProblem{PlanError, "plan", "projectUuid", "no project matches the supplied uuid"})
+		}
+	} else {
+		for _, p := range ctx.Projects {
+			if p.Name == project {
+				out = append(out, PlanProblem{PlanWarning, "plan", "project", fmt.Sprintf("a project named %s already exists; pass its uuid to reuse it", project)})
+				break
+			}
+		}
 	}
-	if len(plan.Resources) == 0 {
+	if requireResources && len(plan.Resources) == 0 {
 		out = append(out, PlanProblem{PlanError, "plan", "resources", "a plan needs at least one resource"})
 	}
 
@@ -293,6 +334,14 @@ func isGlobalKey(ctx PlanContext, key string) bool {
 		}
 	}
 	return false
+}
+
+// ResolvePlanServer maps a resource's server reference to one server UUID. A
+// reference may be a uuid, a Coolify name, or a Piso role. It returns the UUID
+// and an error string, never both. The card uses it to turn a plan's server
+// reference into the id Coolify needs.
+func ResolvePlanServer(ctx PlanContext, ref string) (string, string) {
+	return resolvePlanServer(ctx, ref)
 }
 
 // resolvePlanServer maps a resource's server reference to one server UUID. A

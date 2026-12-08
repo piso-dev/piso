@@ -51,6 +51,12 @@ type ServerConfig struct {
 	UUID  string       `json:"uuid"`
 	Roles []RoleConfig `json:"roles,omitempty"`
 	IPEnv string       `json:"ipEnv,omitempty"`
+	// PortRange is the operator-declared range of host ports this server may
+	// use, for example "8000-8999" or "9000". It is Piso metadata, not a
+	// Coolify field; the server summary subtracts the ports in use from it to
+	// report the free ports a planner can pick from. Empty means no range is
+	// declared and free ports are not reported.
+	PortRange string `json:"portRange,omitempty"`
 	// IPValueRev is a one-way tag for the value currently held in the team
 	// shared variable IPEnv names. The value itself is a credential-like datum
 	// that stays at Coolify, but a change to it must still be a versioned
@@ -140,6 +146,7 @@ func normalizeServers(in []ServerConfig) []ServerConfig {
 			UUID:       uuid,
 			IPEnv:      strings.TrimSpace(s.IPEnv),
 			IPValueRev: strings.TrimSpace(s.IPValueRev),
+			PortRange:  strings.TrimSpace(s.PortRange),
 		}
 		if entry.IPEnv == "" {
 			// A value revision without the reference it describes is noise, and

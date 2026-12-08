@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -378,24 +380,30 @@ func (s *Server) registerCoolify(mux *http.ServeMux) {
 		writeJSON(w, 200, map[string]any{"variable": env, "updated": updated, "replicated": changed})
 	})
 
-	// Deploy cards. A worker authors a reviewable plan; the dashboard lists
-	// them. Execution is a later slice, so the routes here are read-only: there
-	// is no approve route that would pretend a plan had been deployed.
-	mux.HandleFunc("GET /api/v1/coolify-deploy-cards", func(w http.ResponseWriter, r *http.Request) {
-		out := []coolifyDeployCard{}
-		for _, rec := range s.Store.DeployCards() {
-			out = append(out, coolifyDeployCardView(rec))
+	// Deployment plans. A worker authors a draft; the card reads it and runs
+	// the stage mutations. The stage handlers are the only writers of a plan's
+	// execution state, and the agent reads that state back through its own
+	// tools. Values for secret variables arrive with the deploy request and are
+	// never stored.
+	mux.HandleFunc("GET /api/v1/coolify-deployment-plans", func(w http.ResponseWriter, r *http.Request) {
+		out := []coolifyDeploymentPlan{}
+		for _, rec := range s.Store.DeploymentPlans() {
+			out = append(out, coolifyDeploymentPlanView(rec))
 		}
 		writeJSON(w, 200, out)
 	})
-	mux.HandleFunc("GET /api/v1/coolify-deploy-cards/{id}", func(w http.ResponseWriter, r *http.Request) {
-		rec, ok := s.Store.DeployCard(r.PathValue("id"))
+	mux.HandleFunc("GET /api/v1/coolify-deployment-plans/{id}", func(w http.ResponseWriter, r *http.Request) {
+		rec, ok := s.Store.DeploymentPlan(r.PathValue("id"))
 		if !ok {
-			writeJSON(w, 404, map[string]string{"error": "deploy card not found"})
+			writeJSON(w, 404, map[string]string{"error": "deployment plan not found"})
 			return
 		}
-		writeJSON(w, 200, coolifyDeployCardView(rec))
+		writeJSON(w, 200, coolifyDeploymentPlanView(rec))
 	})
+	mux.HandleFunc("POST /api/v1/coolify-deployment-plans/{id}/decision", s.handleDeploymentPlanDecision)
+	mux.HandleFunc("POST /api/v1/coolify-deployment-plans/{id}/create-project", s.handleDeploymentPlanCreateProject)
+	mux.HandleFunc("POST /api/v1/coolify-deployment-plans/{id}/deploy", s.handleDeploymentPlanDeploy)
+	mux.HandleFunc("POST /api/v1/coolify-deployment-plans/{id}/refresh", s.handleDeploymentPlanRefresh)
 
 	// Deployment proposals. These are the human control plane only: a worker
 	// can propose and read its own request, never approve or execute one.
@@ -494,34 +502,355 @@ type coolifyDeployment struct {
 	Target           map[string]any `json:"target,omitempty"`
 }
 
-// coolifyDeployCard is the dashboard shape of a deploy card. The plan carries
-// no secret value: a variable is declared by name, and the human enters its
-// value when the card is executed.
-type coolifyDeployCard struct {
-	ID              string         `json:"id"`
-	Worker          string         `json:"worker"`
-	Slug            string         `json:"slug"`
-	ConnectionID    string         `json:"connectionId"`
-	Project         string         `json:"project"`
-	ProjectUUID     string         `json:"projectUuid,omitempty"`
-	Plan            map[string]any `json:"plan"`
-	Rationale       string         `json:"rationale"`
-	Version         int            `json:"version"`
-	Status          string         `json:"status"`
-	HistoryVersions int            `json:"historyVersions"`
-	CreatedAt       time.Time      `json:"createdAt"`
-	UpdatedAt       time.Time      `json:"updatedAt"`
+// coolifyDeploymentPlan is the dashboard shape of a deployment plan. It
+// carries no secret value: a variable is declared by name and whether a human
+// has set it, never the value.
+type coolifyDeploymentPlan struct {
+	ID           string                `json:"id"`
+	Worker       string                `json:"worker"`
+	Slug         string                `json:"slug"`
+	ConnectionID string                `json:"connectionId"`
+	Status       string                `json:"status"`
+	Version      int                   `json:"version"`
+	Project      coolifyPlanProject    `json:"project"`
+	EnvVars      []coolifyPlanEnvVar   `json:"envVars"`
+	Resources    []coolifyPlanResource `json:"resources"`
+	LastAction   store.PlanAction      `json:"lastAction"`
+	CreatedAt    time.Time             `json:"createdAt"`
+	UpdatedAt    time.Time             `json:"updatedAt"`
 }
 
-func coolifyDeployCardView(rec store.DeployCardRec) coolifyDeployCard {
-	var plan map[string]any
-	_ = json.Unmarshal(rec.Plan, &plan)
-	return coolifyDeployCard{
+type coolifyPlanProject struct {
+	Name    string `json:"name"`
+	UUID    string `json:"uuid,omitempty"`
+	Created bool   `json:"created"`
+}
+
+type coolifyPlanEnvVar struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Required    bool   `json:"required"`
+	Secret      bool   `json:"secret"`
+	Default     string `json:"default,omitempty"`
+	Set         bool   `json:"set"`
+}
+
+type coolifyPlanResource struct {
+	Name            string `json:"name"`
+	Server          string `json:"server"`
+	Compose         string `json:"compose"`
+	Order           int    `json:"order"`
+	State           string `json:"state"`
+	ApplicationUUID string `json:"applicationUuid,omitempty"`
+	DeploymentUUID  string `json:"deploymentUuid,omitempty"`
+	URL             string `json:"url,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
+func coolifyDeploymentPlanView(rec store.DeploymentPlanRec) coolifyDeploymentPlan {
+	view := coolifyDeploymentPlan{
 		ID: rec.ID, Worker: rec.Worker, Slug: rec.Slug, ConnectionID: rec.ConnectionID,
-		Project: rec.Project, ProjectUUID: rec.ProjectUUID, Plan: plan, Rationale: rec.Rationale,
-		Version: rec.Version, Status: rec.Status, HistoryVersions: len(rec.History),
-		CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt,
+		Status: rec.Status, Version: rec.Version,
+		Project:    coolifyPlanProject{Name: rec.Plan.Project, UUID: rec.Plan.ProjectUUID, Created: rec.ProjectCreated},
+		EnvVars:    []coolifyPlanEnvVar{},
+		Resources:  []coolifyPlanResource{},
+		LastAction: rec.LastAction, CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt,
 	}
+	for _, v := range rec.Plan.EnvVars {
+		view.EnvVars = append(view.EnvVars, coolifyPlanEnvVar{
+			Name: v.Name, Description: v.Description, Required: v.Required,
+			Secret: v.Secret, Default: v.Default, Set: rec.EnvSet[v.Name],
+		})
+	}
+	for _, r := range rec.Plan.Resources {
+		p := rec.ResourceState[r.Name]
+		state := p.State
+		if state == "" {
+			state = store.ResourcePending
+		}
+		view.Resources = append(view.Resources, coolifyPlanResource{
+			Name: r.Name, Server: r.Server, Compose: r.Compose, Order: r.DeployOrder, State: state,
+			ApplicationUUID: p.ApplicationUUID, DeploymentUUID: p.DeploymentUUID, URL: p.URL, Error: p.Error,
+		})
+	}
+	return view
+}
+
+// planAndConnection resolves a plan and its Coolify connection for a stage
+// action.
+func (s *Server) planAndConnection(id string) (store.DeploymentPlanRec, store.SecretRec, bool) {
+	rec, ok := s.Store.DeploymentPlan(id)
+	if !ok {
+		return store.DeploymentPlanRec{}, store.SecretRec{}, false
+	}
+	conn, ok := s.coolifyConnection(rec.ConnectionID)
+	if !ok {
+		return rec, store.SecretRec{}, false
+	}
+	return rec, conn, true
+}
+
+func (s *Server) handleDeploymentPlanDecision(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		ExpectedVersion int  `json:"expectedVersion"`
+		Approve         bool `json:"approve"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&in) != nil {
+		writeJSON(w, 400, map[string]string{"error": "invalid decision"})
+		return
+	}
+	updated, conflict, err := s.Store.DeploymentPlanDecision(r.PathValue("id"), in.ExpectedVersion, in.Approve)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	if conflict {
+		writeJSON(w, 409, map[string]any{"error": "the plan changed since you read it", "plan": coolifyDeploymentPlanView(updated)})
+		return
+	}
+	writeJSON(w, 200, coolifyDeploymentPlanView(updated))
+}
+
+// handleDeploymentPlanCreateProject creates the project when the plan named a
+// new one. It is idempotent: once the project exists the call returns the plan
+// unchanged.
+func (s *Server) handleDeploymentPlanCreateProject(w http.ResponseWriter, r *http.Request) {
+	rec, conn, ok := s.planAndConnection(r.PathValue("id"))
+	if !ok {
+		writeJSON(w, 404, map[string]string{"error": "deployment plan not found"})
+		return
+	}
+	if rec.ProjectCreated {
+		writeJSON(w, 200, coolifyDeploymentPlanView(rec))
+		return
+	}
+	if rec.Plan.ProjectUUID != "" {
+		updated, err := s.Store.DeploymentPlanProjectResolved(rec.ID, rec.Plan.ProjectUUID)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, coolifyDeploymentPlanView(updated))
+		return
+	}
+	cfg, err := conn.Coolify.Normalize()
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), coolify.Timeout)
+	defer cancel()
+	project, err := coolify.CreateProject(ctx, s.httpClient(), cfg, conn.Value, rec.Plan.Project)
+	if err != nil {
+		writeJSON(w, 502, map[string]string{"error": err.Error()})
+		return
+	}
+	updated, err := s.Store.DeploymentPlanProjectResolved(rec.ID, project.UUID)
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, coolifyDeploymentPlanView(updated))
+}
+
+// handleDeploymentPlanDeploy runs the resource stage: it creates each compose
+// resource, sets its variables from the values supplied with the request, and
+// starts the deployment. Values are used immediately and never stored.
+func (s *Server) handleDeploymentPlanDeploy(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		ExpectedVersion int               `json:"expectedVersion"`
+		Values          map[string]string `json:"values"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&in) != nil {
+		writeJSON(w, 400, map[string]string{"error": "invalid deploy request"})
+		return
+	}
+	rec, conn, ok := s.planAndConnection(r.PathValue("id"))
+	if !ok {
+		writeJSON(w, 404, map[string]string{"error": "deployment plan not found"})
+		return
+	}
+	if rec.Plan.ProjectUUID == "" {
+		writeJSON(w, 400, map[string]string{"error": "create the project before deploying"})
+		return
+	}
+	if rec.Status == store.PlanStatusDraft {
+		writeJSON(w, 400, map[string]string{"error": "the plan has not been submitted"})
+		return
+	}
+	cfg, err := conn.Coolify.Normalize()
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	defer cancel()
+
+	current, err := s.Store.DeploymentPlanStatus(rec.ID, store.PlanStatusExecuting)
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	resources := append([]coolify.PlanResource(nil), rec.Plan.Resources...)
+	sort.SliceStable(resources, func(i, j int) bool { return resources[i].DeployOrder < resources[j].DeployOrder })
+	for _, res := range resources {
+		progress := current.ResourceState[res.Name]
+		if progress.State == store.ResourceRunning {
+			continue
+		}
+		serverUUID, serr := resolveServerRef(ctx, s, cfg, conn.Value, res.Server)
+		if serr != "" {
+			current = s.recordPlanFailure(current, res.Name, serr)
+			continue
+		}
+		app, err := coolify.CreateComposeApplication(ctx, s.httpClient(), cfg, conn.Value, coolify.ComposeApplicationRequest{
+			ProjectUUID: current.Plan.ProjectUUID, ServerUUID: serverUUID, Name: res.Name, DockerComposeRaw: res.Compose,
+		})
+		if err != nil {
+			current = s.recordPlanFailure(current, res.Name, err.Error())
+			continue
+		}
+		if err := s.applyPlanEnv(ctx, cfg, conn.Value, current, app.UUID, in.Values); err != nil {
+			current = s.recordPlanFailure(current, res.Name, err.Error())
+			continue
+		}
+		handle, err := coolify.Deploy(ctx, s.httpClient(), cfg, conn.Value, app.UUID, app.Revision, false)
+		if err != nil {
+			current = s.recordPlanFailure(current, res.Name, err.Error())
+			continue
+		}
+		current, err = s.Store.DeploymentPlanResourceProgress(current.ID, res.Name, store.ResourceProgress{
+			State: store.ResourceDeploying, ApplicationUUID: app.UUID, DeploymentUUID: handle.DeploymentUUID, URL: app.FQDN,
+		})
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	names := []string{}
+	for _, v := range rec.Plan.EnvVars {
+		names = append(names, v.Name)
+	}
+	if len(names) > 0 {
+		if current, err = s.Store.DeploymentPlanEnvValueSet(current.ID, names); err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	writeJSON(w, 200, coolifyDeploymentPlanView(current))
+}
+
+// handleDeploymentPlanRefresh polls the deployments the plan started and
+// updates each resource's state. It is safe to call repeatedly.
+func (s *Server) handleDeploymentPlanRefresh(w http.ResponseWriter, r *http.Request) {
+	rec, conn, ok := s.planAndConnection(r.PathValue("id"))
+	if !ok {
+		writeJSON(w, 404, map[string]string{"error": "deployment plan not found"})
+		return
+	}
+	cfg, err := conn.Coolify.Normalize()
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), coolify.Timeout)
+	defer cancel()
+	current := rec
+	allRunning := len(current.Plan.Resources) > 0
+	for _, res := range current.Plan.Resources {
+		progress := current.ResourceState[res.Name]
+		if progress.DeploymentUUID != "" && progress.State == store.ResourceDeploying {
+			if dep, derr := coolify.GetDeployment(ctx, s.httpClient(), cfg, conn.Value, progress.DeploymentUUID); derr == nil {
+				if done, failed := coolify.DeploymentTerminal(dep.Status); done {
+					progress.State = store.ResourceRunning
+					if failed {
+						progress.State = store.ResourceFailed
+						progress.Error = dep.Status
+					}
+				}
+			}
+		}
+		if progress.ApplicationUUID != "" {
+			if app, aerr := coolify.GetApplication(ctx, s.httpClient(), cfg, conn.Value, progress.ApplicationUUID); aerr == nil {
+				progress.URL = app.FQDN
+			}
+		}
+		if progress.State != store.ResourceRunning {
+			allRunning = false
+		}
+		if updated, uerr := s.Store.DeploymentPlanResourceProgress(current.ID, res.Name, progress); uerr == nil {
+			current = updated
+		}
+	}
+	if allRunning && current.Status != store.PlanStatusDone {
+		if updated, uerr := s.Store.DeploymentPlanStatus(current.ID, store.PlanStatusDone); uerr == nil {
+			current = updated
+		}
+	}
+	writeJSON(w, 200, coolifyDeploymentPlanView(current))
+}
+
+// resolveServerRef turns a resource's server reference into a Coolify server
+// id, using the same rules as the validator.
+func resolveServerRef(ctx context.Context, s *Server, cfg coolify.Config, token, ref string) (string, string) {
+	servers, err := coolify.ListServers(ctx, s.httpClient(), cfg, token)
+	if err != nil {
+		return "", err.Error()
+	}
+	planCtx := coolify.PlanContext{}
+	for _, srv := range servers {
+		entry := coolify.PlanServer{UUID: srv.UUID, Name: srv.Name}
+		if topo, ok := cfg.ServerTopology(srv.UUID); ok {
+			for _, role := range topo.Roles {
+				entry.Roles = append(entry.Roles, role.Name)
+			}
+		}
+		planCtx.Servers = append(planCtx.Servers, entry)
+	}
+	uuid, serr := coolify.ResolvePlanServer(planCtx, ref)
+	if serr != "" {
+		return "", serr
+	}
+	return uuid, ""
+}
+
+// applyPlanEnv sets every declared variable on a created application. A
+// required secret with no value fails the resource rather than deploying it
+// with a missing variable.
+func (s *Server) applyPlanEnv(ctx context.Context, cfg coolify.Config, token string, rec store.DeploymentPlanRec, appUUID string, values map[string]string) error {
+	for _, v := range rec.Plan.EnvVars {
+		value, ok := values[v.Name]
+		if !ok {
+			value = v.Default
+		}
+		if value == "" && v.Required {
+			return fmt.Errorf("required variable %s has no value", v.Name)
+		}
+		if value == "" {
+			continue
+		}
+		if err := coolify.SetEnv(ctx, s.httpClient(), cfg, token, appUUID, v.Name, value, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// recordPlanFailure stores a failed resource state and returns the updated
+// plan.
+func (s *Server) recordPlanFailure(rec store.DeploymentPlanRec, name, msg string) store.DeploymentPlanRec {
+	progress := rec.ResourceState[name]
+	progress.State = store.ResourceFailed
+	progress.Error = msg
+	updated, err := s.Store.DeploymentPlanResourceProgress(rec.ID, name, progress)
+	if err != nil {
+		return rec
+	}
+	return updated
 }
 
 func (s *Server) handleSaveCoolify(w http.ResponseWriter, r *http.Request) {

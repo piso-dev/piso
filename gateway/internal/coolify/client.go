@@ -54,16 +54,27 @@ func (e *APIError) Error() string {
 type Application struct {
 	UUID          string `json:"uuid"`
 	Name          string `json:"name"`
+	Description   string `json:"description,omitempty"`
 	Status        string `json:"status,omitempty"`
 	FQDN          string `json:"fqdn,omitempty"`
 	GitRepository string `json:"gitRepository,omitempty"`
 	GitBranch     string `json:"gitBranch,omitempty"`
 	GitCommitSHA  string `json:"gitCommitSHA,omitempty"`
 	BuildPack     string `json:"buildPack,omitempty"`
+	PortsExposes  string `json:"portsExposes,omitempty"`
+	PortsMappings string `json:"portsMappings,omitempty"`
+	ServerUUID    string `json:"serverUuid,omitempty"`
+	ServerName    string `json:"serverName,omitempty"`
 	UpdatedAt     string `json:"updatedAt,omitempty"`
 	// Revision identifies this exact observed state. A deployment proposal
 	// pins it and the executor refuses to run against a different one.
 	Revision string `json:"revision"`
+}
+
+// Project is the whitelisted view of one Coolify project.
+type Project struct {
+	UUID string `json:"uuid"`
+	Name string `json:"name"`
 }
 
 // Server is the whitelisted view of one Coolify server. Settings, validation
@@ -125,12 +136,17 @@ type Logs struct {
 type applicationWire struct {
 	UUID          string `json:"uuid"`
 	Name          string `json:"name"`
+	Description   string `json:"description"`
 	Status        string `json:"status"`
 	FQDN          string `json:"fqdn"`
 	GitRepository string `json:"git_repository"`
 	GitBranch     string `json:"git_branch"`
 	GitCommitSHA  string `json:"git_commit_sha"`
 	BuildPack     string `json:"build_pack"`
+	PortsExposes  string `json:"ports_exposes"`
+	PortsMappings string `json:"ports_mappings"`
+	ServerUUID    string `json:"server_id"`
+	ServerName    string `json:"server_name"`
 	UpdatedAt     string `json:"updated_at"`
 	ConfigHash    string `json:"config_hash"`
 }
@@ -139,12 +155,17 @@ func (w applicationWire) view() Application {
 	a := Application{
 		UUID:          w.UUID,
 		Name:          w.Name,
+		Description:   w.Description,
 		Status:        w.Status,
 		FQDN:          w.FQDN,
 		GitRepository: w.GitRepository,
 		GitBranch:     w.GitBranch,
 		GitCommitSHA:  w.GitCommitSHA,
 		BuildPack:     w.BuildPack,
+		PortsExposes:  w.PortsExposes,
+		PortsMappings: w.PortsMappings,
+		ServerUUID:    w.ServerUUID,
+		ServerName:    w.ServerName,
 		UpdatedAt:     w.UpdatedAt,
 	}
 	a.Revision = Revision(a, w.ConfigHash)
@@ -708,4 +729,80 @@ func DeleteDatabase(ctx context.Context, client *http.Client, cfg Config, token,
 	query := url.Values{"delete_volumes": {strconv.FormatBool(deleteVolumes)}}
 	_, err = request(ctx, client, cfg, token, http.MethodDelete, "/databases/"+seg, query, nil)
 	return err
+}
+
+// ---- projects --------------------------------------------------------------
+
+// ListProjects reads every project visible to the token. A deployment plan
+// uses it to tell an existing project from a new one.
+func ListProjects(ctx context.Context, client *http.Client, cfg Config, token string) ([]Project, error) {
+	var wire []struct {
+		UUID string `json:"uuid"`
+		Name string `json:"name"`
+	}
+	if err := call(ctx, client, cfg, token, http.MethodGet, "/projects", nil, &wire); err != nil {
+		return nil, err
+	}
+	out := make([]Project, 0, len(wire))
+	for _, w := range wire {
+		out = append(out, Project{UUID: w.UUID, Name: w.Name})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// CreateProject creates a project and returns its id. It is called only from
+// the card, when the plan names no existing project. Nothing is deployed.
+func CreateProject(ctx context.Context, client *http.Client, cfg Config, token, name string) (Project, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return Project{}, fmt.Errorf("project name is required")
+	}
+	body, err := json.Marshal(map[string]string{"name": name})
+	if err != nil {
+		return Project{}, fmt.Errorf("invalid project request")
+	}
+	var wire struct {
+		UUID string `json:"uuid"`
+		Name string `json:"name"`
+	}
+	if err := callBody(ctx, client, cfg, token, http.MethodPost, "/projects", nil, body, &wire); err != nil {
+		return Project{}, err
+	}
+	return Project{UUID: wire.UUID, Name: wire.Name}, nil
+}
+
+// ---- compose applications --------------------------------------------------
+
+// ComposeApplicationRequest creates a docker-compose application from a raw
+// compose document. It is the mutation the card runs when it deploys a plan
+// resource. Auto-deploy, previews and instant deploy are forced off.
+type ComposeApplicationRequest struct {
+	ProjectUUID                 string `json:"project_uuid"`
+	ServerUUID                  string `json:"server_uuid"`
+	EnvironmentName             string `json:"environment_name,omitempty"`
+	EnvironmentUUID             string `json:"environment_uuid,omitempty"`
+	DestinationUUID             string `json:"destination_uuid,omitempty"`
+	Name                        string `json:"name,omitempty"`
+	DockerComposeRaw            string `json:"docker_compose_raw"`
+	InstantDeploy               bool   `json:"instant_deploy"`
+	IsAutoDeployEnabled         bool   `json:"is_auto_deploy_enabled"`
+	IsPreviewDeploymentsEnabled bool   `json:"is_preview_deployments_enabled"`
+}
+
+// CreateComposeApplication creates a docker-compose application from a raw
+// document. Nothing is built or started until the card deploys it.
+func CreateComposeApplication(ctx context.Context, client *http.Client, cfg Config, token string, req ComposeApplicationRequest) (Application, error) {
+	req.InstantDeploy = false
+	req.IsAutoDeployEnabled = false
+	req.IsPreviewDeploymentsEnabled = false
+	body, err := json.Marshal(req)
+	if err != nil {
+		return Application{}, fmt.Errorf("invalid compose application request")
+	}
+	var wire applicationWire
+	if err := callBody(ctx, client, cfg, token, http.MethodPost, "/applications/dockercompose", nil, body, &wire); err != nil {
+		return Application{}, err
+	}
+	return wire.view(), nil
 }
