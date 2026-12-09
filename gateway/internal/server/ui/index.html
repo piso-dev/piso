@@ -6646,7 +6646,7 @@ function gitBindInputs() {
       async function coolifyFetchServers(id) {
         try {
           const out = await api('coolify/' + enc(id) + '/servers');
-          coolifyTopology.set(id, {servers: (out.servers || []).map(s => ({uuid: s.uuid, name: s.name, ipEnv: s.ipEnv || '', ipValue: s.ipValue || '', ipEnvExists: !!s.ipEnvExists, roles: s.roles || []})), ipVariables: out.ipVariables || [], error: ''});
+          coolifyTopology.set(id, {servers: (out.servers || []).map(s => ({uuid: s.uuid, name: s.name, roles: s.roles || []})), error: ''});
         } catch (error) {
           coolifyTopology.set(id, {servers: [], error: error.message});
         }
@@ -6661,8 +6661,7 @@ function gitBindInputs() {
         if (!t || t.loading) return '<p class="topo-status" role="status">Loading servers…</p>';
         if (t.error) return `<p class="git-probe-error" role="alert">${esc(t.error)}</p><div class="actions">${button('Retry', 'coolify-load-servers', c.id, 'quiet')}</div>`;
         if (!t.servers.length) return '<p class="muted">No servers were returned for this connection.</p>';
-        const options = (t.ipVariables || []).map(v => `<option value="${esc(v.key)}"></option>`).join('');
-        return `<datalist id="coolify-ipvars-${esc(c.id)}">${options}</datalist><div class="server-list">${t.servers.map(s => coolifyServerBlock(c, s)).join('')}</div>`;
+        return `<div class="server-list">${t.servers.map(s => coolifyServerBlock(c, s)).join('')}</div>`;
       }
       function coolifyServerBlock(c, s) {
         const roles = (s.roles || []).map(r => `<div class="role-line">
@@ -6672,14 +6671,6 @@ function gitBindInputs() {
           </div>`).join('');
         return `<div class="server-block" data-server="${esc(s.uuid)}">
           <h5 class="server-name">${esc(s.name || s.uuid)}</h5>
-          <div class="topo-row">
-            <label class="topo-field">IP variable<input data-coolify-topo data-id="${esc(c.id)}" data-server="${esc(s.uuid)}" data-field="ipEnv" value="${esc(s.ipEnv || '')}" list="coolify-ipvars-${esc(c.id)}" placeholder="SERVER_2_IP" autocomplete="off"></label>
-            <label class="topo-field">Value<input data-coolify-topo data-id="${esc(c.id)}" data-server="${esc(s.uuid)}" data-field="ipValue" value="${esc(s.ipValue || '')}" placeholder="10.0.0.2" autocomplete="off" title="Written at Coolify only. Piso records that the value changed so every gateway sees the new revision; it never stores the value."></label>
-            <button type="button" data-action="coolify-set-ip" data-id="${esc(c.id)}" data-server="${esc(s.uuid)}">Set</button>
-          </div>
-          ${s.ipEnv && !s.ipEnvExists ? `<p class="topo-note muted">No team variable named <code>${esc(s.ipEnv)}</code> at Coolify yet.</p>` : ''}
-          ${s.ipSet ? `<p class="topo-status" role="status">${s.ipUpdated ? 'Updated' : 'Created'} <code>${esc(s.ipEnv)}</code> at Coolify. Other gateways record the change and resources pick it up after a redeploy or restart.</p>` : ''}
-          ${s.ipError ? `<p class="git-probe-error" role="alert">${esc(s.ipError)}</p>` : ''}
           <div class="role-head">
             <h6 class="role-title">Roles</h6>
             <p class="role-subtitle">What this server is for. A worker plans the deployment around these.</p>
@@ -6696,7 +6687,7 @@ function gitBindInputs() {
       async function coolifySaveTopology(id) {
         const t = coolifyTopology.get(id);
         if (!t) return;
-        await api('coolify/' + enc(id) + '/servers', 'PUT', {servers: (t.servers || []).map(s => ({uuid: s.uuid, ipEnv: (s.ipEnv || '').trim(), roles: (s.roles || []).map(r => ({name: r.name, description: r.description || ''}))}))});
+        await api('coolify/' + enc(id) + '/servers', 'PUT', {servers: (t.servers || []).map(s => ({uuid: s.uuid, roles: (s.roles || []).map(r => ({name: r.name, description: r.description || ''}))}))});
         await changed(['coolify']);
       }
       // The action reads the row's live inputs, not just the mirrored state: a
@@ -6706,26 +6697,6 @@ function gitBindInputs() {
       function coolifyRowValue(source, field, fallback) {
         const el = source?.closest('.server-block')?.querySelector(`[data-field="${field}"]`);
         return el ? el.value : (fallback || '');
-      }
-      async function coolifySetIP(id, serverUuid, source) {
-        const t = coolifyTopology.get(id);
-        const s = t?.servers.find(x => x.uuid === serverUuid);
-        if (!s) return;
-        const key = coolifyRowValue(source, 'ipEnv', s.ipEnv).trim();
-        const value = coolifyRowValue(source, 'ipValue', s.ipValue);
-        s.ipEnv = key; s.ipValue = value;
-        s.ipError = ''; s.ipSet = false;
-        if (!key) { s.ipError = 'Enter an IP variable name.'; renderContent(); return; }
-        try {
-          // One writer for the row. The handler records the variable name and the
-          // tag of its value together, so nothing here has to save the topology
-          // afterwards: that second write was a competing writer that dropped the
-          // tag whenever the server had no stored topology yet.
-          const out = await api('coolify/' + enc(id) + '/team-envs', 'POST', {uuid: serverUuid, key, value});
-          s.ipSet = true; s.ipUpdated = !!(out && out.updated);
-          await changed(['coolify']);
-        } catch (error) { s.ipError = error.message; }
-        renderContent();
       }
       async function coolifyAddRole(id, serverUuid, source) {
         const t = coolifyTopology.get(id);
@@ -6764,20 +6735,6 @@ function gitBindInputs() {
           const s = t?.servers.find(x => x.uuid === el.dataset.server);
           if (!s) return;
           s[el.dataset.field] = el.value;
-          if (el.dataset.field === 'ipEnv' || el.dataset.field === 'ipValue') { s.ipSet = false; s.ipError = ''; }
-          if (el.dataset.field === 'ipEnv') {
-            // The team variable is the source of truth: picking a known name
-            // fills the value from what Coolify currently holds.
-            const match = (t.ipVariables || []).find(v => v.key === el.value.trim());
-            const valueEl = el.closest('.server-block')?.querySelector('[data-field="ipValue"]');
-            if (match) {
-              s.ipValue = match.value || '';
-              s.ipEnvExists = true;
-              if (valueEl) valueEl.value = s.ipValue;
-            } else {
-              s.ipEnvExists = false;
-            }
-          }
         });
       }
       function renderCoolify(intro) {
@@ -9990,7 +9947,6 @@ function gitBindInputs() {
         if (name === "coolify-probe") return coolifyProbe(id);
         if (name === "coolify-remove") return coolifyRemove(id);
         if (name === "coolify-load-servers") return coolifyLoadServers(id);
-        if (name === "coolify-set-ip") return coolifySetIP(id, source?.dataset?.server, source);
         if (name === "coolify-add-role") return coolifyAddRole(id, source?.dataset?.server, source);
         if (name === "coolify-remove-role") return coolifyRemoveRole(id, source?.dataset?.server, source?.dataset?.role);
         if (name === "namecheap-capabilities") return namecheapShowCapabilities(id);

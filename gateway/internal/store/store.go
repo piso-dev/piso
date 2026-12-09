@@ -1908,8 +1908,8 @@ func recordOnlyPattern(r Record, patternID string) bool {
 // cloneSecretRec returns a deep copy of one vault row.
 //
 // Every accessor returns a clone. The rows are handed to handlers that edit them
-// in place -- the Coolify topology editor sets IPEnv and IPValueRev on the row it
-// read -- and a shallow copy shares the *Config pointer and the Servers backing
+// in place -- the Coolify topology editor sets roles on the row it read -- and a
+// shallow copy shares the *Config pointer and the Servers backing
 // array with live state. Such an edit therefore wrote through to the store
 // before the handler's conflict check ran, so ReplaceSecretIfUnchanged compared a
 // slice the caller had already mutated: reflect.DeepEqual always saw the two as

@@ -27,7 +27,7 @@ func (h *Handler) registerCoolify() {
 
 	h.Register(Tool{
 		Name:        "coolify_servers_list",
-		Description: "Summarise every reachable Coolify server: id, name, ipEnv, reachability, roles and capabilities, the host ports in use and free, and the running applications on each. Also lists the projects, so a plan can name an existing one. Read-only.",
+		Description: "Summarise every reachable Coolify server: id, name, the wireguard IP read from host metrics, reachability, roles and capabilities, the host ports in use and free, and the running applications on each. Also lists the projects, so a plan can name an existing one. Read-only.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
 		Call:        h.toolCoolifyServersList,
 	})
@@ -189,6 +189,16 @@ type coolifyServersListing struct {
 	Connections []coolifyConnectionSummary `json:"connections"`
 	Complete    bool                       `json:"complete"`
 	Errors      []coolifyError             `json:"errors"`
+	// Metrics reports the host-metrics read. It is separate from Complete and
+	// Errors: Complete means every Coolify connection was read, while a metrics
+	// problem only means the wireguard IP and the live free-port set may be
+	// missing.
+	Metrics *coolifyMetricsStatus `json:"metrics,omitempty"`
+}
+
+type coolifyMetricsStatus struct {
+	ConnectionID string `json:"connectionId,omitempty"`
+	Error        string `json:"error,omitempty"`
 }
 
 type coolifyConnectionSummary struct {
@@ -200,14 +210,16 @@ type coolifyConnectionSummary struct {
 }
 
 type coolifyServerView struct {
-	ID           string               `json:"id"`
-	Name         string               `json:"name"`
-	IPEnv        string               `json:"ipEnv,omitempty"`
-	Reachable    bool                 `json:"reachable"`
-	Roles        []coolify.RoleConfig `json:"roles,omitempty"`
-	Capabilities []string             `json:"capabilities,omitempty"`
-	Ports        coolifyServerPorts   `json:"ports"`
-	Applications []coolifyServerApp   `json:"applications,omitempty"`
+	ID                string               `json:"id"`
+	Name              string               `json:"name"`
+	WireguardIP       string               `json:"wireguardIp,omitempty"`
+	WireguardIPSource string               `json:"wireguardIpSource,omitempty"`
+	Reachable         bool                 `json:"reachable"`
+	Roles             []coolify.RoleConfig `json:"roles,omitempty"`
+	Capabilities      []string             `json:"capabilities,omitempty"`
+	Ports             coolifyServerPorts   `json:"ports"`
+	PortsSource       string               `json:"portsSource,omitempty"`
+	Applications      []coolifyServerApp   `json:"applications,omitempty"`
 }
 
 type coolifyServerPorts struct {
@@ -271,7 +283,23 @@ func (h *Handler) toolCoolifyServersList(caller store.WorkerRec, args json.RawMe
 	out := &coolifyServersListing{Complete: true, Errors: []coolifyError{}}
 	ctx, cancel := context.WithTimeout(context.Background(), coolify.Timeout)
 	defer cancel()
-	for _, rec := range h.coolifyConnections(caller) {
+	conns := h.coolifyConnections(caller)
+	// Host metrics are best effort. A missing or ambiguous Grafana connection,
+	// or a failed read, degrades only the wireguard IP and the live port set;
+	// the Coolify summary is still returned. Complete means every Coolify
+	// connection was read, so a metrics problem is reported here and never in
+	// Complete.
+	session, metricsConn, metricsNote := h.bestEffortGrafanaSession(caller)
+	if len(conns) > 0 {
+		status := &coolifyMetricsStatus{}
+		if session != nil {
+			status.ConnectionID = metricsConn.ID
+		} else {
+			status.Error = "host metrics unavailable: " + metricsNote
+		}
+		out.Metrics = status
+	}
+	for _, rec := range conns {
 		cfg, err := rec.Coolify.Normalize()
 		if err != nil {
 			out.Complete = false
@@ -284,6 +312,15 @@ func (h *Handler) toolCoolifyServersList(caller store.WorkerRec, args json.RawMe
 			out.Complete = false
 			out.Errors = append(out.Errors, coolifyError{rec.ID, err.Error()})
 			continue
+		}
+		var metrics map[string]hostMetrics
+		metricsRead := false
+		if session != nil {
+			if m, merr := fetchHostMetrics(ctx, session, servers); merr == nil {
+				metrics, metricsRead = m, true
+			} else if out.Metrics != nil && out.Metrics.Error == "" {
+				out.Metrics.Error = "host metrics could not be read: " + merr.Error()
+			}
 		}
 		if projects, perr := coolify.ListProjects(ctx, h.CoolifyHTTPClient, cfg, rec.Value); perr == nil {
 			conn.Projects = projects
@@ -304,43 +341,66 @@ func (h *Handler) toolCoolifyServersList(caller store.WorkerRec, args json.RawMe
 			}
 		}
 		for _, srv := range servers {
-			// The server is represented by its id and the ipEnv reference only:
-			// the env var name is the reference Piso stores, and the value stays
-			// at Coolify. srv.IP is deliberately not carried into the summary.
+			apps := byServer[srv.UUID]
+			sort.Slice(apps, func(i, j int) bool { return apps[i].Name < apps[j].Name })
+			// The server is represented by its id and the wireguard IP read from
+			// host metrics; the worker writes that literal address into a compose.
+			// The Coolify-reported ip is still deliberately not carried into the
+			// summary.
 			view := coolifyServerView{ID: srv.UUID, Name: srv.Name, Reachable: srv.UnreachableCount == 0}
 			if topo, ok := cfg.ServerTopology(srv.UUID); ok {
-				view.IPEnv = topo.IPEnv
 				view.Roles = topo.Roles
 				view.Capabilities = roleNames(topo.Roles)
-				if lo, hi, rerr := coolify.ParsePortRange(topo.PortRange); rerr == nil {
-					view.Ports.Range = topo.PortRange
-					used := []int{}
-					seen := map[int]bool{}
-					for i := range byServer[srv.UUID] {
-						for _, p := range byServer[srv.UUID][i].Ports {
-							if p.HostPort > 0 && !seen[p.HostPort] {
-								seen[p.HostPort] = true
-								used = append(used, p.HostPort)
-							}
-						}
-					}
-					sort.Ints(used)
-					for _, p := range used {
-						host, container := p, 0
-						for _, app := range byServer[srv.UUID] {
-							for _, port := range app.Ports {
-								if port.HostPort == p {
-									container = port.ContainerPort
+			}
+			if m, ok := metrics[srv.UUID]; ok {
+				view.PortsSource = "metrics"
+				view.Ports.Range = m.Range
+				view.Ports.Free = m.FreeRanges
+				view.Ports.Used = fillUsedFromApps(m.UsedPorts, apps)
+				if m.WireguardIP != "" {
+					view.WireguardIP = m.WireguardIP
+					view.WireguardIPSource = "metrics"
+				} else {
+					view.WireguardIPSource = "absent"
+				}
+			} else {
+				if metricsRead {
+					// The query succeeded but the exporter reported nothing for
+					// this server: its IP is absent, not empty.
+					view.WireguardIPSource = "absent"
+				}
+				if topo, ok := cfg.ServerTopology(srv.UUID); ok {
+					// The operator-declared range is the fallback when no host metrics
+					// are available for this server.
+					if lo, hi, rerr := coolify.ParsePortRange(topo.PortRange); rerr == nil {
+						view.PortsSource = "coolify"
+						view.Ports.Range = topo.PortRange
+						used := []int{}
+						seen := map[int]bool{}
+						for i := range apps {
+							for _, p := range apps[i].Ports {
+								if p.HostPort > 0 && !seen[p.HostPort] {
+									seen[p.HostPort] = true
+									used = append(used, p.HostPort)
 								}
 							}
 						}
-						view.Ports.Used = append(view.Ports.Used, coolifyUsedPort{HostPort: host, ContainerPort: container})
+						sort.Ints(used)
+						for _, p := range used {
+							host, container := p, 0
+							for _, app := range apps {
+								for _, port := range app.Ports {
+									if port.HostPort == p {
+										container = port.ContainerPort
+									}
+								}
+							}
+							view.Ports.Used = append(view.Ports.Used, coolifyUsedPort{HostPort: host, ContainerPort: container})
+						}
+						view.Ports.Free = coolify.FreePortRanges(lo, hi, used)
 					}
-					view.Ports.Free = coolify.FreePortRanges(lo, hi, used)
 				}
 			}
-			apps := byServer[srv.UUID]
-			sort.Slice(apps, func(i, j int) bool { return apps[i].Name < apps[j].Name })
 			view.Applications = apps
 			conn.Servers = append(conn.Servers, view)
 		}
@@ -348,6 +408,32 @@ func (h *Handler) toolCoolifyServersList(caller store.WorkerRec, args json.RawMe
 		out.Connections = append(out.Connections, conn)
 	}
 	return out, nil
+}
+
+// fillUsedFromApps adds the container port and the resource name to each
+// metrics-used host port when a Coolify application publishes the same host
+// port. The metrics are the source of truth for which ports are taken; the
+// application mapping only supplies the container side.
+func fillUsedFromApps(used []coolifyUsedPort, apps []coolifyServerApp) []coolifyUsedPort {
+	out := make([]coolifyUsedPort, len(used))
+	copy(out, used)
+	for i := range out {
+		for _, app := range apps {
+			matched := false
+			for _, p := range app.Ports {
+				if p.HostPort == out[i].HostPort && p.HostPort != 0 {
+					out[i].ContainerPort = p.ContainerPort
+					out[i].Resource = app.Name
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+	}
+	return out
 }
 
 // serverAppView flattens one application. Published ports come from the

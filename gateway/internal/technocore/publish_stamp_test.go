@@ -78,7 +78,7 @@ func TestSealedPublishEditRoundTrip(t *testing.T) {
 	}
 
 	// The dashboard's topology edit: same token, new server.
-	rec.Coolify.Servers = []coolify.ServerConfig{{UUID: "srv-1", IPEnv: "SERVER_1_IP", IPValueRev: "rev1"}}
+	rec.Coolify.Servers = []coolify.ServerConfig{{UUID: "srv-1", PortRange: "8000-8002"}}
 	if err := st.ReplaceSecret(rec); err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestSealedTopologySurvivesAConcurrentEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 	newCfg := oldCfg
-	newCfg.Servers = []coolify.ServerConfig{{UUID: "srv-1", IPEnv: "SERVER_1_IP", IPValueRev: "rev1"}}
+	newCfg.Servers = []coolify.ServerConfig{{UUID: "srv-1", PortRange: "8000-8002"}}
 	rec := addCoolifyRow(t, st, oldCfg)
 	// B already published the connection once, so the pull matches by id.
 	oldPlain, _ := coolify.Encode(oldCfg, "tok", nil)
@@ -134,7 +134,7 @@ func TestSealedTopologySurvivesAConcurrentEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec, _ = st.SecretByID("sec_cool")
-	if rec.Coolify == nil || len(rec.Coolify.Servers) != 1 || rec.Coolify.Servers[0].IPEnv != "SERVER_1_IP" {
+	if rec.Coolify == nil || len(rec.Coolify.Servers) != 1 || rec.Coolify.Servers[0].PortRange != "8000-8002" {
 		t.Fatalf("B did not keep the pulled topology: %+v", rec.Coolify)
 	}
 
@@ -155,7 +155,7 @@ func TestSealedTopologySurvivesAConcurrentEdit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(bundle.Config.Servers) != 2 || bundle.Config.Servers[0].IPEnv != "SERVER_1_IP" {
+	if len(bundle.Config.Servers) != 2 || bundle.Config.Servers[0].PortRange != "8000-8002" {
 		t.Fatalf("an unrelated edit dropped the IP variable: %+v", bundle.Config.Servers)
 	}
 	_ = coord
@@ -236,7 +236,7 @@ func TestTopologySaveDuringPublishSurvives(t *testing.T) {
 		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/secrets" && st != nil {
 			cur, ok := st.SecretByID("sec_cool")
 			if ok {
-				cur.Coolify.Servers = []coolify.ServerConfig{{UUID: "srv-9", IPEnv: "SERVER_9_IP"}}
+				cur.Coolify.Servers = []coolify.ServerConfig{{UUID: "srv-9", PortRange: "9000"}}
 				_ = st.ReplaceSecret(cur)
 			}
 		}
@@ -268,7 +268,7 @@ func TestTopologySaveDuringPublishSurvives(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec, _ := st.SecretByID("sec_cool")
-	if rec.Coolify == nil || len(rec.Coolify.Servers) != 1 || rec.Coolify.Servers[0].IPEnv != "SERVER_9_IP" {
+	if rec.Coolify == nil || len(rec.Coolify.Servers) != 1 || rec.Coolify.Servers[0].PortRange != "9000" {
 		t.Fatalf("a save during the publish was lost: %+v", rec.Coolify)
 	}
 	if rec.TechnocoreID != "rid-c" {
@@ -293,9 +293,9 @@ func TestPullOverUnpublishedEditDiscardsAndClears(t *testing.T) {
 	// (srv-2), so this is a genuine discard and not a rebase of unchanged bytes.
 	published, _ := coolify.Encode(baseCfg, "tok", nil)
 	edited := baseCfg
-	edited.Servers = []coolify.ServerConfig{{UUID: "srv-1", IPEnv: "SERVER_1_IP"}}
+	edited.Servers = []coolify.ServerConfig{{UUID: "srv-1", PortRange: "8000-8002"}}
 	newer := baseCfg
-	newer.Servers = []coolify.ServerConfig{{UUID: "srv-2", IPEnv: "SERVER_2_IP"}}
+	newer.Servers = []coolify.ServerConfig{{UUID: "srv-2", PortRange: "8001"}}
 
 	rec := store.SecretRec{
 		ID: "sec_cool", Name: "Coolify", Kind: coolify.Kind, GatewayOnly: true,

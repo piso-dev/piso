@@ -3,11 +3,8 @@ package coolify
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"sort"
-	"strconv"
-	"strings"
 )
 
 // Team shared environment variables. Coolify's team-level variables are
@@ -70,66 +67,4 @@ func ListTeamEnvs(ctx context.Context, client *http.Client, cfg Config, token st
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out, nil
-}
-
-// CreateTeamEnv creates one team shared variable and returns its id.
-func CreateTeamEnv(ctx context.Context, client *http.Client, cfg Config, token string, in TeamEnv) (TeamEnv, error) {
-	body, err := json.Marshal(in)
-	if err != nil {
-		return TeamEnv{}, fmt.Errorf("invalid team variable")
-	}
-	var wire teamEnvWire
-	if err := callBody(ctx, client, cfg, token, http.MethodPost, "/team/envs", nil, body, &wire); err != nil {
-		return TeamEnv{}, err
-	}
-	return wire.view(), nil
-}
-
-// UpdateTeamEnv replaces one team shared variable by integer id.
-func UpdateTeamEnv(ctx context.Context, client *http.Client, cfg Config, token string, id int, in TeamEnv) error {
-	if id <= 0 {
-		return fmt.Errorf("invalid team variable id")
-	}
-	body, err := json.Marshal(in)
-	if err != nil {
-		return fmt.Errorf("invalid team variable")
-	}
-	_, err = request(ctx, client, cfg, token, http.MethodPatch, "/team/envs/"+strconv.Itoa(id), nil, body)
-	return err
-}
-
-// DeleteTeamEnv removes one team shared variable by integer id. It is the only
-// way to change a shown-once (locked) variable, which the API refuses to patch.
-func DeleteTeamEnv(ctx context.Context, client *http.Client, cfg Config, token string, id int) error {
-	if id <= 0 {
-		return fmt.Errorf("invalid team variable id")
-	}
-	_, err := request(ctx, client, cfg, token, http.MethodDelete, "/team/envs/"+strconv.Itoa(id), nil, nil)
-	return err
-}
-
-// UpsertTeamEnv sets the named team variable, creating it or updating it in
-// place. updated reports which happened. The key is matched exactly; Coolify
-// keys are case-sensitive.
-func UpsertTeamEnv(ctx context.Context, client *http.Client, cfg Config, token, key string, in TeamEnv) (TeamEnv, bool, error) {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return TeamEnv{}, false, fmt.Errorf("team variable key is required")
-	}
-	existing, err := ListTeamEnvs(ctx, client, cfg, token)
-	if err != nil {
-		return TeamEnv{}, false, err
-	}
-	in.Key = key
-	for _, env := range existing {
-		if env.Key == key {
-			if err := UpdateTeamEnv(ctx, client, cfg, token, env.ID, in); err != nil {
-				return TeamEnv{}, true, err
-			}
-			in.ID = env.ID
-			return in, true, nil
-		}
-	}
-	created, err := CreateTeamEnv(ctx, client, cfg, token, in)
-	return created, false, err
 }

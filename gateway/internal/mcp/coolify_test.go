@@ -100,7 +100,7 @@ func TestCoolifyServersListSummarisesTopologyAndPorts(t *testing.T) {
 	cfg, err := (coolify.Config{
 		BaseURL: "https://coolify.example.com",
 		Servers: []coolify.ServerConfig{{
-			UUID: "srv-app", IPEnv: "APP_IP", PortRange: "8000-8002",
+			UUID: "srv-app", PortRange: "8000-8002",
 			Roles: []coolify.RoleConfig{{Name: "application", Description: "web"}},
 		}},
 	}).Normalize()
@@ -137,7 +137,7 @@ func TestCoolifyServersListSummarisesTopologyAndPorts(t *testing.T) {
 		t.Fatalf("servers missing: %+v", conn.Servers)
 	}
 	srv := conn.Servers[0]
-	if srv.ID != "srv-app" || srv.IPEnv != "APP_IP" || !srv.Reachable {
+	if srv.ID != "srv-app" || !srv.Reachable {
 		t.Fatalf("server identity wrong: %+v", srv)
 	}
 	if len(srv.Roles) != 1 || srv.Roles[0].Name != "application" || len(srv.Capabilities) != 1 || srv.Capabilities[0] != "application" {

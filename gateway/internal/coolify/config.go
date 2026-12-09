@@ -45,26 +45,18 @@ type Config struct {
 }
 
 // ServerConfig is the Piso-side view of one Coolify server's place in the
-// deployment topology. UUID identifies the Coolify server; Roles and IPEnv are
-// Piso metadata that Coolify does not model.
+// deployment topology. UUID identifies the Coolify server; Roles and PortRange
+// are Piso metadata that Coolify does not model. The internal IP is not stored
+// here: the server summary reads it from host metrics.
 type ServerConfig struct {
 	UUID  string       `json:"uuid"`
 	Roles []RoleConfig `json:"roles,omitempty"`
-	IPEnv string       `json:"ipEnv,omitempty"`
 	// PortRange is the operator-declared range of host ports this server may
 	// use, for example "8000-8999" or "9000". It is Piso metadata, not a
-	// Coolify field; the server summary subtracts the ports in use from it to
-	// report the free ports a planner can pick from. Empty means no range is
-	// declared and free ports are not reported.
+	// Coolify field, and it is the fallback the server summary uses when host
+	// metrics are not available. Empty means no range is declared and free
+	// ports are not reported.
 	PortRange string `json:"portRange,omitempty"`
-	// IPValueRev is a one-way tag for the value currently held in the team
-	// shared variable IPEnv names. The value itself is a credential-like datum
-	// that stays at Coolify, but a change to it must still be a versioned
-	// change: without a tag a value-only Set produced byte-identical topology,
-	// so it published nothing and every peer kept the old value indefinitely.
-	// The tag carries no information a peer does not already have (the value is
-	// readable from Coolify by that peer), so it can travel in the bundle.
-	IPValueRev string `json:"ipValueRev,omitempty"`
 }
 
 // RoleConfig is one role a server plays, with the operator's explanation of
@@ -143,15 +135,8 @@ func normalizeServers(in []ServerConfig) []ServerConfig {
 		}
 		seen[uuid] = true
 		entry := ServerConfig{
-			UUID:       uuid,
-			IPEnv:      strings.TrimSpace(s.IPEnv),
-			IPValueRev: strings.TrimSpace(s.IPValueRev),
-			PortRange:  strings.TrimSpace(s.PortRange),
-		}
-		if entry.IPEnv == "" {
-			// A value revision without the reference it describes is noise, and
-			// it would keep the bundle hash moving for no reason.
-			entry.IPValueRev = ""
+			UUID:      uuid,
+			PortRange: strings.TrimSpace(s.PortRange),
 		}
 		roleSeen := map[string]bool{}
 		for _, r := range s.Roles {

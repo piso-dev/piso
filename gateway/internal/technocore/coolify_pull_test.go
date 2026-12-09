@@ -57,7 +57,7 @@ func TestCoolifyTopologySurvivesAStalePull(t *testing.T) {
 	if !ok || local.Coolify == nil {
 		t.Fatal("row missing")
 	}
-	local.Coolify.Servers = []coolify.ServerConfig{{UUID: "srv-1", IPEnv: "SERVER_1_IP", Roles: []coolify.RoleConfig{{Name: "database", Description: "primary"}}}}
+	local.Coolify.Servers = []coolify.ServerConfig{{UUID: "srv-1", PortRange: "8000-8002", Roles: []coolify.RoleConfig{{Name: "database", Description: "primary"}}}}
 	if err := st.ReplaceSecret(local); err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestCoolifyTopologySurvivesAStalePull(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := st.SecretByTechnocoreID("rid-c")
-	if got.Coolify == nil || len(got.Coolify.Servers) != 1 || got.Coolify.Servers[0].IPEnv != "SERVER_1_IP" {
+	if got.Coolify == nil || len(got.Coolify.Servers) != 1 || got.Coolify.Servers[0].PortRange != "8000-8002" {
 		t.Fatalf("a stale pull erased the local topology: %+v", got.Coolify)
 	}
 }
@@ -93,7 +93,7 @@ func TestCoolifyTopologySurvivesARecipientBump(t *testing.T) {
 	if !ok || local.Coolify == nil {
 		t.Fatal("row missing")
 	}
-	local.Coolify.Servers = []coolify.ServerConfig{{UUID: "srv-1", IPEnv: "SERVER_1_IP", Roles: []coolify.RoleConfig{{Name: "database", Description: "primary"}}}}
+	local.Coolify.Servers = []coolify.ServerConfig{{UUID: "srv-1", PortRange: "8000-8002", Roles: []coolify.RoleConfig{{Name: "database", Description: "primary"}}}}
 	if err := st.ReplaceSecret(local); err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestCoolifyTopologySurvivesARecipientBump(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := st.SecretByTechnocoreID("rid-c")
-	if got.Coolify == nil || len(got.Coolify.Servers) != 1 || got.Coolify.Servers[0].IPEnv != "SERVER_1_IP" {
+	if got.Coolify == nil || len(got.Coolify.Servers) != 1 || got.Coolify.Servers[0].PortRange != "8000-8002" {
 		t.Fatalf("a recipient bump erased the local topology: %+v", got.Coolify)
 	}
 }

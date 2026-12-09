@@ -237,7 +237,7 @@ func TestCoolifyServerTopologyStoresRolesWithDescriptions(t *testing.T) {
 	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
 	w := doJSON(t, s.ControlHandler(), "PUT", "/api/v1/coolify/"+connection.ID+"/servers", map[string]any{
 		"servers": []map[string]any{{
-			"uuid": "srv-1", "ipEnv": "SERVER_1_IP",
+			"uuid":  "srv-1",
 			"roles": []map[string]any{{"name": "database", "description": " primary DB "}, {"name": "database", "description": "dup"}},
 		}},
 	})
@@ -246,7 +246,7 @@ func TestCoolifyServerTopologyStoresRolesWithDescriptions(t *testing.T) {
 	}
 	rec, _ := s.Store.SecretByID(connection.ID)
 	topo, ok := rec.Coolify.ServerTopology("srv-1")
-	if !ok || topo.IPEnv != "SERVER_1_IP" || len(topo.Roles) != 1 || topo.Roles[0].Name != "database" || topo.Roles[0].Description != "primary DB" {
+	if !ok || len(topo.Roles) != 1 || topo.Roles[0].Name != "database" || topo.Roles[0].Description != "primary DB" {
 		t.Fatalf("topology not stored: %+v", rec.Coolify.Servers)
 	}
 	// A role with no name is a mistake, not an empty role.
@@ -258,94 +258,11 @@ func TestCoolifyServerTopologyStoresRolesWithDescriptions(t *testing.T) {
 	}
 }
 
-func TestCoolifyServersListPrefillsIPValue(t *testing.T) {
-	s := testServer(t)
-	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
-	doJSON(t, s.ControlHandler(), "PUT", "/api/v1/coolify/"+connection.ID+"/servers", map[string]any{
-		"servers": []map[string]any{{"uuid": "srv-1", "ipEnv": "SERVER_1_IP", "roles": []map[string]any{{"name": "database", "description": "primary"}}}},
-	})
-	s.HTTP = &http.Client{Transport: coolifyTestTransport(func(r *http.Request) (*http.Response, error) {
-		switch r.URL.Path {
-		case "/api/v1/servers":
-			return jsonHTTP(200, `[{"uuid":"srv-1","name":"db"}]`), nil
-		case "/api/v1/team/envs":
-			return jsonHTTP(200, `[{"id":3,"key":"SERVER_1_IP","value":"10.0.0.2"}]`), nil
-		}
-		t.Fatalf("unexpected path %s", r.URL.Path)
-		return nil, nil
-	})}
-	w := doJSON(t, s.ControlHandler(), "GET", "/api/v1/coolify/"+connection.ID+"/servers", nil)
-	if w.Code != 200 {
-		t.Fatalf("servers: %d %s", w.Code, w.Body.String())
-	}
-	var out struct {
-		Servers []struct {
-			UUID        string `json:"uuid"`
-			IPEnv       string `json:"ipEnv"`
-			IPValue     string `json:"ipValue"`
-			IPEnvExists bool   `json:"ipEnvExists"`
-			Roles       []struct {
-				Name        string `json:"name"`
-				Description string `json:"description"`
-			} `json:"roles"`
-		} `json:"servers"`
-		IPVariables []struct {
-			ID    int    `json:"id"`
-			Key   string `json:"key"`
-			Value string `json:"value"`
-		} `json:"ipVariables"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
-		t.Fatal(err)
-	}
-	if len(out.Servers) != 1 || out.Servers[0].IPEnv != "SERVER_1_IP" || out.Servers[0].IPValue != "10.0.0.2" || !out.Servers[0].IPEnvExists || len(out.Servers[0].Roles) != 1 || out.Servers[0].Roles[0].Description != "primary" {
-		t.Fatalf("unexpected servers: %+v", out.Servers)
-	}
-	if len(out.IPVariables) != 1 || out.IPVariables[0].Key != "SERVER_1_IP" || out.IPVariables[0].Value != "10.0.0.2" {
-		t.Fatalf("the team variables were not returned: %+v", out.IPVariables)
-	}
-}
-
-func TestCoolifyTeamEnvUpsertRoutes(t *testing.T) {
-	s := testServer(t)
-	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
-	var methods []string
-	s.HTTP = &http.Client{Transport: coolifyTestTransport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host != "coolify.example.com" {
-			t.Fatalf("call left the pinned origin: %s", r.URL.Host)
-		}
-		methods = append(methods, r.Method+" "+r.URL.Path)
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/team/envs":
-			return jsonHTTP(200, `[]`), nil
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/team/envs":
-			return jsonHTTP(201, `{"id":9,"key":"SERVER_1_IP","value":"10.0.0.1"}`), nil
-		}
-		t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
-		return nil, nil
-	})}
-	w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/coolify/"+connection.ID+"/team-envs", map[string]any{"uuid": "srv-1", "key": "SERVER_1_IP", "value": "10.0.0.1"})
-	if w.Code != 200 {
-		t.Fatalf("upsert: %d %s", w.Code, w.Body.String())
-	}
-	if strings.Contains(w.Body.String(), "test-real-token") {
-		t.Fatal("token leaked in team-env response")
-	}
-	if len(methods) != 2 || methods[0] != "GET /api/v1/team/envs" || methods[1] != "POST /api/v1/team/envs" {
-		t.Fatalf("upsert did not list-then-create: %v", methods)
-	}
-
-	w = doJSON(t, s.ControlHandler(), "POST", "/api/v1/coolify/"+connection.ID+"/team-envs", map[string]any{"key": "  "})
-	if w.Code != 400 {
-		t.Fatalf("blank key must be refused: %d %s", w.Code, w.Body.String())
-	}
-}
-
 func TestCoolifyEditPreservesTopology(t *testing.T) {
 	s := testServer(t)
 	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
 	doJSON(t, s.ControlHandler(), "PUT", "/api/v1/coolify/"+connection.ID+"/servers", map[string]any{
-		"servers": []map[string]any{{"uuid": "srv-1", "roles": []map[string]any{{"name": "database", "description": "primary"}}, "ipEnv": "SERVER_1_IP"}},
+		"servers": []map[string]any{{"uuid": "srv-1", "roles": []map[string]any{{"name": "database", "description": "primary"}}}},
 	})
 	// The connection wizard sends only the URL and hints. A token rotation
 	// must not erase the topology that has its own section.
@@ -376,134 +293,6 @@ func TestCoolifyProbeRejectsABadURL(t *testing.T) {
 		if w.Code != 400 {
 			t.Fatalf("probe %q: %d %s", bad, w.Code, w.Body.String())
 		}
-	}
-}
-
-// A value-only Set writes to Coolify and changes nothing Piso stores, so the
-// bundle used to be byte-identical and the change was skipped: every other
-// gateway kept the old value indefinitely. The value stays at Coolify, but the
-// topology now carries a tag for it, so the edit is a versioned change.
-func TestCoolifySetRecordsTheReferenceAndValueTagInOneWrite(t *testing.T) {
-	s := testServer(t)
-	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
-	// No topology is pre-seeded, deliberately. The dashboard lists a server
-	// because Coolify lists it, not because the stored row has an entry for it,
-	// so this is the real operator flow: Set on a server with no stored topology.
-	// The previous implementation tagged only a server that already referenced
-	// the key, and the dashboard's follow-up topology save preserved only a tag
-	// that already existed. On this path both did nothing, so the value was
-	// written at Coolify and recorded nowhere: nothing to publish, and every peer
-	// kept the old value.
-	s.HTTP = &http.Client{Transport: coolifyTestTransport(func(r *http.Request) (*http.Response, error) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/team/envs":
-			return jsonHTTP(200, `[]`), nil
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/team/envs":
-			return jsonHTTP(201, `{"id":9,"key":"SERVER_9_IP","value":"10.0.0.9"}`), nil
-		}
-		t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
-		return nil, nil
-	})}
-	w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/coolify/"+connection.ID+"/team-envs",
-		map[string]any{"uuid": "srv-9", "key": "SERVER_9_IP", "value": "10.0.0.9"})
-	if w.Code != 200 {
-		t.Fatalf("upsert: %d %s", w.Code, w.Body.String())
-	}
-	var saved struct {
-		Replicated bool `json:"replicated"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &saved); err != nil || !saved.Replicated {
-		t.Fatalf("one Set did not record a replicated change: %s", w.Body.String())
-	}
-	rec, _ := s.Store.SecretByID(connection.ID)
-	topo, ok := rec.Coolify.ServerTopology("srv-9")
-	if !ok || topo.IPEnv != "SERVER_9_IP" || topo.IPValueRev != ipValueRev("10.0.0.9") {
-		t.Fatalf("one Set did not record both the reference and the value tag: %+v", rec.Coolify.Servers)
-	}
-	if strings.Contains(rec.Value, "10.0.0.9") {
-		t.Fatal("the team value was copied into the connection record")
-	}
-	if ipValueRev("10.0.0.9") == ipValueRev("10.0.0.10") {
-		t.Fatal("the value revision is not a stable tag of the value")
-	}
-	// Saving a role does not send the tag; it must survive, or the next Set
-	// would look unchanged and never publish.
-	w = doJSON(t, s.ControlHandler(), "PUT", "/api/v1/coolify/"+connection.ID+"/servers", map[string]any{
-		"servers": []map[string]any{{"uuid": "srv-9", "ipEnv": "SERVER_9_IP", "roles": []map[string]any{{"name": "web"}}}},
-	})
-	if w.Code != 200 {
-		t.Fatalf("topology save: %d %s", w.Code, w.Body.String())
-	}
-	rec, _ = s.Store.SecretByID(connection.ID)
-	topo, _ = rec.Coolify.ServerTopology("srv-9")
-	if topo.IPValueRev != ipValueRev("10.0.0.9") || len(topo.Roles) != 1 {
-		t.Fatalf("saving a role discarded the value revision or the role: %+v", topo)
-	}
-	// Clearing the reference clears the tag: it describes a variable that is no
-	// longer referenced.
-	w = doJSON(t, s.ControlHandler(), "PUT", "/api/v1/coolify/"+connection.ID+"/servers", map[string]any{
-		"servers": []map[string]any{{"uuid": "srv-9"}},
-	})
-	if w.Code != 200 {
-		t.Fatalf("topology save: %d %s", w.Code, w.Body.String())
-	}
-	rec, _ = s.Store.SecretByID(connection.ID)
-	if topo, _ := rec.Coolify.ServerTopology("srv-9"); topo.IPValueRev != "" {
-		t.Fatalf("an unreferenced value revision survived: %+v", topo)
-	}
-}
-
-func TestCoolifySetRequiresAServer(t *testing.T) {
-	s := testServer(t)
-	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
-	// Without a server there is nothing to attach the reference to, and guessing
-	// one would tag an arbitrary row.
-	w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/coolify/"+connection.ID+"/team-envs",
-		map[string]any{"key": "SERVER_9_IP", "value": "10.0.0.9"})
-	if w.Code != 400 {
-		t.Fatalf("a Set with no server: %d %s", w.Code, w.Body.String())
-	}
-}
-
-// A Set on a server that already has a stored topology entry edits that entry.
-// The handler must copy the config before it mutates it: a shallow copy shares
-// the Servers backing array with the row it read, so editing the entry also
-// changed the snapshot ReplaceSecretIfUnchanged compares against and the write
-// was rejected as a conflict. The value was written at Coolify and never
-// recorded, so nothing published and every peer kept the old value. The test
-// above did not catch it because it set the value on a server with no stored
-// entry, where append allocates a fresh array.
-func TestCoolifySetUpdatesAnExistingTopologyEntry(t *testing.T) {
-	s := testServer(t)
-	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
-	w := doJSON(t, s.ControlHandler(), "PUT", "/api/v1/coolify/"+connection.ID+"/servers", map[string]any{
-		"servers": []map[string]any{{"uuid": "srv-9", "ipEnv": "SERVER_9_IP", "roles": []map[string]any{{"name": "web"}}}},
-	})
-	if w.Code != 200 {
-		t.Fatalf("seed topology: %d %s", w.Code, w.Body.String())
-	}
-	s.HTTP = &http.Client{Transport: coolifyTestTransport(func(r *http.Request) (*http.Response, error) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/team/envs":
-			return jsonHTTP(200, `[{"id":9,"key":"SERVER_9_IP","value":"10.0.0.9"}]`), nil
-		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/team/envs/9":
-			return jsonHTTP(200, `{}`), nil
-		}
-		t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
-		return nil, nil
-	})}
-	w = doJSON(t, s.ControlHandler(), "POST", "/api/v1/coolify/"+connection.ID+"/team-envs",
-		map[string]any{"uuid": "srv-9", "key": "SERVER_9_IP", "value": "10.0.0.10"})
-	if w.Code != 200 {
-		t.Fatalf("a Set on an existing entry must not lose its conflict check: %d %s", w.Code, w.Body.String())
-	}
-	rec, _ := s.Store.SecretByID(connection.ID)
-	topo, ok := rec.Coolify.ServerTopology("srv-9")
-	if !ok || topo.IPEnv != "SERVER_9_IP" || topo.IPValueRev != ipValueRev("10.0.0.10") {
-		t.Fatalf("the existing entry did not record the new value tag: %+v", rec.Coolify.Servers)
-	}
-	if len(topo.Roles) != 1 || topo.Roles[0].Name != "web" {
-		t.Fatalf("the Set dropped the stored roles: %+v", topo)
 	}
 }
 

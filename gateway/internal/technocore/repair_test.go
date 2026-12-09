@@ -79,7 +79,7 @@ func addCoolify(t *testing.T, st *store.Store, rec store.SecretRec) {
 func TestRepairDryRunChangesNothing(t *testing.T) {
 	st, dataDir, id, coord := repairEnv(t)
 	oldCfg, _ := (coolify.Config{BaseURL: "https://coolify.example.com"}).Normalize()
-	oldCfg.Servers = []coolify.ServerConfig{{UUID: "srv-1", IPEnv: "SERVER_1_IP"}}
+	oldCfg.Servers = []coolify.ServerConfig{{UUID: "srv-1", PortRange: "8000-8002"}}
 	oldPlain, _ := coolify.Encode(oldCfg, "tok", nil)
 	newPlain, _ := coolify.Encode(oldCfg, "tok", nil)
 
@@ -123,11 +123,11 @@ func TestRepairApplyKeepsNewestEvenWhenSmaller(t *testing.T) {
 	st, dataDir, id, coord := repairEnv(t)
 	older, _ := (coolify.Config{BaseURL: "https://coolify.example.com"}).Normalize()
 	older.Servers = []coolify.ServerConfig{
-		{UUID: "srv-1", IPEnv: "SERVER_1_IP"},
+		{UUID: "srv-1", PortRange: "8000-8002"},
 		{UUID: "srv-2", Roles: []coolify.RoleConfig{{Name: "database"}}},
 	}
 	newer := older
-	newer.Servers = []coolify.ServerConfig{{UUID: "srv-1", IPEnv: "SERVER_1_IP"}} // srv-2 removed
+	newer.Servers = []coolify.ServerConfig{{UUID: "srv-1", PortRange: "8000-8002"}} // srv-2 removed
 	olderPlain, _ := coolify.Encode(older, "tok", nil)
 	newerPlain, _ := coolify.Encode(newer, "tok", nil)
 
@@ -174,7 +174,7 @@ func TestRepairKeepsLocalUnpublishedEdit(t *testing.T) {
 	st, dataDir, id, coord := repairEnv(t)
 	published, _ := (coolify.Config{BaseURL: "https://coolify.example.com"}).Normalize()
 	edited := published
-	edited.Servers = []coolify.ServerConfig{{UUID: "srv-9", IPEnv: "SERVER_9_IP"}}
+	edited.Servers = []coolify.ServerConfig{{UUID: "srv-9", PortRange: "9000"}}
 	publishedPlain, _ := coolify.Encode(published, "tok", nil)
 	editedPlain, _ := coolify.Encode(edited, "tok", nil)
 
