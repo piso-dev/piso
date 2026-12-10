@@ -1403,6 +1403,9 @@
       .task-pagination { padding-top: 24px; }
       .task-pagination button:disabled { cursor: not-allowed; }
       .task-detail { max-width: 76ch; border-left: 3px solid var(--type, var(--line)); padding-left: 20px; }
+      /* The plan page keeps the task-detail layout but not the type stripe:
+         the page header already names the plan. */
+      .task-detail.plan-detail { border-left: 0; padding-left: 0; }
       .task-detail section, .task-update { margin-top: 24px; }
       /* Updates is a section like any other, but its heading used to sit flush
          against whatever came before it — acceptance criteria ended and the
@@ -1737,6 +1740,18 @@
         padding: 18px 16px;
         min-width: 0;
       }
+      /* A board card that opens a page is one link, so the whole card is the
+         hit target and the whole card answers on hover or keyboard focus. */
+      a.card {
+        text-decoration: none;
+        color: inherit;
+        transition: border-color 120ms ease, background-color 120ms ease;
+      }
+      a.card:hover,
+      a.card:focus-visible {
+        border-color: var(--type, var(--line));
+        background-color: color-mix(in srgb, var(--type, var(--panel)) 24%, var(--panel));
+      }
       /* One palette for item types, read by the board card and by the detail
          page. Two types share a hue only when the operator owes them the same
          verb (decide / respond); the chip still names the exact type, so the
@@ -1841,6 +1856,34 @@
         letter-spacing: .04em;
         color: var(--muted);
         white-space: nowrap;
+      }
+      /* A deployment plan is stacked rows, not a table. On a phone the plan
+         page and the board column are the same width, and a four-column
+         resource table cannot survive either of them. One row per variable or
+         resource wraps instead of scrolling sideways. */
+      .plan-var,
+      .plan-res {
+        display: grid;
+        gap: 4px;
+        padding: 10px 0;
+        border-bottom: 1px solid var(--line);
+      }
+      .plan-var-head,
+      .plan-res-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+      .plan-var input {
+        width: 100%;
+        min-width: 0;
+      }
+      .plan-flag {
+        color: var(--muted);
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: .04em;
       }
       .card-actions {
         display: flex;
@@ -2994,6 +3037,10 @@
           "Tasks",
           "Every item in one board: what needs you, then what the queue is doing.",
         ],
+        deployments: [
+          "Deployment plan",
+          "One worker's proposal, and the gateway's progress running it.",
+        ],
         directives: [
           "Directives",
           "Standing instructions workers read before they plan, each with a code they can cite.",
@@ -3891,7 +3938,12 @@
           : sections[view]?.[0][0] || "";
         query = "";
         document.querySelectorAll("[data-view]").forEach((a) => {
-          if (a.dataset.view === view) a.setAttribute("aria-current", "page");
+          // A plan page is reached from a board card and returns there, so
+          // Tasks stays the current section while a plan is open.
+          const current =
+            a.dataset.view === view ||
+            (view === "deployments" && a.dataset.view === "tasks");
+          if (current) a.setAttribute("aria-current", "page");
           else a.removeAttribute("aria-current");
         });
         if (view === "live") $("#live").setAttribute("aria-current", "page");
@@ -3909,7 +3961,7 @@
         const side = sections[view]
           ? `<div class="page-side"><div class="subnav section-tabs" aria-label="${title} sections"><button type="button" class="tabs-toggle" data-action="tabs-toggle" aria-expanded="${!collapsedTabs}" aria-label="${collapsedTabs ? "Expand section tabs" : "Collapse section tabs"}"><span aria-hidden="true">${collapsedTabs ? "»" : "«"}</span></button>${sections[view].map(([k, t, g]) => `<button data-action="section" data-id="${k}" aria-pressed="${sub === k}" data-tip="${t}"><span class="tab-icon" aria-hidden="true">${g}</span><span class="tab-label">${t}</span></button>`).join("")}</div></div>`
           : "";
-        const toolbar = ["attention", "tasks", "live"].includes(view)
+        const toolbar = ["attention", "tasks", "deployments", "live"].includes(view)
           ? ""
           : `<div class="toolbar"><label class="search"><span class="sr-label" hidden>Search</span><input id="search" type="search" aria-label="Search ${esc(title)}" placeholder="${view === "projects" ? "Find a project…" : view === "traffic" ? "Find a worker, address, or request…" : "Filter records…"}"></label>${view === "projects" ? '<label>Show <select id="projectFilter"><option value="all">Visible projects</option><option value="needs">Needs attention</option><option value="hidden">Hidden projects</option></select></label>' : view === "traffic" ? '<label>Verdict <select id="verdictFilter"><option value="all">All requests</option><option value="block">Blocked</option><option value="substitute">Substituted</option><option value="allow">Allowed</option></select></label>' : ""}<span class="count" id="resultCount"></span></div>`;
         $("#page").innerHTML =
@@ -3945,6 +3997,7 @@
           taskUI.sequence++;
           taskUI.loading = false;
         }
+        deployUI.id = view === "deployments" ? parts[1] || "" : "";
         renderContent();
       }
       function matches(...values) {
@@ -4040,6 +4093,7 @@
         if (!$("#content")) return;
         if (view === "projects") renderProjects();
         else if (view === "tasks") renderTasks();
+        else if (view === "deployments") renderDeployments();
         else if (view === "directives") renderDirectives();
         else if (view === "traffic") renderTraffic();
         else if (view === "live") renderLive();
@@ -4050,6 +4104,10 @@
         rows: [], active: [], finished: [], truncated: false,
         detail: null, id: "", error: "", loading: false, sequence: 0,
         search: "", searchDraft: ""};
+      // A deployment plan has its own page, reached from its board card. It
+      // renders from the same list the board holds, so one background refresh
+      // updates both without a second fetch.
+      const deployUI = {id: ""};
       // The board asks for the whole live set at once so a column can never be
       // silently partial, and for a bounded tail of the finished work.
       const BOARD_ACTIVE_LIMIT = 200,
@@ -4438,34 +4496,92 @@
       const planStatusLabels = { draft: "Draft", submitted: "Submitted", approved: "Approved", rejected: "Rejected", executing: "Deploying", done: "Done", failed: "Failed" };
       const planOpen = (s) => s === "draft" || s === "submitted";
       const planRunning = (s) => s === "approved" || s === "executing";
+      // The board card is a summary. It carries only what a reader needs to
+      // decide whether the plan matters; every decision happens on the plan
+      // page it links to. No inputs and no buttons: a card that is a glance
+      // cannot also be a form.
       function deploymentPlanCard(r) {
         const project = r.project || {};
         const tone = r.status === "failed" ? "bad" : r.status === "done" ? "ok" : "info";
         const projectState = project.created ? "created" : project.uuid ? "existing project" : "not created";
-        const envRows = (r.envVars || []).map(v => {
+        const vars = r.envVars || [];
+        const unset = vars.filter(v => v.required && !v.set).length;
+        const res = r.resources || [];
+        const running = res.filter(x => x.state === "running").length;
+        const failed = res.filter(x => x.state === "failed").length;
+        const summary = [];
+        if (vars.length) summary.push(`${vars.length} variable${vars.length === 1 ? "" : "s"}${unset ? ` · ${unset} unset` : ""}`);
+        if (res.length) summary.push(`${res.length} resource${res.length === 1 ? "" : "s"}${running ? ` · ${running} running` : ""}`);
+        const hint = r.status === "draft" || r.status === "submitted" ? "Open to review and decide."
+          : r.status === "approved" ? "Open to deploy the resources."
+          : r.status === "executing" ? "Open to watch progress."
+          : "Open for the result.";
+        return `<a class="card inbox" data-type="proposal" data-key="plan-${esc(r.id)}" href="#/deployments/${enc(r.id)}">
+          <div class="card-top"><span class="card-title">Deploy ${esc(project.name || "")}</span><span class="card-note">v${esc(String(r.version))}</span></div>
+          <div class="card-kicker"><span class="type-chip">deployment plan</span>${badge(planStatusLabels[r.status] || r.status, tone)}<span>${esc(r.slug || "")}</span></div>
+          <p class="card-note">Project <strong>${esc(project.name || "")}</strong> (${esc(projectState)})</p>
+          ${summary.length ? `<p class="card-note">${esc(summary.join(" · "))}</p>` : ""}
+          ${failed ? `<p class="notice error" role="alert">${failed} resource${failed === 1 ? "" : "s"} failed.</p>` : ""}
+          <p class="card-note">${esc(hint)}</p>
+        </a>`;
+      }
+      // The plan page. It is the only interactive surface for a plan: the
+      // variables are entered here, the stage actions run here, and the card
+      // links to it. Rows are stacked so the same markup works at the width
+      // of a phone and the width of the page.
+      function deploymentPlanDetailMarkup(r) {
+        const project = r.project || {};
+        const tone = r.status === "failed" ? "bad" : r.status === "done" ? "ok" : "info";
+        const projectState = project.created ? "created" : project.uuid ? "existing project" : "not created";
+        const varRows = (r.envVars || []).map(v => {
           const input = v.secret
             ? `<input type="password" data-plan-var="${esc(v.name)}" placeholder="${v.set ? "set" : v.required ? "required" : "optional"}" autocomplete="off">`
             : `<input type="text" data-plan-var="${esc(v.name)}" value="${esc(v.default || "")}" placeholder="optional">`;
-          return `<tr><td><code>${esc(v.name)}</code>${v.required ? " *" : ""}</td><td>${esc(v.description || "")}</td><td>${input}${v.set ? " " + badge("set", "ok") : ""}</td></tr>`;
+          return `<div class="plan-var">
+            <div class="plan-var-head"><code>${esc(v.name)}</code>${v.required ? '<span class="plan-flag">required</span>' : ""}${v.set ? badge("set", "ok") : ""}</div>
+            ${v.description ? `<p class="card-note">${esc(v.description)}</p>` : ""}
+            ${input}
+          </div>`;
         }).join("");
         const resRows = (r.resources || []).map(x => {
           const cls = x.state === "failed" ? "bad" : x.state === "running" ? "ok" : "info";
-          const tail = x.error ? `<p class="notice error" role="alert">${esc(x.error)}</p>` : x.url ? `<a href="${esc(x.url)}" target="_blank" rel="noreferrer">${esc(x.url)}</a>` : (x.deploymentUuid ? `<code>${esc(x.deploymentUuid)}</code>` : "");
-          return `<tr><td><code>${esc(x.name)}</code></td><td>${esc(x.server)}</td><td>${badge(x.state, cls)}</td><td>${tail}</td></tr>`;
+          const tail = x.error ? `<p class="notice error" role="alert">${esc(x.error)}</p>`
+            : x.url ? `<a href="${esc(x.url)}" target="_blank" rel="noreferrer">${esc(x.url)}</a>`
+            : x.deploymentUuid ? `<code>${esc(x.deploymentUuid)}</code>` : "";
+          return `<div class="plan-res">
+            <div class="plan-res-head"><code>${esc(x.name)}</code><span class="card-note">${esc(x.server)}</span>${badge(x.state, cls)}</div>
+            ${x.order ? `<p class="card-note">Deploys in group ${esc(String(x.order))}.</p>` : ""}
+            ${tail}
+          </div>`;
         }).join("");
         const verbs = [];
         if (r.status === "draft" && !project.created && !project.uuid) verbs.push(button("Create project", "plan-create-project", r.id));
         if (r.status === "submitted") verbs.push(button("Approve", "plan-approve", r.id, "primary") + button("Reject", "plan-reject", r.id));
         if (r.status === "approved" && (project.created || project.uuid)) verbs.push(button("Deploy resources", "plan-deploy", r.id, "primary"));
         if (planRunning(r.status)) verbs.push(button("Refresh status", "plan-refresh", r.id));
-        return `<article class="card inbox" data-type="proposal" data-key="plan-${esc(r.id)}" data-plan="${esc(r.id)}">
-          <div class="card-top"><span class="card-title">Deploy ${esc(project.name || "")}</span><span class="card-note">v${esc(String(r.version))}</span></div>
-          <div class="card-kicker">${typeChip("deployment plan")}${badge(planStatusLabels[r.status] || r.status, tone)}<span>${esc(r.slug || "")}</span></div>
-          <p class="card-note">Project <strong>${esc(project.name || "")}</strong> (${esc(projectState)})</p>
-          ${envRows ? `<table class="plan-table"><thead><tr><th>Variable</th><th>Description</th><th>Value</th></tr></thead><tbody>${envRows}</tbody></table>` : ""}
-          ${resRows ? `<table class="plan-table"><thead><tr><th>Resource</th><th>Server</th><th>State</th><th>Result</th></tr></thead><tbody>${resRows}</tbody></table>` : ""}
+        return `<article class="task-detail plan-detail" data-key="deployment-plan-${esc(r.id)}" data-type="proposal" data-plan="${esc(r.id)}">
+          <header><h2>Deploy ${esc(project.name || "")}</h2><div class="detail-tags"><span class="type-chip">deployment plan</span>${badge(planStatusLabels[r.status] || r.status, tone)}<span class="card-note">v${esc(String(r.version))}</span></div></header>
+          <div class="card-actions">${verbs.join("")}</div>
+          <p class="card-note">Project <strong>${esc(project.name || "")}</strong> (${esc(projectState)})${r.slug ? ` · ${esc(r.slug)}` : ""}</p>
+          ${varRows ? `<section><h2>Environment variables</h2>${varRows}</section>` : ""}
+          ${resRows ? `<section><h2>Resources</h2>${resRows}</section>` : ""}
           ${r.lastAction ? `<p class="card-note">Last action: ${esc(r.lastAction.action || "")} (${esc(r.lastAction.by || "")})</p>` : ""}
-          <div class="card-actions">${verbs.join("")}</div></article>`;
+        </article>`;
+      }
+      function renderDeployments() {
+        const back = '<p class="task-back-row"><a class="task-back" href="#/tasks">← Back to the board</a></p>';
+        if (!deployUI.id) {
+          replaceContent(back + '<p class="column-empty">No deployment plan selected.</p>');
+          return;
+        }
+        const plan = list("coolifyDeploymentPlans").find(x => x.id === deployUI.id);
+        if (!plan) {
+          replaceContent(back + (loaded.has("coolifyDeploymentPlans")
+            ? '<p class="column-empty">This deployment plan was not found.</p>'
+            : '<p role="status">Loading the deployment plan…</p>'));
+          return;
+        }
+        replaceContent(back + deploymentPlanDetailMarkup(plan));
       }
       const planBusy = new Set();
       async function deploymentPlanAction(name, id, source) {
