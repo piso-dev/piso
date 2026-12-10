@@ -28,11 +28,12 @@ const (
 	OpR2BucketCreate = "r2BucketCreate"
 	OpZoneCreate     = "zoneCreate"
 	OpDNSWrite       = "dnsWrite"
+	OpTokenCreate    = "tokenCreate"
 	OpDomainRegister = "domainRegister"
 )
 
 // Operations is the complete vocabulary, in the order the dashboard offers it.
-var Operations = []string{OpRead, OpR2BucketCreate, OpZoneCreate, OpDNSWrite, OpDomainRegister}
+var Operations = []string{OpRead, OpR2BucketCreate, OpZoneCreate, OpDNSWrite, OpTokenCreate, OpDomainRegister}
 
 // apiBase is the only origin this client ever calls.
 const apiBase = "https://api.cloudflare.com/client/v4"

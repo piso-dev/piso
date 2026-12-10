@@ -220,8 +220,7 @@ type SecretRec struct {
 	// API key stays in Value.
 	Namecheap *namecheap.Config `json:"namecheap,omitempty"`
 	// Cloudflare is the non-secret half of a Cloudflare API connection: the
-	// account id and the allowed operations. The API token stays in Value; the
-	// R2 token stays in R2Token.
+	// account id and the allowed operations. The API token stays in Value.
 	Cloudflare *cloudflare.Config `json:"cloudflare,omitempty"`
 	// Observability is the non-secret half of a read-only observability
 	// connection (metrics, logs, errors, dashboards, deployments).
@@ -231,10 +230,6 @@ type SecretRec struct {
 	Name          string                `json:"name"`
 	Placeholder   string                `json:"placeholder"`
 	Value         string                `json:"value"`
-	// R2Token is the write-only R2 API token (access key id and secret access
-	// key) for a Cloudflare connection. It is set by the user, never returned by
-	// a read, and read only by the cloudflare/r2_credentials step.
-	R2Token       string                `json:"r2Token,omitempty"`
 	Kind          string                `json:"kind,omitempty"` // opaque or provider-specific token
 	EnvKey        string                `json:"envKey,omitempty"`
 	AllowedHosts  []string              `json:"allowedHosts,omitempty"`

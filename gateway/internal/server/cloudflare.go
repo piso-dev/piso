@@ -26,13 +26,10 @@ type cloudflareConnection struct {
 	Name    string            `json:"name"`
 	Config  cloudflare.Config `json:"config"`
 	Workers []string          `json:"workers"`
-	// R2TokenSet says a write-only R2 token is stored. The value is never
-	// returned.
-	R2TokenSet bool `json:"r2TokenSet"`
 }
 
 func cloudflareView(rec store.SecretRec) cloudflareConnection {
-	return cloudflareConnection{rec.ID, rec.Name, *rec.Cloudflare, rec.Workers, rec.R2Token != ""}
+	return cloudflareConnection{rec.ID, rec.Name, *rec.Cloudflare, rec.Workers}
 }
 
 func (s *Server) registerCloudflare(mux *http.ServeMux) {
@@ -156,9 +153,6 @@ func (s *Server) handleSaveCloudflare(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Name        string            `json:"name"`
 		APIToken    string            `json:"apiToken"`
-		// R2Token is the write-only R2 API token (access key id and secret
-		// access key). A blank value keeps the stored one on an edit.
-		R2Token     string            `json:"r2Token"`
 		Config      cloudflare.Config `json:"config"`
 		Workers     []string          `json:"workers"`
 		ConfirmHost bool              `json:"confirmHost"`
@@ -198,9 +192,6 @@ func (s *Server) handleSaveCloudflare(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.APIToken != "" {
 		rec.Value = in.APIToken
-	}
-	if in.R2Token != "" {
-		rec.R2Token = strings.TrimSpace(in.R2Token)
 	}
 	if rec.Value == "" {
 		writeJSON(w, 400, map[string]string{"error": "API token required"})

@@ -113,7 +113,7 @@ func (h *Handler) planStepsJSON(plan store.PlanRec) []map[string]any {
 			"id": st.ID, "order": st.PlanOrder, "provider": st.Provider, "action": st.Action,
 			"title": st.StepTitle, "state": store.StepState(st), "reason": reason,
 			"ready": ready, "error": st.Error, "retryable": st.Retryable,
-			"target": st.Target, "result": st.Result,
+			"target": st.Target, "result": store.RedactStepResult(st.Result),
 			"inputs": st.StepInputs, "outputs": st.StepOutputs,
 		})
 	}

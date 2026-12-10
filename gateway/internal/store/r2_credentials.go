@@ -11,33 +11,33 @@ import (
 	"piso/gateway/internal/cloudflare"
 )
 
-// r2CredentialsTarget names the account and bucket the credentials belong to.
-// The key pair itself is not in the target: it is read from the Cloudflare
-// connection's write-only R2 token field, so it never enters the plan record.
+// r2CredentialsTarget names the account and bucket to mint credentials for.
 type r2CredentialsTarget struct {
-	AccountID string `json:"accountId"`
-	Bucket    string `json:"bucket"`
+	AccountID    string `json:"accountId"`
+	Bucket       string `json:"bucket"`
+	Jurisdiction string `json:"jurisdiction,omitempty"`
+	ReadOnly     bool   `json:"readOnly,omitempty"`
 }
 
-// r2CredentialsResult is the non-secret half of the credentials. The endpoint
-// and bucket are returned; the access key id and secret access key are secret
-// outputs and are never serialized here.
+// r2CredentialsResult is the non-secret half plus the secret outputs. The
+// secret outputs are removed from every read, so the key pair reaches a later
+// step and never a browser.
 type r2CredentialsResult struct {
-	Endpoint string `json:"endpoint"`
-	Bucket   string `json:"bucket"`
+	Endpoint      string            `json:"endpoint"`
+	Bucket        string            `json:"bucket"`
+	SecretOutputs map[string]string `json:"secretOutputs"`
 }
 
-// r2CredentialsProvider exposes the connection's R2 token to a later step as
-// secret outputs. It makes no network call. The token is provisioned once by
-// the user on the connection, because Cloudflare's API cannot mint an R2 API
-// token.
+// r2CredentialsProvider mints an R2 API token scoped to one bucket and returns
+// its S3 credentials as secret outputs. The connection's own token must be
+// granted tokenCreate and must hold Cloudflare's "Account API Tokens Write".
 type r2CredentialsProvider struct{}
 
 func (r2CredentialsProvider) Kind() string               { return ProviderCloudflare }
 func (r2CredentialsProvider) Action() string             { return ActionR2Credentials }
 func (r2CredentialsProvider) ConnectionKind() string     { return cloudflare.Kind }
 func (r2CredentialsProvider) Inline() bool               { return true }
-func (r2CredentialsProvider) InProgressStatus() string   { return "reading" }
+func (r2CredentialsProvider) InProgressStatus() string   { return "minting" }
 func (r2CredentialsProvider) SuccessStatus() string      { return "ready" }
 func (r2CredentialsProvider) MaxDuration() time.Duration { return 0 }
 func (r2CredentialsProvider) Automatic(SecretRec) bool   { return false }
@@ -57,8 +57,12 @@ func (r2CredentialsProvider) Revalidate(secret SecretRec, rec ExternalActionRec,
 	if secret.Kind != cloudflare.Kind || secret.Cloudflare == nil {
 		return fmt.Errorf("Cloudflare connection is unavailable")
 	}
-	if _, _, ok := SplitR2Token(secret.R2Token); !ok {
-		return fmt.Errorf("the Cloudflare connection has no valid R2 token; add one before running this step")
+	cfg, err := secret.Cloudflare.Normalize()
+	if err != nil {
+		return err
+	}
+	if !cfg.Permits(cloudflare.OpTokenCreate) {
+		return fmt.Errorf("this Cloudflare connection does not permit minting R2 credentials")
 	}
 	return nil
 }
@@ -67,8 +71,12 @@ func (r2CredentialsProvider) Ready(secret SecretRec, rec ExternalActionRec, prio
 	if secret.Kind != cloudflare.Kind || secret.Cloudflare == nil {
 		return false, "Cloudflare connection is unavailable"
 	}
-	if _, _, ok := SplitR2Token(secret.R2Token); !ok {
-		return false, "the connection has no R2 token; add one first"
+	cfg, err := secret.Cloudflare.Normalize()
+	if err != nil {
+		return false, err.Error()
+	}
+	if !cfg.Permits(cloudflare.OpTokenCreate) {
+		return false, "the connection does not permit minting R2 credentials; grant it in the Cloudflare connection"
 	}
 	return true, ""
 }
@@ -78,24 +86,26 @@ func (r2CredentialsProvider) Execute(ctx context.Context, client *http.Client, s
 	if err != nil {
 		return nil, err
 	}
+	cfg, err := secret.Cloudflare.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	creds, err := cloudflare.CreateR2Credentials(ctx, client, cfg, secret.Value,
+		"piso-r2-"+t.Bucket, t.Bucket, t.Jurisdiction, !t.ReadOnly)
+	if err != nil {
+		return nil, err
+	}
 	return json.Marshal(r2CredentialsResult{
-		Endpoint: "https://" + t.AccountID + ".r2.cloudflarestorage.com",
-		Bucket:   t.Bucket,
+		Endpoint: creds.Endpoint,
+		Bucket:   creds.Bucket,
+		SecretOutputs: map[string]string{
+			"accessKeyId":     creds.AccessKeyID,
+			"secretAccessKey": creds.SecretAccessKey,
+		},
 	})
 }
 
 func init() { registerActionProvider(r2CredentialsProvider{}) }
-
-// SplitR2Token parses the connection's R2 token field. The token is stored as
-// "accessKeyId:secretAccessKey"; both parts are required.
-func SplitR2Token(token string) (accessKeyID, secretAccessKey string, ok bool) {
-	token = strings.TrimSpace(token)
-	id, secret, found := strings.Cut(token, ":")
-	if !found || strings.TrimSpace(id) == "" || strings.TrimSpace(secret) == "" {
-		return "", "", false
-	}
-	return strings.TrimSpace(id), strings.TrimSpace(secret), true
-}
 
 func decodeR2CredentialsTarget(target json.RawMessage) (r2CredentialsTarget, error) {
 	var t r2CredentialsTarget

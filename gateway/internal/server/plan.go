@@ -57,7 +57,7 @@ func (s *Server) planView(plan store.PlanRec) planView {
 			ID: st.ID, Provider: st.Provider, Action: st.Action, Title: st.StepTitle,
 			Order: st.PlanOrder, State: state, Reason: reason, Error: st.Error,
 			Retryable: st.Retryable, CanRun: canRun,
-			Inputs: st.StepInputs, Outputs: st.StepOutputs, Result: st.Result,
+			Inputs: st.StepInputs, Outputs: st.StepOutputs, Result: store.RedactStepResult(st.Result),
 		})
 	}
 	return view

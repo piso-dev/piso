@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -51,13 +52,26 @@ func TestPlanStepReferenceAndSubmit(t *testing.T) {
 	}
 }
 
-func TestSplitR2Token(t *testing.T) {
-	id, secret, ok := SplitR2Token("AK123:SK456")
-	if !ok || id != "AK123" || secret != "SK456" {
-		t.Fatalf("split=%q %q %v", id, secret, ok)
+func TestR2CredentialsValidate(t *testing.T) {
+	p := r2CredentialsProvider{}
+	ok := json.RawMessage(`{"accountId":"4793d734c0b8e484dfc37ec392b5fa8a","bucket":"my-bucket"}`)
+	if err := p.Validate(ok); err != nil {
+		t.Fatalf("valid target refused: %v", err)
 	}
-	if _, _, ok := SplitR2Token("nocolon"); ok {
-		t.Fatal("a token without a secret was accepted")
+	bad := json.RawMessage(`{"accountId":"","bucket":"my-bucket"}`)
+	if err := p.Validate(bad); err == nil {
+		t.Fatal("an empty account id was accepted")
+	}
+}
+
+func TestRedactStepResultRemovesSecretOutputs(t *testing.T) {
+	raw := json.RawMessage(`{"endpoint":"https://x","secretOutputs":{"accessKeyId":"A","secretAccessKey":"S"}}`)
+	red := RedactStepResult(raw)
+	if strings.Contains(string(red), "secretAccessKey") {
+		t.Fatal("a secret output leaked from a read")
+	}
+	if !strings.Contains(string(red), "endpoint") {
+		t.Fatal("a non-secret field was dropped")
 	}
 }
 

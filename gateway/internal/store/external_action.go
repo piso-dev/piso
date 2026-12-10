@@ -114,9 +114,9 @@ type PlanStepOutput struct {
 	Name        string `json:"name"`
 	Secret      bool   `json:"secret,omitempty"`
 	Description string `json:"description,omitempty"`
-	// ConnectionField names the write-only connection field this output reads,
-	// for example "r2Token:accessKeyId". Empty means the action produces the
-	// value itself.
+	// ConnectionField names a write-only connection field this output reads,
+	// as "<field>:<subkey>". Empty means the action produces the value itself,
+	// for example a minted R2 key pair in the result's secretOutputs.
 	ConnectionField string `json:"connectionField,omitempty"`
 }
 

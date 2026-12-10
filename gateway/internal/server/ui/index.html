@@ -7579,19 +7579,19 @@ function gitBindInputs() {
       }
       // ---- Cloudflare connections ------------------------------------------
       // A Cloudflare connection is a gateway-only API token plus a non-secret
-      // config, and one write-only R2 token. The R2 token is read by the
-      // cloudflare/r2_credentials plan step and injected into Coolify without
-      // ever rendering.
+      // config. The cloudflare/r2_credentials plan step mints a bucket-scoped R2
+      // token and injects its S3 keys into Coolify without ever rendering them.
       const cloudflareOperations = [
         ['read', 'Read zones, buckets and the account'],
         ['zoneCreate', 'Add a zone'],
         ['dnsWrite', 'Write DNS records'],
         ['r2BucketCreate', 'Create an R2 bucket'],
+        ['tokenCreate', 'Mint R2 S3 credentials (the token also needs "Account API Tokens Write")'],
       ];
       const cloudflareHints = cloudflareOperations.map(([key, label]) => [key, label]);
       let cloudflareDraft = null;
       const cloudflareProbes = new Map();
-      const cloudflareStepTitles = ['Credential', 'Destination', 'R2 token', 'Capability hints'];
+      const cloudflareStepTitles = ['Credential', 'Destination', 'Capability hints'];
       function cloudflareStart(id = '') {
         const connection = list('cloudflare').find(x => x.id === id);
         const config = connection?.config || {};
@@ -7601,7 +7601,6 @@ function gitBindInputs() {
           apiToken: '', accountId: config.accountId || '',
           workers: (connection?.workers || []).join(', '),
           allow: {read: true, zoneCreate: allow.includes('zoneCreate'), dnsWrite: allow.includes('dnsWrite'), r2BucketCreate: allow.includes('r2BucketCreate')},
-          r2Token: '', r2TokenSet: !!connection?.r2TokenSet,
           hints: {...(config.hints || {})}, confirmHost: false,
           error: '', busy: false, check: null,
         };
@@ -7681,10 +7680,6 @@ function gitBindInputs() {
             ${cloudflareCheckPanel(d)}`;
         }
         if (d.step === 2) {
-          body = `<p>One R2 API token per connection, stored write-only. The <code>cloudflare/r2_credentials</code> plan step reads it and writes the S3 keys into Coolify; the value never renders here and never enters a plan record. Cloudflare cannot mint an R2 token through its API, so it is created once in the Cloudflare dashboard.</p>
-            <label class="field full">${d.r2TokenSet ? 'Replacement R2 token (leave blank to keep)' : 'R2 token (optional)'}<input data-cloudflare-field="r2Token" type="password" value="${esc(d.r2Token)}" placeholder="${d.r2TokenSet ? 'set' : 'accessKeyId:secretAccessKey'}" autocomplete="new-password"><small>Both parts together, as <code>accessKeyId:secretAccessKey</code>. ${d.r2TokenSet ? 'A token is already set.' : 'Leave blank to leave it unset.'}</small></label>`;
-        }
-        if (d.step === 3) {
           body = `<p class="notice">Operator-provided guidance; not verified or enforced by Piso. Cloudflare authorizes every operation. Unknown means no guidance was provided.</p>
             <div class="git-hints">${cloudflareHints.map(([key, label]) => `<label>${esc(label)}<select data-cloudflare-hint="${esc(key)}">${[['unknown', 'Unknown'], ['allowed', 'Allowed'], ['denied', 'Not allowed']].map(([value, text]) => `<option value="${value}" ${(d.hints[key] || 'unknown') === value ? 'selected' : ''}>${text}</option>`).join('')}</select></label>`).join('')}</div>`;
         }
@@ -7711,7 +7706,7 @@ function gitBindInputs() {
         try {
           const config = {accountId: d.accountId.trim(), allow: cloudflareAllowList(d), hints: d.hints};
           await api('cloudflare' + (d.id ? '/' + enc(d.id) : ''), d.id ? 'PUT' : 'POST', {
-            name: d.name.trim(), apiToken: d.apiToken, r2Token: d.r2Token,
+            name: d.name.trim(), apiToken: d.apiToken,
             workers: d.workers.split(',').map(x => x.trim()).filter(Boolean), confirmHost: d.confirmHost,
             config,
           });
@@ -7751,11 +7746,10 @@ function gitBindInputs() {
         const connections = rows.map(c => {
           const p = cloudflareProbes.get(c.id);
           return `<section class="record git-record" aria-label="${esc(c.name)}">
-        <header class="git-record-head"><h3>${esc(c.name)}</h3>${badge('Gateway only')}${c.r2TokenSet ? badge('R2 token') : ''}</header>
+        <header class="git-record-head"><h3>${esc(c.name)}</h3>${badge('Gateway only')}</header>
         <dl class="git-record-meta">
           <div><dt>Account</dt><dd><code>${esc(c.config?.accountId || '')}</code></dd></div>
           <div><dt>Operations</dt><dd>${(c.config?.allow || []).length ? (c.config.allow || []).map(a => `<span>${esc(a)}</span>`).join('') : 'Read only'}</dd></div>
-          <div><dt>R2 token</dt><dd>${c.r2TokenSet ? 'Set' : 'Not set'}</dd></div>
           <div><dt>Worker scope</dt><dd class="git-record-workers">${c.workers?.length ? c.workers.map(w => `<span>${esc(w)}</span>`).join('') : 'All workers'}</dd></div>
         </dl>
         <div class="git-record-tools"><div class="actions">
@@ -7770,7 +7764,7 @@ function gitBindInputs() {
         </div>` : ''}
       </section>`;
         }).join('');
-        replaceContent(intro + (cloudflareDraft ? cloudflareWizard() : connections || empty('Add a Cloudflare connection', 'Supply an API token and the account id. Add an R2 token to inject S3 credentials into Coolify without rendering them.')));
+        replaceContent(intro + (cloudflareDraft ? cloudflareWizard() : connections || empty('Add a Cloudflare connection', 'Supply an API token and the account id. The cloudflare/r2_credentials plan step mints a bucket-scoped token and injects its S3 keys into Coolify without rendering them.')));
         if (cloudflareDraft) cloudflareBindInputs();
       }
       function cloudflareRedraw() {
@@ -7804,7 +7798,7 @@ function gitBindInputs() {
         git: ["Git", "Supplied tokens for GitHub and Gitea. Permissions are enforced by the Git server.", "Add Git token", "git-add"],
         coolify: ["Coolify", "Coolify API connections. The token stays in the gateway; workers read through Piso tools.", "Add Coolify connection", "coolify-add"],
         namecheap: ["Namecheap", "Namecheap API connections. The key stays in the gateway; workers read through Piso tools and a DNS write is approved by a human.", "Add Namecheap connection", "namecheap-add"],
-        cloudflare: ["Cloudflare", "Cloudflare API connections. The token stays in the gateway; workers read through Piso tools and a mutation is approved by a human. The R2 token is injected into Coolify without rendering.", "Add Cloudflare connection", "cloudflare-add"],
+        cloudflare: ["Cloudflare", "Cloudflare API connections. The token stays in the gateway; workers read through Piso tools and a mutation is approved by a human. R2 S3 credentials are minted and injected into Coolify without rendering.", "Add Cloudflare connection", "cloudflare-add"],
         observability: ["Observability", "Read-only connections to metrics, logs, errors, dashboards and deployments. Credentials stay in the gateway and no worker value is rendered.", "Add observability connection", "observability-add"],
         aiBoost: ["AI Boost", "Review drafts for your connected library. Workers can submit drafts; only you can approve or reject."],
         whitenoise: ["White Noise", "Your White Noise accounts and supervisor connection. Telegram stays connected separately."],

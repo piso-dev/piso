@@ -513,9 +513,12 @@ func (s *Store) resolveRefString(str string, steps []ExternalActionRec, planID s
 		}
 		for _, out := range producer.StepOutputs {
 			if out.Name == name {
-				field, sub, _ := strings.Cut(out.ConnectionField, ":")
-				val, _ := s.connectionFieldValue(producer.ConnectionID, field, sub)
-				return val
+				if out.ConnectionField != "" {
+					field, sub, _ := strings.Cut(out.ConnectionField, ":")
+					val, _ := s.connectionFieldValue(producer.ConnectionID, field, sub)
+					return val
+				}
+				return secretOutputValue(producer.Result, name)
 			}
 		}
 		return ""
@@ -531,21 +534,48 @@ func (s *Store) connectionFieldValue(connID, field, sub string) (string, bool) {
 		return "", false
 	}
 	switch field {
-	case "r2Token":
-		id, secret, ok := SplitR2Token(rec.R2Token)
-		if !ok {
-			return "", false
-		}
-		switch sub {
-		case "accessKeyId":
-			return id, true
-		case "secretAccessKey":
-			return secret, true
-		}
 	case "value":
 		return rec.Value, true
 	}
 	return "", false
+}
+
+// secretOutputValue reads one minted secret from a producer step's result. The
+// result's secretOutputs map is removed from every read, so this is the only
+// path that sees it.
+func secretOutputValue(result json.RawMessage, name string) string {
+	if len(result) == 0 {
+		return ""
+	}
+	var doc struct {
+		SecretOutputs map[string]string `json:"secretOutputs"`
+	}
+	if json.Unmarshal(result, &doc) != nil {
+		return ""
+	}
+	return doc.SecretOutputs[name]
+}
+
+// RedactStepResult removes minted secret outputs from a step result before it
+// is returned by any read. The value stays in the record so the runner can
+// resolve it; it never leaves the gateway.
+func RedactStepResult(result json.RawMessage) json.RawMessage {
+	if len(result) == 0 {
+		return result
+	}
+	var doc map[string]any
+	if json.Unmarshal(result, &doc) != nil {
+		return result
+	}
+	if _, ok := doc["secretOutputs"]; !ok {
+		return result
+	}
+	delete(doc, "secretOutputs")
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return result
+	}
+	return out
 }
 
 func jsonPathString(raw json.RawMessage, path string) string {
