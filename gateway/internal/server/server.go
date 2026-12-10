@@ -209,6 +209,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	s.registerTechnocore(mux)
 	s.registerGit(mux)
 	s.registerCoolify(mux)
+	s.registerPlan(mux)
+	s.registerCloudflare(mux)
 	s.registerObservability(mux)
 	s.registerNamecheap(mux)
 	s.registerDNSChanges(mux)

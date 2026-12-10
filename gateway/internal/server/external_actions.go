@@ -52,6 +52,9 @@ func (s *Server) runExternalActionsOnce(ctx context.Context) {
 			log.Printf("external action %s: %v", rec.ID, err)
 		}
 	}
+	// Plans are advanced after their steps, so a step approved by this pass is
+	// submitted on the next tick rather than twice in one.
+	s.runPlanPass(ctx)
 }
 
 func (s *Server) advanceExternalAction(ctx context.Context, id string) (bool, error) {

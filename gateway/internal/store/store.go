@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"piso/gateway/internal/cloudflare"
 	"piso/gateway/internal/coolify"
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/model"
@@ -48,6 +49,9 @@ type State struct {
 	// stage state. They are local to the gateway that holds the connection and
 	// carry no secret value.
 	DeploymentPlans []DeploymentPlanRec `json:"deploymentPlans,omitempty"`
+	// Plans are generic multi-connector plans. A step is an ExternalActionRec
+	// whose PlanID names the plan. The old DeploymentPlans are dropped on load.
+	Plans           []PlanRec            `json:"plans,omitempty"`
 	IngressRequests []IngressRequestRec `json:"ingressRequests,omitempty"`
 	Workers         []WorkerRec         `json:"workers,omitempty"`
 	// SecretLinks holds user-confirmed cross-gateway secret shares; see
@@ -215,6 +219,10 @@ type SecretRec struct {
 	// account, the allowlisted egress address, and the endpoint choice. The
 	// API key stays in Value.
 	Namecheap *namecheap.Config `json:"namecheap,omitempty"`
+	// Cloudflare is the non-secret half of a Cloudflare API connection: the
+	// account id and the allowed operations. The API token stays in Value; the
+	// R2 token stays in R2Token.
+	Cloudflare *cloudflare.Config `json:"cloudflare,omitempty"`
 	// Observability is the non-secret half of a read-only observability
 	// connection (metrics, logs, errors, dashboards, deployments).
 	Observability *observability.Config `json:"observability,omitempty"`
@@ -223,6 +231,10 @@ type SecretRec struct {
 	Name          string                `json:"name"`
 	Placeholder   string                `json:"placeholder"`
 	Value         string                `json:"value"`
+	// R2Token is the write-only R2 API token (access key id and secret access
+	// key) for a Cloudflare connection. It is set by the user, never returned by
+	// a read, and read only by the cloudflare/r2_credentials step.
+	R2Token       string                `json:"r2Token,omitempty"`
 	Kind          string                `json:"kind,omitempty"` // opaque or provider-specific token
 	EnvKey        string                `json:"envKey,omitempty"`
 	AllowedHosts  []string              `json:"allowedHosts,omitempty"`
@@ -383,6 +395,11 @@ type Store struct {
 	logPath      string // request log path
 	patternsPath string // patterns file path
 
+	// planInputs holds human-supplied values for a running plan. It is memory
+	// only: values are never persisted, so a restart clears them and the plan
+	// blocks until they are supplied again.
+	planInputs map[string]map[string]string
+
 	// activity DB (SQLite; out-of-band from state.json)
 	activitiesDB *sql.DB
 
@@ -516,6 +533,9 @@ func (s *Store) load() error {
 	if err := json.Unmarshal(data, &st); err != nil {
 		return fmt.Errorf("state file %s: %w", s.path, err)
 	}
+	// The Coolify-only deployment plans are superseded by the generic Plans.
+	// They are dropped on load, as agreed.
+	st.DeploymentPlans = nil
 	if applyMigrations(&st) {
 		s.state = st
 		return s.save()
@@ -1952,6 +1972,16 @@ func cloneSecretRec(rec SecretRec) SecretRec {
 		cfg.Services = cloneStringMap(rec.Observability.Services)
 		cfg.Hints = cloneStringMap(rec.Observability.Hints)
 		out.Observability = &cfg
+	}
+	if rec.Cloudflare != nil {
+		cfg := *rec.Cloudflare
+		cfg.Allow = append([]string(nil), rec.Cloudflare.Allow...)
+		cfg.Hints = cloneStringMap(rec.Cloudflare.Hints)
+		if rec.Cloudflare.Registrant != nil {
+			contact := *rec.Cloudflare.Registrant
+			cfg.Registrant = &contact
+		}
+		out.Cloudflare = &cfg
 	}
 	return out
 }

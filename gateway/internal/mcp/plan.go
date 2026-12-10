@@ -1,0 +1,266 @@
+package mcp
+
+import (
+	"encoding/json"
+
+	"piso/gateway/internal/store"
+)
+
+// Deployment-plan tools. A plan is an ordered list of steps that may span
+// connectors. The agent targets a connector/action per step; a human runs the
+// steps from the dashboard page. Secrets are declared as references and never
+// returned.
+
+func (h *Handler) registerPlan() {
+	idProp := map[string]any{"type": "string", "description": "Plan id."}
+	versionProp := map[string]any{"type": "integer", "description": "The version you last read. A mismatch returns the current plan."}
+	connectionProp := map[string]any{"type": "string", "description": "Optional connection id. Required only when more than one is assigned."}
+
+	h.Register(Tool{
+		Name:        "deployment_plan_list",
+		Description: "List your deployment plans, newest first: id, status, version, step count and the last action. Read-only.",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
+		Call:        h.toolPlanList,
+	})
+	h.Register(Tool{
+		Name:        "deployment_plan_get",
+		Description: "Read one of your plans in full: every step with its provider, action, state, reason, error, result and declared inputs and outputs. Secret values are never returned. Read-only.",
+		InputSchema: map[string]any{
+			"type": "object", "properties": map[string]any{"id": idProp},
+			"required": []string{"id"}, "additionalProperties": false,
+		},
+		Call: h.toolPlanGet,
+	})
+	h.Register(Tool{
+		Name:        "deployment_plan_validate",
+		Description: "Report, per step, whether it can run now and why not. Read-only.",
+		InputSchema: map[string]any{
+			"type": "object", "properties": map[string]any{"id": idProp},
+			"required": []string{"id"}, "additionalProperties": false,
+		},
+		Call: h.toolPlanValidate,
+	})
+	h.Register(Tool{
+		Name:        "deployment_plan_create",
+		Description: "Create an empty draft plan. Add steps with deployment_plan_step_add. Idempotent by requestId.",
+		InputSchema: map[string]any{
+			"type": "object", "properties": map[string]any{"requestId": map[string]any{"type": "string"}},
+			"required": []string{"requestId"}, "additionalProperties": false,
+		},
+		Write: true, Call: h.toolPlanCreate,
+	})
+	h.Register(Tool{
+		Name:        "deployment_plan_step_add",
+		Description: "Add a step to a draft plan. provider and action name the connector mutation (for example git/create_repo, namecheap/register_domain, cloudflare/zone_create, cloudflare/dns_records, cloudflare/r2_bucket_create, cloudflare/r2_credentials, coolify/create_project, coolify/create_compose_app, coolify/set_env, coolify/set_env_many, coolify/deploy). target is the provider's own payload. targets and inputs may reference an earlier step's result with $step:<id>.<field>, a connection secret with $secret:<id>.<name>, or a human value with $input:<name>. Version-fenced.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id": idProp, "expectedVersion": versionProp,
+				"provider":     map[string]any{"type": "string"},
+				"action":       map[string]any{"type": "string"},
+				"connectionId": connectionProp,
+				"title":        map[string]any{"type": "string"},
+				"target":       map[string]any{"type": "object", "additionalProperties": true},
+				"rationale":    map[string]any{"type": "string"},
+				"inputs":       map[string]any{"type": "array", "items": map[string]any{"type": "object", "additionalProperties": true}},
+				"outputs":      map[string]any{"type": "array", "items": map[string]any{"type": "object", "additionalProperties": true}},
+			},
+			"required": []string{"id", "expectedVersion", "provider", "action", "target"},
+			"additionalProperties": false,
+		},
+		Write: true, Call: h.toolPlanStepAdd,
+	})
+	h.Register(Tool{
+		Name:        "deployment_plan_step_remove",
+		Description: "Remove a step from a draft plan by id. Version-fenced.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id": idProp, "expectedVersion": versionProp, "stepId": map[string]any{"type": "string"},
+			},
+			"required": []string{"id", "expectedVersion", "stepId"}, "additionalProperties": false,
+		},
+		Write: true, Call: h.toolPlanStepRemove,
+	})
+	h.Register(Tool{
+		Name:        "deployment_plan_submit",
+		Description: "Freeze a draft plan for a human to run. Version-fenced. After submit the plan cannot be edited.",
+		InputSchema: map[string]any{
+			"type": "object", "properties": map[string]any{"id": idProp, "expectedVersion": versionProp},
+			"required": []string{"id", "expectedVersion"}, "additionalProperties": false,
+		},
+		Write: true, Call: h.toolPlanSubmit,
+	})
+}
+
+func (h *Handler) ownPlanRec(caller store.WorkerRec, id string) (store.PlanRec, *rpcError) {
+	if h.Store == nil {
+		return store.PlanRec{}, &rpcError{Code: codeInternal, Message: "plans unavailable"}
+	}
+	rec, ok := h.Store.Plan(id)
+	if !ok || rec.Worker != caller.Name {
+		return store.PlanRec{}, &rpcError{Code: codeInvalidParams, Message: "plan not found"}
+	}
+	return rec, nil
+}
+
+func (h *Handler) planStepsJSON(plan store.PlanRec) []map[string]any {
+	steps := h.Store.ExternalActionsForPlan(plan.ID)
+	out := []map[string]any{}
+	for _, st := range steps {
+		ready, reason := h.Store.PlanStepReadiness(st)
+		out = append(out, map[string]any{
+			"id": st.ID, "order": st.PlanOrder, "provider": st.Provider, "action": st.Action,
+			"title": st.StepTitle, "state": store.StepState(st), "reason": reason,
+			"ready": ready, "error": st.Error, "retryable": st.Retryable,
+			"target": st.Target, "result": st.Result,
+			"inputs": st.StepInputs, "outputs": st.StepOutputs,
+		})
+	}
+	return out
+}
+
+func (h *Handler) toolPlanList(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	if h.Store == nil {
+		return nil, &rpcError{Code: codeInternal, Message: "plans unavailable"}
+	}
+	out := []map[string]any{}
+	for _, rec := range h.Store.Plans() {
+		if rec.Worker != caller.Name {
+			continue
+		}
+		out = append(out, map[string]any{
+			"id": rec.ID, "status": rec.Status, "version": rec.Version,
+			"stepCount": len(rec.Steps), "lastAction": rec.LastAction, "updatedAt": rec.UpdatedAt,
+		})
+	}
+	return map[string]any{"plans": out}, nil
+}
+
+func (h *Handler) toolPlanGet(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(args, &in); err != nil || in.ID == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "id is required"}
+	}
+	rec, rerr := h.ownPlanRec(caller, in.ID)
+	if rerr != nil {
+		return nil, rerr
+	}
+	return map[string]any{
+		"id": rec.ID, "status": rec.Status, "version": rec.Version,
+		"lastAction": rec.LastAction, "steps": h.planStepsJSON(rec),
+	}, nil
+}
+
+func (h *Handler) toolPlanValidate(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(args, &in); err != nil || in.ID == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "id is required"}
+	}
+	rec, rerr := h.ownPlanRec(caller, in.ID)
+	if rerr != nil {
+		return nil, rerr
+	}
+	steps := h.Store.ExternalActionsForPlan(rec.ID)
+	problems := []map[string]any{}
+	for _, st := range steps {
+		ready, reason := h.Store.PlanStepReadiness(st)
+		if !ready {
+			problems = append(problems, map[string]any{"step": st.ID, "reason": reason})
+		}
+	}
+	return map[string]any{"complete": len(problems) == 0, "problems": problems}, nil
+}
+
+func (h *Handler) toolPlanCreate(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		RequestID string `json:"requestId"`
+	}
+	if err := json.Unmarshal(args, &in); err != nil {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "invalid arguments"}
+	}
+	if h.Store == nil {
+		return nil, &rpcError{Code: codeInternal, Message: "plans unavailable"}
+	}
+	rec, _, err := h.Store.ProposePlan(caller, in.RequestID)
+	if err != nil {
+		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
+	}
+	return map[string]any{"id": rec.ID, "status": rec.Status, "version": rec.Version}, nil
+}
+
+func (h *Handler) toolPlanStepAdd(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		ID              string               `json:"id"`
+		ExpectedVersion int                  `json:"expectedVersion"`
+		Provider        string               `json:"provider"`
+		Action          string               `json:"action"`
+		ConnectionID    string               `json:"connectionId"`
+		Title           string               `json:"title"`
+		Target          json.RawMessage      `json:"target"`
+		Rationale       string               `json:"rationale"`
+		Inputs          []store.PlanStepInput  `json:"inputs"`
+		Outputs         []store.PlanStepOutput `json:"outputs"`
+	}
+	if err := json.Unmarshal(args, &in); err != nil || in.ID == "" || in.Provider == "" || in.Action == "" || len(in.Target) == 0 {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "id, provider, action and target are required"}
+	}
+	if _, rerr := h.ownPlanRec(caller, in.ID); rerr != nil {
+		return nil, rerr
+	}
+	updated, step, conflict, err := h.Store.PlanAddStep(caller, in.ID, in.ExpectedVersion, in.Provider, in.Action, in.ConnectionID, in.Title, in.Target, in.Rationale, in.Inputs, in.Outputs)
+	if err != nil {
+		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
+	}
+	if conflict {
+		return map[string]any{"ok": false, "conflict": true, "currentVersion": updated.Version, "plan": updated}, nil
+	}
+	return map[string]any{"ok": true, "version": updated.Version, "stepId": step.ID, "order": step.PlanOrder}, nil
+}
+
+func (h *Handler) toolPlanStepRemove(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		ID              string `json:"id"`
+		ExpectedVersion int    `json:"expectedVersion"`
+		StepID          string `json:"stepId"`
+	}
+	if err := json.Unmarshal(args, &in); err != nil || in.ID == "" || in.StepID == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "id and stepId are required"}
+	}
+	if _, rerr := h.ownPlanRec(caller, in.ID); rerr != nil {
+		return nil, rerr
+	}
+	updated, conflict, err := h.Store.PlanRemoveStep(caller, in.ID, in.ExpectedVersion, in.StepID)
+	if err != nil {
+		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
+	}
+	if conflict {
+		return map[string]any{"ok": false, "conflict": true, "currentVersion": updated.Version}, nil
+	}
+	return map[string]any{"ok": true, "version": updated.Version}, nil
+}
+
+func (h *Handler) toolPlanSubmit(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		ID              string `json:"id"`
+		ExpectedVersion int    `json:"expectedVersion"`
+	}
+	if err := json.Unmarshal(args, &in); err != nil || in.ID == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "id is required"}
+	}
+	if _, rerr := h.ownPlanRec(caller, in.ID); rerr != nil {
+		return nil, rerr
+	}
+	updated, conflict, err := h.Store.PlanSubmit(caller, in.ID, in.ExpectedVersion)
+	if err != nil {
+		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
+	}
+	if conflict {
+		return map[string]any{"ok": false, "conflict": true, "currentVersion": updated.Version}, nil
+	}
+	return map[string]any{"ok": true, "status": updated.Status, "version": updated.Version}, nil
+}

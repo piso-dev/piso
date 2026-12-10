@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -26,9 +27,10 @@ const (
 // actions. The MCP tools and the control-plane routes reference these rather
 // than repeating the strings.
 const (
-	ProviderGit       = "git"
-	ProviderCoolify   = "coolify"
-	ProviderNamecheap = "namecheap"
+	ProviderGit        = "git"
+	ProviderCoolify    = "coolify"
+	ProviderNamecheap  = "namecheap"
+	ProviderCloudflare = "cloudflare"
 
 	ActionCreateRepo = "create_repo"
 	ActionDeploy     = "deploy"
@@ -39,9 +41,17 @@ const (
 	ActionDeleteEnv  = "delete_env"
 	ActionCreateApp  = "create_app"
 	ActionDeleteApp  = "delete_app"
+	ActionCreateProject    = "create_project"
+	ActionCreateComposeApp = "create_compose_app"
+	ActionSetEnvMany       = "set_env_many"
 	ActionCreateDB   = "create_db"
 	ActionDeleteDB   = "delete_db"
 	ActionSetHosts   = "dns_set_hosts"
+
+	ActionZoneCreate     = "zone_create"
+	ActionDNSRecords     = "dns_records"
+	ActionR2BucketCreate = "r2_bucket_create"
+	ActionR2Credentials  = "r2_credentials"
 
 	ActionRegisterDomain = "register_domain"
 )
@@ -69,11 +79,64 @@ type ExternalActionRec struct {
 	Retryable      bool            `json:"retryable,omitempty"`
 	Error          string          `json:"error,omitempty"`
 	Result         json.RawMessage `json:"result,omitempty"`
+	// PlanID groups this action as an ordered step of one deployment plan.
+	// Empty means a standalone proposal with its own board card.
+	PlanID    string `json:"planId,omitempty"`
+	PlanOrder int    `json:"planOrder,omitempty"`
+	// StepTitle is the human label on the plan page.
+	StepTitle string `json:"stepTitle,omitempty"`
+	// StepInputs declare the values and options the step needs from a human.
+	StepInputs []PlanStepInput `json:"stepInputs,omitempty"`
+	// StepOutputs declare the values the step produces.
+	StepOutputs []PlanStepOutput `json:"stepOutputs,omitempty"`
 	CreatedAt      time.Time       `json:"createdAt"`
 	UpdatedAt      time.Time       `json:"updatedAt"`
 	// StartedAt is when execution began. Unlike UpdatedAt it does not move on
 	// each poll, so it is what the stuck-action timeout measures.
 	StartedAt time.Time `json:"startedAt,omitempty"`
+}
+
+// PlanStepInput is a value or option a step needs from a human. The value is
+// supplied at run time and never stored.
+type PlanStepInput struct {
+	Name     string   `json:"name"`
+	Kind     string   `json:"kind"` // secret | text | option
+	Label    string   `json:"label,omitempty"`
+	Help     string   `json:"help,omitempty"`
+	Required bool     `json:"required,omitempty"`
+	Options  []string `json:"options,omitempty"`
+}
+
+// PlanStepOutput is a value a step produces. A secret output is never returned
+// by a read. A connection-sourced output names the write-only connection field
+// it reads, so the value never enters the plan record.
+type PlanStepOutput struct {
+	Name        string `json:"name"`
+	Secret      bool   `json:"secret,omitempty"`
+	Description string `json:"description,omitempty"`
+	// ConnectionField names the write-only connection field this output reads,
+	// for example "r2Token:accessKeyId". Empty means the action produces the
+	// value itself.
+	ConnectionField string `json:"connectionField,omitempty"`
+}
+
+// ReadinessProvider is an optional interface. A provider that implements it
+// reports whether a step may run now, with a reason when it may not. The store
+// computes readiness on read and re-checks it before execute.
+type ReadinessProvider interface {
+	Ready(secret SecretRec, rec ExternalActionRec, prior map[string]json.RawMessage) (bool, string)
+}
+
+// ExternalActionsForPlan returns a plan's steps in order.
+func (s *Store) ExternalActionsForPlan(planID string) []ExternalActionRec {
+	out := []ExternalActionRec{}
+	for _, r := range s.ExternalActions() {
+		if r.PlanID == planID {
+			out = append(out, r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PlanOrder < out[j].PlanOrder })
+	return out
 }
 
 // ActionError classifies a provider failure. Retryable says a repeated attempt
@@ -172,7 +235,8 @@ func (s *Store) ExternalAction(id string) (ExternalActionRec, bool) {
 func (s *Store) ExternalActionsByProvider(kind string) []ExternalActionRec {
 	out := []ExternalActionRec{}
 	for _, r := range s.ExternalActions() {
-		if r.Provider == kind {
+		// Plan steps are shown on the plan page, never as their own card.
+		if r.Provider == kind && r.PlanID == "" {
 			out = append(out, r)
 		}
 	}
@@ -332,6 +396,7 @@ func (s *Store) ExecuteExternalAction(ctx context.Context, client *http.Client, 
 	if rec.Status == provider.SuccessStatus() {
 		return rec, nil
 	}
+	rec = s.resolvePlanAction(rec)
 	if err := provider.Revalidate(secret, rec, human); err != nil {
 		return rec, err
 	}
@@ -339,6 +404,7 @@ func (s *Store) ExecuteExternalAction(ctx context.Context, client *http.Client, 
 	if err != nil {
 		return rec, err
 	}
+	rec = s.resolvePlanAction(rec)
 	result, execErr := provider.Execute(ctx, client, secret, rec, func(secretID string) (string, bool) {
 		return s.ResolveSecretValue(secretID, rec.Slug)
 	})
@@ -357,6 +423,7 @@ func (s *Store) SubmitExternalAction(ctx context.Context, client *http.Client, i
 	if err != nil {
 		return rec, err
 	}
+	rec = s.resolvePlanAction(rec)
 	async, ok := provider.(AsyncActionProvider)
 	if !ok {
 		return rec, fmt.Errorf("action is not submitted asynchronously")

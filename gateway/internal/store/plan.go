@@ -1,0 +1,601 @@
+package store
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// A plan is an ordered list of steps that may span connectors. Each step is an
+// ExternalActionRec whose PlanID names the plan. The plan record holds only the
+// order, the status, and the version fence; the step records hold the target,
+// the state, and the results. A step may reference an earlier step's result
+// ($step:) or a write-only connection field ($secret:), both resolved by the
+// executor and never persisted.
+
+const (
+	PlanStatusRunning  = "running"
+	PlanStatusBlocked  = "blocked"
+	PlanStatusComplete = "complete"
+)
+
+// PlanRec is one multi-connector plan.
+type PlanRec struct {
+	ID         string     `json:"id"`
+	RequestID  string     `json:"requestId,omitempty"`
+	Worker     string     `json:"worker"`
+	Slug       string     `json:"slug"`
+	Status     string     `json:"status"`
+	Version    int        `json:"version"`
+	Steps      []string   `json:"steps"`
+	RunAll     bool       `json:"runAll,omitempty"`
+	LastAction PlanAction `json:"lastAction,omitempty"`
+	CreatedAt  time.Time  `json:"createdAt"`
+	UpdatedAt  time.Time  `json:"updatedAt"`
+}
+
+// Plans returns every plan, oldest first.
+func (s *Store) Plans() []PlanRec {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]PlanRec{}, s.state.Plans...)
+}
+
+// Plan returns one plan by id.
+func (s *Store) Plan(id string) (PlanRec, bool) {
+	for _, r := range s.Plans() {
+		if r.ID == id {
+			return r, true
+		}
+	}
+	return PlanRec{}, false
+}
+
+func (s *Store) planRecIndexLocked(id string) int {
+	for i := range s.state.Plans {
+		if s.state.Plans[i].ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// ProposePlan creates an empty draft. The worker then adds steps. Idempotent by
+// requestId: a repeated request returns the stored plan.
+func (s *Store) ProposePlan(caller WorkerRec, requestID string) (PlanRec, bool, error) {
+	requestID = strings.TrimSpace(requestID)
+	if requestID == "" || len(requestID) > 128 || strings.ContainsAny(requestID, "\x00\r\n") {
+		return PlanRec{}, false, fmt.Errorf("requestId is required (maximum 128 characters)")
+	}
+	if caller.InternetDisabled {
+		return PlanRec{}, false, fmt.Errorf("internet access is disabled for this worker")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range s.state.Plans {
+		if r.Worker == caller.Name && r.RequestID == requestID {
+			return r, false, nil
+		}
+	}
+	now := time.Now().UTC()
+	rec := PlanRec{
+		ID:         "plan_" + randID(),
+		RequestID:  requestID,
+		Worker:     caller.Name,
+		Slug:       caller.Slug,
+		Status:     PlanStatusDraft,
+		Version:    1,
+		Steps:      []string{},
+		LastAction: PlanAction{By: "worker", Action: "plan_create", At: now},
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	s.state.Plans = append(s.state.Plans, rec)
+	if err := s.save(); err != nil {
+		s.state.Plans = s.state.Plans[:len(s.state.Plans)-1]
+		return PlanRec{}, false, fmt.Errorf("could not persist plan")
+	}
+	return rec, true, nil
+}
+
+// PlanAddStep creates an external action for the step and appends it to the
+// draft. The provider's Validate runs first, so a bad step never lands. The
+// step always requires the plan's approval, even when the connection would
+// allow an automatic action.
+func (s *Store) PlanAddStep(caller WorkerRec, id string, expectedVersion int, provider, action, connectionID, title string, target json.RawMessage, rationale string, inputs []PlanStepInput, outputs []PlanStepOutput) (PlanRec, ExternalActionRec, bool, error) {
+	s.mu.Lock()
+	i := s.planRecIndexLocked(id)
+	if i < 0 {
+		s.mu.Unlock()
+		return PlanRec{}, ExternalActionRec{}, false, fmt.Errorf("plan not found")
+	}
+	rec := s.state.Plans[i]
+	if rec.Worker != caller.Name {
+		s.mu.Unlock()
+		return PlanRec{}, ExternalActionRec{}, false, fmt.Errorf("plan not found")
+	}
+	if rec.Status != PlanStatusDraft {
+		s.mu.Unlock()
+		return rec, ExternalActionRec{}, false, fmt.Errorf("a %s plan can no longer be edited", rec.Status)
+	}
+	if rec.Version != expectedVersion {
+		s.mu.Unlock()
+		return rec, ExternalActionRec{}, true, nil
+	}
+	order := len(rec.Steps)
+	s.mu.Unlock()
+
+	step, _, err := s.ProposeExternalAction(caller, provider, action, "req_"+randID(), connectionID, target, rationale)
+	if err != nil {
+		return rec, ExternalActionRec{}, false, err
+	}
+	if err := s.attachPlanStep(id, order, step.ID, title, inputs, outputs); err != nil {
+		return rec, step, false, err
+	}
+	if attached, ok := s.ExternalAction(step.ID); ok {
+		step = attached
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i = s.planRecIndexLocked(id)
+	if i < 0 {
+		return rec, step, false, fmt.Errorf("plan not found")
+	}
+	before := s.state.Plans[i]
+	rec = before
+	if rec.Version != expectedVersion {
+		return rec, step, true, nil
+	}
+	rec.Steps = append(rec.Steps, step.ID)
+	rec.Version++
+	rec.LastAction = PlanAction{By: "worker", Action: "step_add", At: time.Now().UTC()}
+	rec.UpdatedAt = rec.LastAction.At
+	s.state.Plans[i] = rec
+	if err := s.save(); err != nil {
+		s.state.Plans[i] = before
+		return before, step, false, fmt.Errorf("could not persist plan")
+	}
+	return rec, step, false, nil
+}
+
+func (s *Store) attachPlanStep(planID string, order int, stepID, title string, inputs []PlanStepInput, outputs []PlanStepOutput) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j := s.actionIndexLocked(stepID)
+	if j < 0 {
+		return fmt.Errorf("step action not found")
+	}
+	rec := s.state.ExternalActions[j]
+	rec.PlanID = planID
+	rec.PlanOrder = order
+	rec.StepTitle = title
+	rec.StepInputs = inputs
+	rec.StepOutputs = outputs
+	rec.Automatic = false
+	s.state.ExternalActions[j] = rec
+	return s.save()
+}
+
+// PlanRemoveStep removes a draft step and deletes its action.
+func (s *Store) PlanRemoveStep(caller WorkerRec, id string, expectedVersion int, stepID string) (PlanRec, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := s.planRecIndexLocked(id)
+	if i < 0 {
+		return PlanRec{}, false, fmt.Errorf("plan not found")
+	}
+	before := s.state.Plans[i]
+	rec := before
+	if rec.Worker != caller.Name {
+		return PlanRec{}, false, fmt.Errorf("plan not found")
+	}
+	if rec.Status != PlanStatusDraft {
+		return rec, false, fmt.Errorf("a %s plan can no longer be edited", rec.Status)
+	}
+	if rec.Version != expectedVersion {
+		return rec, true, nil
+	}
+	out := rec.Steps[:0]
+	for _, sid := range rec.Steps {
+		if sid != stepID {
+			out = append(out, sid)
+		}
+	}
+	rec.Steps = append([]string(nil), out...)
+	rec.Version++
+	rec.LastAction = PlanAction{By: "worker", Action: "step_remove", At: time.Now().UTC()}
+	rec.UpdatedAt = rec.LastAction.At
+	s.state.Plans[i] = rec
+	s.state.ExternalActions = filterExternalActions(s.state.ExternalActions, func(a ExternalActionRec) bool { return a.ID != stepID })
+	if err := s.save(); err != nil {
+		s.state.Plans[i] = before
+		return before, false, fmt.Errorf("could not persist plan")
+	}
+	return rec, false, nil
+}
+
+// PlanSubmit freezes a draft for a human to run.
+func (s *Store) PlanSubmit(caller WorkerRec, id string, expectedVersion int) (PlanRec, bool, error) {
+	return s.mutatePlanWorker(caller, id, expectedVersion, func(rec *PlanRec) error {
+		if len(rec.Steps) == 0 {
+			return fmt.Errorf("a plan needs at least one step")
+		}
+		rec.Status = PlanStatusSubmitted
+		return nil
+	}, "submit")
+}
+
+func (s *Store) mutatePlanWorker(caller WorkerRec, id string, expectedVersion int, fn func(*PlanRec) error, action string) (PlanRec, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := s.planRecIndexLocked(id)
+	if i < 0 {
+		return PlanRec{}, false, fmt.Errorf("plan not found")
+	}
+	before := s.state.Plans[i]
+	rec := before
+	if rec.Worker != caller.Name {
+		return PlanRec{}, false, fmt.Errorf("plan not found")
+	}
+	if rec.Status != PlanStatusDraft {
+		return rec, false, fmt.Errorf("a %s plan can no longer be edited", rec.Status)
+	}
+	if rec.Version != expectedVersion {
+		return rec, true, nil
+	}
+	if err := fn(&rec); err != nil {
+		return before, false, err
+	}
+	rec.Version++
+	rec.LastAction = PlanAction{By: "worker", Action: action, At: time.Now().UTC()}
+	rec.UpdatedAt = rec.LastAction.At
+	s.state.Plans[i] = rec
+	if err := s.save(); err != nil {
+		s.state.Plans[i] = before
+		return before, false, fmt.Errorf("could not persist plan")
+	}
+	return rec, false, nil
+}
+
+// PlanSetRunning starts Run all.
+func (s *Store) PlanSetRunning(id string) (PlanRec, error) {
+	return s.applyPlanRec(id, func(rec *PlanRec) error {
+		if rec.Status != PlanStatusSubmitted && rec.Status != PlanStatusBlocked { return fmt.Errorf("a %s plan cannot run", rec.Status) }
+		rec.Status = PlanStatusRunning
+		rec.RunAll = true
+		return nil
+	}, "run_all")
+}
+
+// PlanSetBlocked pauses a Run all that is waiting on a reason.
+func (s *Store) PlanSetBlocked(id string) (PlanRec, error) {
+	return s.applyPlanRec(id, func(rec *PlanRec) error {
+		rec.Status = PlanStatusBlocked
+		rec.RunAll = false
+		return nil
+	}, "blocked")
+}
+
+// PlanSetStatus sets a plan's status directly, used by the runner.
+func (s *Store) PlanSetStatus(id, status, action string) (PlanRec, error) {
+	return s.applyPlanRec(id, func(rec *PlanRec) error { rec.Status = status; return nil }, action)
+}
+
+// PlanComplete marks a finished plan complete.
+func (s *Store) PlanComplete(id string) (PlanRec, error) {
+	return s.applyPlanRec(id, func(rec *PlanRec) error {
+		rec.Status = PlanStatusComplete
+		rec.RunAll = false
+		return nil
+	}, "complete")
+}
+
+// PlanReject deletes a plan and its steps. It is refused while any step is
+// unknown, because the only record of a possible side effect must not vanish.
+func (s *Store) PlanReject(id string) (PlanRec, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := s.planRecIndexLocked(id)
+	if i < 0 {
+		return PlanRec{}, fmt.Errorf("plan not found")
+	}
+	rec := s.state.Plans[i]
+	for _, step := range s.state.ExternalActions {
+		if step.PlanID == id && step.Status == ActionStatusUnknown {
+			return rec, fmt.Errorf("a step has an unknown outcome; resolve it before rejecting")
+		}
+	}
+	s.state.Plans = append(s.state.Plans[:i], s.state.Plans[i+1:]...)
+	s.state.ExternalActions = filterExternalActions(s.state.ExternalActions, func(a ExternalActionRec) bool { return a.PlanID != id })
+	if err := s.save(); err != nil {
+		return rec, fmt.Errorf("could not persist plan")
+	}
+	return rec, nil
+}
+
+func (s *Store) applyPlanRec(id string, fn func(*PlanRec) error, action string) (PlanRec, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := s.planRecIndexLocked(id)
+	if i < 0 {
+		return PlanRec{}, fmt.Errorf("plan not found")
+	}
+	before := s.state.Plans[i]
+	rec := before
+	if err := fn(&rec); err != nil {
+		return before, err
+	}
+	rec.Version++
+	rec.LastAction = PlanAction{By: "human", Action: action, At: time.Now().UTC()}
+	rec.UpdatedAt = rec.LastAction.At
+	s.state.Plans[i] = rec
+	if err := s.save(); err != nil {
+		s.state.Plans[i] = before
+		return before, fmt.Errorf("could not persist plan")
+	}
+	return rec, nil
+}
+
+func filterExternalActions(in []ExternalActionRec, keep func(ExternalActionRec) bool) []ExternalActionRec {
+	out := in[:0]
+	for _, r := range in {
+		if keep(r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// StepSucceeded reports whether a step reached its provider's success state.
+func StepSucceeded(rec ExternalActionRec) bool { return actionSucceeded(rec) }
+
+// StepState maps a step's provider status onto the plan page's vocabulary.
+func StepState(rec ExternalActionRec) string {
+	switch rec.Status {
+	case ActionStatusProposed:
+		return "pending"
+	case ActionStatusReady:
+		return "ready"
+	case ActionStatusApproved:
+		return "running"
+	case ActionStatusRejected:
+		return "rejected"
+	case ActionStatusFailed:
+		return "failed"
+	case ActionStatusUnknown:
+		return "unknown"
+	}
+	if actionSucceeded(rec) {
+		return "done"
+	}
+	return "running"
+}
+
+// PlanAllDone reports whether every step of a plan has succeeded.
+func (s *Store) PlanAllDone(plan PlanRec) bool {
+	steps := s.ExternalActionsForPlan(plan.ID)
+	if len(steps) == 0 {
+		return false
+	}
+	for _, st := range steps {
+		if !actionSucceeded(st) {
+			return false
+		}
+	}
+	return true
+}
+
+// actionSucceeded reports whether a step reached its provider's success state.
+func actionSucceeded(rec ExternalActionRec) bool {
+	if p, ok := lookupActionProvider(rec.Provider, rec.Action); ok {
+		return rec.Status == p.SuccessStatus()
+	}
+	return rec.Status == "done"
+}
+
+func stepLabel(rec ExternalActionRec) string {
+	if rec.StepTitle != "" {
+		return rec.StepTitle
+	}
+	if rec.Action != "" {
+		return rec.Action
+	}
+	return rec.ID
+}
+
+// PlanStepReadiness reports whether a step may run now, and why not.
+func (s *Store) PlanStepReadiness(rec ExternalActionRec) (bool, string) {
+	steps := s.ExternalActionsForPlan(rec.PlanID)
+	for _, st := range steps {
+		if st.PlanOrder >= rec.PlanOrder {
+			break
+		}
+		if !actionSucceeded(st) {
+			return false, fmt.Sprintf("waiting for %s", stepLabel(st))
+		}
+	}
+	secret, ok := s.SecretByID(rec.ConnectionID)
+	if !ok {
+		return false, "connection is unavailable"
+	}
+	provider, ok := lookupActionProvider(rec.Provider, rec.Action)
+	if !ok {
+		return false, "unknown action"
+	}
+	resolved := s.resolvePlanAction(rec)
+	if err := provider.Validate(resolved.Target); err != nil {
+		return false, err.Error()
+	}
+	if rp, ok := provider.(ReadinessProvider); ok {
+		prior := map[string]json.RawMessage{}
+		for _, st := range steps {
+			prior[st.ID] = st.Result
+		}
+		if ready, reason := rp.Ready(secret, resolved, prior); !ready {
+			return false, reason
+		}
+	}
+	return true, ""
+}
+
+// resolvePlanAction substitutes $step: and $secret: references in a plan step's
+// target. The result is a copy; resolved values are never written back to the
+// record.
+func (s *Store) resolvePlanAction(rec ExternalActionRec) ExternalActionRec {
+	if rec.PlanID == "" || len(rec.Target) == 0 {
+		return rec
+	}
+	steps := s.ExternalActionsForPlan(rec.PlanID)
+	var doc any
+	if json.Unmarshal(rec.Target, &doc) != nil {
+		return rec
+	}
+	doc = s.substituteRefs(doc, steps, rec.PlanID)
+	b, err := json.Marshal(doc)
+	if err != nil {
+		return rec
+	}
+	rec.Target = b
+	return rec
+}
+
+func (s *Store) substituteRefs(v any, steps []ExternalActionRec, planID string) any {
+	switch x := v.(type) {
+	case string:
+		return s.resolveRefString(x, steps, planID)
+	case map[string]any:
+		for k := range x {
+			x[k] = s.substituteRefs(x[k], steps, planID)
+		}
+		return x
+	case []any:
+		for i := range x {
+			x[i] = s.substituteRefs(x[i], steps, planID)
+		}
+		return x
+	default:
+		return v
+	}
+}
+
+func (s *Store) resolveRefString(str string, steps []ExternalActionRec, planID string) string {
+	if rest, ok := strings.CutPrefix(str, "$input:"); ok {
+		name := strings.TrimSpace(rest)
+		if v, ok := s.planInput(planID, name); ok {
+			return v
+		}
+		return ""
+	}
+	if rest, ok := strings.CutPrefix(str, "$step:"); ok {
+		id, path, _ := strings.Cut(rest, ".")
+		for _, st := range steps {
+			if st.ID == id {
+				return jsonPathString(st.Result, path)
+			}
+		}
+		return ""
+	}
+	if rest, ok := strings.CutPrefix(str, "$secret:"); ok {
+		id, name, _ := strings.Cut(rest, ".")
+		var producer ExternalActionRec
+		found := false
+		for _, st := range steps {
+			if st.ID == id {
+				producer = st
+				found = true
+				break
+			}
+		}
+		if !found {
+			return ""
+		}
+		for _, out := range producer.StepOutputs {
+			if out.Name == name {
+				field, sub, _ := strings.Cut(out.ConnectionField, ":")
+				val, _ := s.connectionFieldValue(producer.ConnectionID, field, sub)
+				return val
+			}
+		}
+		return ""
+	}
+	return str
+}
+
+// connectionFieldValue reads one write-only field from a connection. Only the
+// fields that may flow between steps are named here.
+func (s *Store) connectionFieldValue(connID, field, sub string) (string, bool) {
+	rec, ok := s.SecretByID(connID)
+	if !ok {
+		return "", false
+	}
+	switch field {
+	case "r2Token":
+		id, secret, ok := SplitR2Token(rec.R2Token)
+		if !ok {
+			return "", false
+		}
+		switch sub {
+		case "accessKeyId":
+			return id, true
+		case "secretAccessKey":
+			return secret, true
+		}
+	case "value":
+		return rec.Value, true
+	}
+	return "", false
+}
+
+func jsonPathString(raw json.RawMessage, path string) string {
+	if path == "" {
+		return strings.Trim(string(raw), "\"")
+	}
+	var doc any
+	if json.Unmarshal(raw, &doc) != nil {
+		return ""
+	}
+	for _, seg := range strings.Split(path, ".") {
+		m, ok := doc.(map[string]any)
+		if !ok {
+			return ""
+		}
+		doc = m[seg]
+	}
+	switch t := doc.(type) {
+	case string:
+		return t
+	case nil:
+		return ""
+	default:
+		b, err := json.Marshal(t)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	}
+}
+
+// planInputs holds human-supplied values for a running plan. It is memory only:
+// values are never persisted, so a restart clears them and the plan blocks.
+func (s *Store) SetPlanInputs(planID string, values map[string]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.planInputs == nil {
+		s.planInputs = map[string]map[string]string{}
+	}
+	s.planInputs[planID] = values
+}
+
+func (s *Store) planInputValue(planID, name string) string {
+	v, _ := s.planInput(planID, name)
+	return v
+}
+
+func (s *Store) planInput(planID, name string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	v, ok := s.planInputs[planID][name]
+	return v, ok
+}

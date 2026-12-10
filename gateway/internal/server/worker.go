@@ -68,6 +68,7 @@ func (s *Server) mcpHandler() *mcp.Handler {
 	h.CoolifyHTTPClient = s.httpClient()
 	h.ObservabilityHTTPClient = s.httpClient()
 	h.NamecheapHTTPClient = s.httpClient()
+	h.CloudflareHTTPClient = s.httpClient()
 	h.BoostList = func(ctx context.Context, query, cursor string) (aiboost.Page, error) {
 		client, err := s.boostClient()
 		if err != nil {

@@ -1885,6 +1885,56 @@
         text-transform: uppercase;
         letter-spacing: .04em;
       }
+      /* The plan stepper: one stacked panel per step, so it reads the same on
+         a phone and on the full-width page. */
+      .plan-step {
+        display: grid;
+        gap: 8px;
+        padding: 14px 0;
+        border-bottom: 1px solid var(--line);
+      }
+      .plan-step-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px;
+      }
+      .plan-step-no {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 22px;
+        height: 22px;
+        border-radius: 999px;
+        background: var(--inset);
+        border: 1px solid var(--line);
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .plan-step-name {
+        overflow-wrap: anywhere;
+      }
+      .plan-field {
+        display: grid;
+        gap: 4px;
+      }
+      .plan-field span {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .plan-field input {
+        width: 100%;
+        min-width: 0;
+      }
+      .plan-field small {
+        color: var(--muted);
+        font-size: 11px;
+      }
+      .plan-opt {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
       .card-actions {
         display: flex;
         flex-wrap: wrap;
@@ -2971,7 +3021,9 @@
         mcpPending: "mcp/pending",
         git: "git",
         coolify: "coolify",
+        cloudflare: "cloudflare",
         coolifyDeployments: "coolify/deployments",
+        plans: "plans",
         coolifyDeploymentPlans: "coolify-deployment-plans",
         namecheap: "namecheap",
         observability: "observability",
@@ -3080,6 +3132,7 @@
           ["whitenoise", "White Noise", "≋"],
           ["provider", "Model provider", "◈"],
           ["coolify", "Coolify", "☁"],
+          ["cloudflare", "Cloudflare", "☁"],
           ["security", "Dashboard access", "⚿"],
           ["namecheap", "Namecheap", "⇗"],
           ["observability", "Observability", "◉"],
@@ -3925,6 +3978,7 @@
         if (gitDraft && !(parts[0] === "access" && parts[1] === "git")) gitDraft = null;
         if (coolifyDraft && !(parts[0] === "access" && parts[1] === "coolify")) coolifyDraft = null;
         if (namecheapDraft && !(parts[0] === "access" && parts[1] === "namecheap")) namecheapDraft = null;
+        if (cloudflareDraft && !(parts[0] === "access" && parts[1] === "cloudflare")) cloudflareDraft = null;
         if (observabilityDraft && !(parts[0] === "access" && parts[1] === "observability")) observabilityDraft = null;
         // "Needs you" is the board's first column now. Old links, bookmarks and
         // muscle memory land on the board instead of a page that is gone.
@@ -4493,122 +4547,162 @@
           ${r.deploymentUuid && r.action !== "cancel" ? `<p class="card-note">Deployment <code>${esc(r.deploymentUuid)}</code></p>` : ""}
           <div class="card-actions">${verbs}</div></article>`;
       }
-      const planStatusLabels = { draft: "Draft", submitted: "Submitted", approved: "Approved", rejected: "Rejected", executing: "Deploying", done: "Done", failed: "Failed" };
-      const planOpen = (s) => s === "draft" || s === "submitted";
-      const planRunning = (s) => s === "approved" || s === "executing";
-      // The board card is a summary. It carries only what a reader needs to
-      // decide whether the plan matters; every decision happens on the plan
-      // page it links to. No inputs and no buttons: a card that is a glance
-      // cannot also be a form.
+      const planStatusLabels = { draft: "Draft", submitted: "Submitted", running: "Running", blocked: "Waiting", failed: "Failed", complete: "Complete", rejected: "Rejected" };
+      const planOpen = (s) => s === "draft" || s === "submitted" || s === "blocked";
+      const planRunning = (s) => s === "running";
+      const planDone = (s) => s === "complete" || s === "failed";
+      const planTone = (s) => s === "failed" ? "bad" : s === "complete" ? "ok" : "info";
+      // The board card is a summary. It links to the plan page, where every
+      // input and action lives. No inputs and no buttons on the card itself.
       function deploymentPlanCard(r) {
-        const project = r.project || {};
-        const tone = r.status === "failed" ? "bad" : r.status === "done" ? "ok" : "info";
-        const projectState = project.created ? "created" : project.uuid ? "existing project" : "not created";
-        const vars = r.envVars || [];
-        const unset = vars.filter(v => v.required && !v.set).length;
-        const res = r.resources || [];
-        const running = res.filter(x => x.state === "running").length;
-        const failed = res.filter(x => x.state === "failed").length;
-        const summary = [];
-        if (vars.length) summary.push(`${vars.length} variable${vars.length === 1 ? "" : "s"}${unset ? ` · ${unset} unset` : ""}`);
-        if (res.length) summary.push(`${res.length} resource${res.length === 1 ? "" : "s"}${running ? ` · ${running} running` : ""}`);
-        const hint = r.status === "draft" || r.status === "submitted" ? "Open to review and decide."
-          : r.status === "approved" ? "Open to deploy the resources."
-          : r.status === "executing" ? "Open to watch progress."
+        const steps = r.steps || [];
+        const done = steps.filter(x => x.state === "done").length;
+        const failed = steps.filter(x => x.state === "failed" || x.state === "unknown").length;
+        const title = steps[0]?.title || "Deployment plan";
+        const hint = (r.status === "draft" || r.status === "submitted") ? "Open to review and run."
+          : r.status === "running" ? "Open to watch progress."
+          : r.status === "blocked" ? "Open; a step is waiting."
           : "Open for the result.";
         return `<a class="card inbox" data-type="proposal" data-key="plan-${esc(r.id)}" href="#/deployments/${enc(r.id)}">
-          <div class="card-top"><span class="card-title">Deploy ${esc(project.name || "")}</span><span class="card-note">v${esc(String(r.version))}</span></div>
-          <div class="card-kicker"><span class="type-chip">deployment plan</span>${badge(planStatusLabels[r.status] || r.status, tone)}<span>${esc(r.slug || "")}</span></div>
-          <p class="card-note">Project <strong>${esc(project.name || "")}</strong> (${esc(projectState)})</p>
-          ${summary.length ? `<p class="card-note">${esc(summary.join(" · "))}</p>` : ""}
-          ${failed ? `<p class="notice error" role="alert">${failed} resource${failed === 1 ? "" : "s"} failed.</p>` : ""}
+          <div class="card-top"><span class="card-title">${esc(title)}</span><span class="card-note">v${esc(String(r.version))}</span></div>
+          <div class="card-kicker"><span class="type-chip">deployment plan</span>${badge(planStatusLabels[r.status] || r.status, planTone(r.status))}<span>${esc(r.slug || "")}</span></div>
+          <p class="card-note">${steps.length} step${steps.length === 1 ? "" : "s"} · ${done} done${failed ? ` · ${failed} failed` : ""}</p>
+          ${failed ? `<p class="notice error" role="alert">${failed} step${failed === 1 ? "" : "s"} did not finish.</p>` : ""}
           <p class="card-note">${esc(hint)}</p>
         </a>`;
       }
-      // The plan page. It is the only interactive surface for a plan: the
-      // variables are entered here, the stage actions run here, and the card
-      // links to it. Rows are stacked so the same markup works at the width
-      // of a phone and the width of the page.
+      const planStepTone = (s) => (s === "failed" || s === "unknown") ? "bad" : s === "done" ? "ok" : s === "blocked" ? "warn" : "info";
+      function planInputControl(stepId, inp) {
+        const key = stepId + "." + inp.name;
+        if (inp.kind === "option")
+          return `<label class="plan-opt"><input type="checkbox" data-plan-opt="${esc(key)}" data-plan-required="${inp.required ? 1 : 0}"> ${esc(inp.label || inp.name)}</label>`;
+        const type = inp.kind === "secret" ? "password" : "text";
+        return `<label class="plan-field"><span>${esc(inp.label || inp.name)}${inp.required ? " *" : ""}</span><input type="${type}" data-plan-val="${esc(key)}" data-plan-required="${inp.required ? 1 : 0}" autocomplete="off" placeholder="${inp.required ? "required" : "optional"}">${inp.help ? `<small>${esc(inp.help)}</small>` : ""}</label>`;
+      }
+      // The server refuses Run all until every required input and option is
+      // supplied. The page mirrors that gate so the button is disabled and the
+      // missing values are named.
+      function planInputState(plan, scope) {
+        const byStep = {}, all = [];
+        for (const s of plan.steps || []) {
+          const missing = [];
+          for (const inp of s.inputs || []) {
+            if (!inp.required) continue;
+            const key = s.id + "." + inp.name;
+            const label = inp.label || inp.name;
+            if (inp.kind === "option") {
+              if (!scope?.querySelector(`[data-plan-opt="${CSS.escape(key)}"]`)?.checked) missing.push(label);
+            } else if (!String(scope?.querySelector(`[data-plan-val="${CSS.escape(key)}"]`)?.value || "").trim()) {
+              missing.push(label);
+            }
+          }
+          if (missing.length) { byStep[s.id] = missing; all.push(...missing); }
+        }
+        return {byStep, all};
+      }
+      function syncPlanGate(plan, scope) {
+        if (!scope) return;
+        const {byStep, all} = planInputState(plan, scope);
+        const runAll = scope.querySelector('[data-action="plan-run-all"]');
+        if (runAll) runAll.disabled = all.length > 0;
+        scope.querySelectorAll("[data-step]").forEach(el => {
+          const btn = el.querySelector('[data-action="plan-run-step"]');
+          if (btn) btn.disabled = (byStep[el.dataset.step] || []).length > 0;
+        });
+        const note = scope.querySelector("[data-plan-gate-note]");
+        if (note) note.textContent = all.length ? ("Supply " + [...new Set(all)].join(", ") + " before running.") : "";
+      }
+      function planGateChanged(e) {
+        const scope = e.target?.closest?.("[data-plan]");
+        if (!scope) return;
+        const plan = list("plans").find(x => x.id === scope.dataset.plan);
+        if (plan) syncPlanGate(plan, scope);
+      }
+      document.addEventListener("input", planGateChanged);
+      document.addEventListener("change", planGateChanged);
+      // The plan page is the only interactive surface: inputs, per-step Run,
+      // Run all, Reject, and Complete.
       function deploymentPlanDetailMarkup(r) {
-        const project = r.project || {};
-        const tone = r.status === "failed" ? "bad" : r.status === "done" ? "ok" : "info";
-        const projectState = project.created ? "created" : project.uuid ? "existing project" : "not created";
-        const varRows = (r.envVars || []).map(v => {
-          const input = v.secret
-            ? `<input type="password" data-plan-var="${esc(v.name)}" placeholder="${v.set ? "set" : v.required ? "required" : "optional"}" autocomplete="off">`
-            : `<input type="text" data-plan-var="${esc(v.name)}" value="${esc(v.default || "")}" placeholder="optional">`;
-          return `<div class="plan-var">
-            <div class="plan-var-head"><code>${esc(v.name)}</code>${v.required ? '<span class="plan-flag">required</span>' : ""}${v.set ? badge("set", "ok") : ""}</div>
-            ${v.description ? `<p class="card-note">${esc(v.description)}</p>` : ""}
-            ${input}
-          </div>`;
-        }).join("");
-        const resRows = (r.resources || []).map(x => {
-          const cls = x.state === "failed" ? "bad" : x.state === "running" ? "ok" : "info";
-          const tail = x.error ? `<p class="notice error" role="alert">${esc(x.error)}</p>`
-            : x.url ? `<a href="${esc(x.url)}" target="_blank" rel="noreferrer">${esc(x.url)}</a>`
-            : x.deploymentUuid ? `<code>${esc(x.deploymentUuid)}</code>` : "";
-          return `<div class="plan-res">
-            <div class="plan-res-head"><code>${esc(x.name)}</code><span class="card-note">${esc(x.server)}</span>${badge(x.state, cls)}</div>
-            ${x.order ? `<p class="card-note">Deploys in group ${esc(String(x.order))}.</p>` : ""}
-            ${tail}
+        const steps = r.steps || [];
+        const stepMarkup = steps.map((s, i) => {
+          const inputs = (s.inputs || []).map(inp => planInputControl(s.id, inp)).join("");
+          const result = s.result ? `<p class="card-note">Result: <code>${esc(typeof s.result === "string" ? s.result : JSON.stringify(s.result))}</code></p>` : "";
+          const run = s.canRun ? button("Run", "plan-run-step", s.id, "primary") : "";
+          return `<div class="plan-step" data-step="${esc(s.id)}">
+            <div class="plan-step-head"><span class="plan-step-no">${i + 1}</span><span class="plan-step-name"><code>${esc(s.provider)}/${esc(s.action)}</code>${s.title ? ` · ${esc(s.title)}` : ""}</span>${badge(planStatusLabels[s.state] || s.state, planStepTone(s.state))}</div>
+            ${s.reason ? `<p class="card-note">${esc(s.reason)}</p>` : ""}
+            ${s.error ? `<p class="notice error" role="alert">${esc(s.error)}</p>` : ""}
+            ${inputs}
+            ${result}
+            ${run}
           </div>`;
         }).join("");
         const verbs = [];
-        if (r.status === "draft" && !project.created && !project.uuid) verbs.push(button("Create project", "plan-create-project", r.id));
-        if (r.status === "submitted") verbs.push(button("Approve", "plan-approve", r.id, "primary") + button("Reject", "plan-reject", r.id));
-        if (r.status === "approved" && (project.created || project.uuid)) verbs.push(button("Deploy resources", "plan-deploy", r.id, "primary"));
-        if (planRunning(r.status)) verbs.push(button("Refresh status", "plan-refresh", r.id));
+        if (r.status === "submitted" || r.status === "blocked") verbs.push(button("Run all >", "plan-run-all", r.id, "primary"));
+        if (r.allDone) verbs.push(button("Mark as complete", "plan-complete", r.id, "primary"));
+        if (r.status !== "complete") verbs.push(button("Reject", "plan-reject", r.id));
         return `<article class="task-detail plan-detail" data-key="deployment-plan-${esc(r.id)}" data-type="proposal" data-plan="${esc(r.id)}">
-          <header><h2>Deploy ${esc(project.name || "")}</h2><div class="detail-tags"><span class="type-chip">deployment plan</span>${badge(planStatusLabels[r.status] || r.status, tone)}<span class="card-note">v${esc(String(r.version))}</span></div></header>
+          <header><h2>Deployment plan</h2><div class="detail-tags"><span class="type-chip">deployment plan</span>${badge(planStatusLabels[r.status] || r.status, planTone(r.status))}<span class="card-note">v${esc(String(r.version))}</span></div></header>
           <div class="card-actions">${verbs.join("")}</div>
-          <p class="card-note">Project <strong>${esc(project.name || "")}</strong> (${esc(projectState)})${r.slug ? ` · ${esc(r.slug)}` : ""}</p>
-          ${varRows ? `<section><h2>Environment variables</h2>${varRows}</section>` : ""}
-          ${resRows ? `<section><h2>Resources</h2>${resRows}</section>` : ""}
-          ${r.lastAction ? `<p class="card-note">Last action: ${esc(r.lastAction.action || "")} (${esc(r.lastAction.by || "")})</p>` : ""}
+          <p class="card-note" data-plan-gate-note></p>
+          <section><h2>Steps</h2>${stepMarkup || '<p class="card-note">No steps yet.</p>'}</section>
         </article>`;
       }
       function renderDeployments() {
         const back = '<p class="task-back-row"><a class="task-back" href="#/tasks">← Back to the board</a></p>';
         if (!deployUI.id) {
-          replaceContent(back + '<p class="column-empty">No deployment plan selected.</p>');
+          replaceContent(back + '<p class="column-empty">No plan selected.</p>');
           return;
         }
-        const plan = list("coolifyDeploymentPlans").find(x => x.id === deployUI.id);
+        const plan = list("plans").find(x => x.id === deployUI.id);
         if (!plan) {
-          replaceContent(back + (loaded.has("coolifyDeploymentPlans")
-            ? '<p class="column-empty">This deployment plan was not found.</p>'
-            : '<p role="status">Loading the deployment plan…</p>'));
+          replaceContent(back + (loaded.has("plans")
+            ? '<p class="column-empty">This plan was not found.</p>'
+            : '<p role="status">Loading the plan…</p>'));
           return;
         }
         replaceContent(back + deploymentPlanDetailMarkup(plan));
+        syncPlanGate(plan, $("#content"));
       }
       const planBusy = new Set();
+      function planRunBody(scope) {
+        const values = {}, options = {};
+        scope?.querySelectorAll("[data-plan-val]").forEach(el => { if (el.value) values[el.dataset.planVal] = el.value; });
+        scope?.querySelectorAll("[data-plan-opt]").forEach(el => { if (el.checked) options[el.dataset.planOpt] = true; });
+        return { values, options };
+      }
       async function deploymentPlanAction(name, id, source) {
-        if (planBusy.has(id)) return;
-        const r = list("coolifyDeploymentPlans").find(x => x.id === id);
-        if (!r) return;
-        planBusy.add(id);
+        // A per-step Run button carries the step id; every other button carries
+        // the plan id. The plan id always comes from the enclosing article.
+        const scope = source?.closest("[data-plan]") || document.querySelector(`[data-plan="${id}"]`);
+        const planId = scope?.dataset?.plan || id;
+        const stepId = source?.closest("[data-step]")?.dataset?.step || id;
+        if (planBusy.has(planId)) return;
+        planBusy.add(planId);
         if (source) source.disabled = true;
         try {
-          if (name === "plan-deploy") {
-            const values = {};
-            const scope = source?.closest("[data-plan]") || document.querySelector(`[data-plan="${id}"]`);
-            scope?.querySelectorAll("[data-plan-var]").forEach(el => { if (el.value) values[el.dataset.planVar] = el.value; });
-            await api("coolify-deployment-plans/" + enc(id) + "/deploy", "POST", { expectedVersion: r.version, values }, 600000);
-          } else if (name === "plan-create-project") {
-            await api("coolify-deployment-plans/" + enc(id) + "/create-project", "POST", { expectedVersion: r.version }, 35000);
-          } else if (name === "plan-approve" || name === "plan-reject") {
-            await api("coolify-deployment-plans/" + enc(id) + "/decision", "POST", { expectedVersion: r.version, approve: name === "plan-approve" }, 35000);
-          } else if (name === "plan-refresh") {
-            await api("coolify-deployment-plans/" + enc(id) + "/refresh", "POST", {}, 35000);
+          if (name === "plan-run-all") {
+            const plan = list("plans").find(x => x.id === planId);
+            const missing = plan ? planInputState(plan, scope).all : [];
+            if (missing.length) { notify("Supply " + missing.join(", ") + " first."); return; }
+            await api("plans/" + enc(planId) + "/run-all", "POST", planRunBody(scope), 35000);
+          } else if (name === "plan-run-step") {
+            await api("plans/" + enc(planId) + "/step/" + enc(stepId) + "/run", "POST", planRunBody(scope), 600000);
+          } else if (name === "plan-complete") {
+            await api("plans/" + enc(planId) + "/complete", "POST", {}, 35000);
+          } else if (name === "plan-reject") {
+            await api("plans/" + enc(planId) + "/reject", "POST", {}, 35000);
+            notify("Plan rejected.");
+            await changed(["plans", "activities"]);
+            location.hash = "#/tasks";
+            return;
           }
-          notify("Deployment plan updated.");
+          notify("Plan updated.");
         } catch (error) {
           notify(error.message);
         } finally {
-          planBusy.delete(id);
-          await changed(["coolifyDeploymentPlans", "activities"]);
+          planBusy.delete(planId);
+          await changed(["plans", "activities"]);
         }
       }
       const deployDecisionBusy = new Set();
@@ -4767,12 +4861,12 @@
           .sort((a, b) => (b.priority || 0) - (a.priority || 0) ||
             String(a.createdAt || "").localeCompare(String(b.createdAt || "")));
         return [
-          {def: BOARD[0], cards: [...inboxCards(), ...list("coolifyDeploymentPlans").filter(r => planOpen(r.status)).map(deploymentPlanCard)]},
+          {def: BOARD[0], cards: [...inboxCards(), ...list("plans").filter(r => planOpen(r.status)).map(deploymentPlanCard)]},
           {def: BOARD[1], cards: queued.map((t) => taskCard(t))},
           {def: BOARD[2], cards: taskUI.active.filter(paused).map((t) => taskCard(t))},
-          {def: BOARD[3], cards: [...byStatus("working"), ...list("repoCreations").filter(r => r.status === "creating").map(repoCreationCard), ...list("coolifyDeploymentPlans").filter(r => planRunning(r.status)).map(deploymentPlanCard), ...list("coolifyDeployments").filter(r => deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => r.status === "applying").map(dnsChangeCard), ...list("domainRegistrations").filter(r => r.status === "registering").map(domainRegistrationCard)]},
+          {def: BOARD[3], cards: [...byStatus("working"), ...list("repoCreations").filter(r => r.status === "creating").map(repoCreationCard), ...list("plans").filter(r => planRunning(r.status)).map(deploymentPlanCard), ...list("coolifyDeployments").filter(r => deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => r.status === "applying").map(dnsChangeCard), ...list("domainRegistrations").filter(r => r.status === "registering").map(domainRegistrationCard)]},
           {def: BOARD[4], cards: byStatus("waiting")},
-          {def: BOARD[5], cards: [...taskUI.finished.map((t) => taskCard(t)), ...list("repoCreations").filter(r => ["created", "rejected"].includes(r.status)).map(repoCreationCard), ...list("coolifyDeploymentPlans").filter(r => ["done", "failed", "rejected"].includes(r.status)).map(deploymentPlanCard), ...list("coolifyDeployments").filter(r => !deployOpen(r.status) && !deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => ["applied", "rejected"].includes(r.status)).map(dnsChangeCard), ...list("domainRegistrations").filter(r => ["registered", "rejected"].includes(r.status)).map(domainRegistrationCard)]},
+          {def: BOARD[5], cards: [...taskUI.finished.map((t) => taskCard(t)), ...list("repoCreations").filter(r => ["created", "rejected"].includes(r.status)).map(repoCreationCard), ...list("plans").filter(r => planDone(r.status)).map(deploymentPlanCard), ...list("coolifyDeployments").filter(r => !deployOpen(r.status) && !deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => ["applied", "rejected"].includes(r.status)).map(dnsChangeCard), ...list("domainRegistrations").filter(r => ["registered", "rejected"].includes(r.status)).map(domainRegistrationCard)]},
         ];
       }
       function boardMarkup() {
@@ -7483,6 +7577,219 @@ function gitBindInputs() {
           e.preventDefault(); namecheapGo(namecheapDraft.step + (e.key === 'ArrowRight' ? 1 : -1));
         });
       }
+      // ---- Cloudflare connections ------------------------------------------
+      // A Cloudflare connection is a gateway-only API token plus a non-secret
+      // config, and one write-only R2 token. The R2 token is read by the
+      // cloudflare/r2_credentials plan step and injected into Coolify without
+      // ever rendering.
+      const cloudflareOperations = [
+        ['read', 'Read zones, buckets and the account'],
+        ['zoneCreate', 'Add a zone'],
+        ['dnsWrite', 'Write DNS records'],
+        ['r2BucketCreate', 'Create an R2 bucket'],
+      ];
+      const cloudflareHints = cloudflareOperations.map(([key, label]) => [key, label]);
+      let cloudflareDraft = null;
+      const cloudflareProbes = new Map();
+      const cloudflareStepTitles = ['Credential', 'Destination', 'R2 token', 'Capability hints'];
+      function cloudflareStart(id = '') {
+        const connection = list('cloudflare').find(x => x.id === id);
+        const config = connection?.config || {};
+        const allow = config.allow || [];
+        cloudflareDraft = {
+          id, step: 0, name: connection?.name || '',
+          apiToken: '', accountId: config.accountId || '',
+          workers: (connection?.workers || []).join(', '),
+          allow: {read: true, zoneCreate: allow.includes('zoneCreate'), dnsWrite: allow.includes('dnsWrite'), r2BucketCreate: allow.includes('r2BucketCreate')},
+          r2Token: '', r2TokenSet: !!connection?.r2TokenSet,
+          hints: {...(config.hints || {})}, confirmHost: false,
+          error: '', busy: false, check: null,
+        };
+        cloudflareRedraw();
+        $('#cloudflare-step-title')?.focus();
+      }
+      function cloudflareCapture() {
+        if (!cloudflareDraft) return;
+        document.querySelectorAll('#cloudflare-wizard [data-cloudflare-field]').forEach(el => {
+          cloudflareDraft[el.dataset.cloudflareField] = el.type === 'checkbox' ? el.checked : el.value;
+        });
+        document.querySelectorAll('#cloudflare-wizard [data-cloudflare-allow]').forEach(el => {
+          cloudflareDraft.allow[el.dataset.cloudflareAllow] = el.checked;
+        });
+        document.querySelectorAll('#cloudflare-wizard [data-cloudflare-hint]').forEach(el => {
+          cloudflareDraft.hints[el.dataset.cloudflareHint] = el.value;
+        });
+      }
+      function cloudflareAllowList(d) {
+        return cloudflareOperations.filter(([key]) => d.allow[key]).map(([key]) => key);
+      }
+      function cloudflareValidateStep(step) {
+        const d = cloudflareDraft;
+        if (step === 0) {
+          if (!d.name.trim()) return 'Enter a connection name.';
+          if (!/^[0-9a-fA-F]{32}$/.test(d.accountId.trim())) return 'Enter the 32-character hexadecimal account id Cloudflare shows for the account.';
+          if (/[\r\n]/.test(d.apiToken)) return 'The API token must be a single line.';
+          if (!d.id && !d.apiToken.trim()) return 'Enter an API token.';
+        }
+        if (step === 1 && !d.confirmHost) return 'Confirm the credential destination before saving.';
+        return '';
+      }
+      function cloudflareCheckPanel(d) {
+        const c = d.check;
+        if (!c) return '';
+        const ok = !c.loading && !c.error && c.state === 'ok';
+        return `<div class="git-probe-result" aria-live="polite" aria-busy="${!!c.loading}">
+          ${c.loading ? '<p role="status">Checking the token…</p>' : ''}
+          ${c.error ? `<p class="git-probe-error" role="alert">${esc(c.error)}</p>` : ''}
+          ${ok ? `<p>Cloudflare answered at <code>${esc(c.host || 'api.cloudflare.com')}</code> and the token is live. What the token can do is not otherwise verified.</p>` : ''}
+        </div>`;
+      }
+      async function cloudflareCheckCredentials() {
+        cloudflareCapture();
+        if (!cloudflareDraft || cloudflareDraft.busy) return;
+        const d = cloudflareDraft;
+        if (!d.apiToken.trim()) { d.error = 'Enter an API token.'; d.check = null; cloudflareRedraw(); return; }
+        const configError = cloudflareValidateStep(0);
+        if (configError) { d.error = configError; d.check = null; cloudflareRedraw(); return; }
+        d.error = '';
+        d.check = {loading: true};
+        cloudflareRedraw();
+        try {
+          const status = await api('cloudflare/probe', 'POST', {apiToken: d.apiToken, confirmHost: d.confirmHost}, 35000);
+          d.check = {...status, loading: false};
+        } catch (error) {
+          d.check = {error: error.message};
+        }
+        cloudflareRedraw();
+      }
+      function cloudflareWizard() {
+        const d = cloudflareDraft;
+        const spine = cloudflareStepTitles.map((title, i) => `<li class="git-step" data-state="${i < d.step ? 'passed' : i === d.step ? 'active' : 'todo'}"${i === d.step ? ' aria-current="step"' : ''}><button type="button" class="git-step-link" data-action="cloudflare-goto" data-id="${i}" ${d.busy ? 'disabled' : ''}><span class="git-step-mark" aria-hidden="true">${i < d.step ? '✓' : i + 1}</span><span>${esc(title)}</span></button></li>`).join('');
+        let body = '';
+        if (d.step === 0) {
+          body = `<p>The real token stays in the gateway. Workers read through Piso tools and never receive it; a zone, DNS write or R2 bucket is proposed and a human approves it.</p>
+            <label class="field full">Connection name<input data-cloudflare-field="name" value="${esc(d.name)}" autocomplete="off"></label>
+            <label class="field full">${d.id ? 'Replacement API token (leave blank to keep)' : 'API token'}<input data-cloudflare-field="apiToken" type="password" value="${esc(d.apiToken)}" autocomplete="new-password"></label>
+            <label class="field full">Account id<input data-cloudflare-field="accountId" value="${esc(d.accountId)}" placeholder="32 hexadecimal characters" autocomplete="off"><small>Every API path is built from this account, so no tool can name a different one.</small></label>
+            <label class="field full">Permitted operations<span class="git-hints">${cloudflareOperations.map(([key, label]) => `<label><input type="checkbox" data-cloudflare-allow="${esc(key)}" ${d.allow[key] ? 'checked' : ''} ${key === 'read' ? 'disabled checked' : ''}> ${esc(label)}</label>`).join('')}</span><small>A mutation the connection does not grant cannot even be proposed.</small></label>
+            <label class="field full">Worker scope<input data-cloudflare-field="workers" value="${esc(d.workers)}" autocomplete="off"><small>Comma-separated worker slugs. Leave empty for every worker. The token is gateway-only.</small></label>`;
+        }
+        if (d.step === 1) {
+          body = `<p>The token is only sent once you confirm the destination below. Checking it verifies the token, which contacts Cloudflare but changes nothing.</p>
+            <label class="field full"><span><input type="checkbox" data-cloudflare-field="confirmHost" ${d.confirmHost ? 'checked' : ''}> I allow this credential to be sent to <strong id="cloudflare-destination">api.cloudflare.com</strong>.</span></label>
+            <div class="actions">${button(d.check?.loading ? 'Checking…' : 'Check token', 'cloudflare-check', '', '', '', !!d.check?.loading)}</div>
+            ${cloudflareCheckPanel(d)}`;
+        }
+        if (d.step === 2) {
+          body = `<p>One R2 API token per connection, stored write-only. The <code>cloudflare/r2_credentials</code> plan step reads it and writes the S3 keys into Coolify; the value never renders here and never enters a plan record. Cloudflare cannot mint an R2 token through its API, so it is created once in the Cloudflare dashboard.</p>
+            <label class="field full">${d.r2TokenSet ? 'Replacement R2 token (leave blank to keep)' : 'R2 token (optional)'}<input data-cloudflare-field="r2Token" type="password" value="${esc(d.r2Token)}" placeholder="${d.r2TokenSet ? 'set' : 'accessKeyId:secretAccessKey'}" autocomplete="new-password"><small>Both parts together, as <code>accessKeyId:secretAccessKey</code>. ${d.r2TokenSet ? 'A token is already set.' : 'Leave blank to leave it unset.'}</small></label>`;
+        }
+        if (d.step === 3) {
+          body = `<p class="notice">Operator-provided guidance; not verified or enforced by Piso. Cloudflare authorizes every operation. Unknown means no guidance was provided.</p>
+            <div class="git-hints">${cloudflareHints.map(([key, label]) => `<label>${esc(label)}<select data-cloudflare-hint="${esc(key)}">${[['unknown', 'Unknown'], ['allowed', 'Allowed'], ['denied', 'Not allowed']].map(([value, text]) => `<option value="${value}" ${(d.hints[key] || 'unknown') === value ? 'selected' : ''}>${text}</option>`).join('')}</select></label>`).join('')}</div>`;
+        }
+        return `<div class="git-flow" id="cloudflare-wizard"><nav class="git-spine" aria-label="Cloudflare connection setup steps"><ol>${spine}</ol></nav><section class="git-card" data-state="${d.error ? 'blocked' : 'active'}" aria-labelledby="cloudflare-step-title" aria-busy="${d.busy}"><p class="git-panel-count">Step ${d.step + 1} of ${cloudflareStepTitles.length}</p><h3 id="cloudflare-step-title" tabindex="-1">${esc(cloudflareStepTitles[d.step])}</h3><fieldset ${d.busy ? 'disabled' : ''}>${body}</fieldset>${d.error ? `<p class="notice error" role="alert">${esc(d.error)}</p>` : ''}<div class="actions">${button('Cancel', 'cloudflare-cancel')}${d.step ? button('Back', 'cloudflare-goto', String(d.step - 1)) : ''}${d.step < cloudflareStepTitles.length - 1 ? button('Next', 'cloudflare-goto', String(d.step + 1), 'primary') : button(d.busy ? 'Saving…' : 'Save connection', 'cloudflare-save', '', 'primary')}</div></section></div>`;
+      }
+      function cloudflareGo(step) {
+        cloudflareCapture();
+        if (!cloudflareDraft || cloudflareDraft.busy) return;
+        const target = Math.max(0, Math.min(cloudflareStepTitles.length - 1, Number(step)));
+        if (target > cloudflareDraft.step) {
+          cloudflareDraft.error = cloudflareValidateStep(cloudflareDraft.step);
+          if (cloudflareDraft.error) { cloudflareRedraw(); return; }
+        }
+        cloudflareDraft.step = target; cloudflareDraft.error = '';
+        cloudflareRedraw(); $('#cloudflare-step-title')?.focus();
+      }
+      async function cloudflareSave() {
+        cloudflareCapture();
+        if (!cloudflareDraft || cloudflareDraft.busy) return;
+        const d = cloudflareDraft;
+        d.error = [0, 1].map(cloudflareValidateStep).find(Boolean) || '';
+        if (d.error) { cloudflareRedraw(); return; }
+        d.busy = true; cloudflareRedraw();
+        try {
+          const config = {accountId: d.accountId.trim(), allow: cloudflareAllowList(d), hints: d.hints};
+          await api('cloudflare' + (d.id ? '/' + enc(d.id) : ''), d.id ? 'PUT' : 'POST', {
+            name: d.name.trim(), apiToken: d.apiToken, r2Token: d.r2Token,
+            workers: d.workers.split(',').map(x => x.trim()).filter(Boolean), confirmHost: d.confirmHost,
+            config,
+          });
+          if (d.id) cloudflareProbes.delete(d.id);
+          cloudflareDraft = null;
+          $('#cloudflare-wizard')?.remove();
+          await changed(['cloudflare', 'secrets', 'rules']);
+          notify('Cloudflare connection saved. No permissions were verified.');
+        } catch (error) { d.busy = false; d.error = error.message; cloudflareRedraw(); }
+      }
+      async function cloudflareProbe(id) {
+        cloudflareProbes.set(id, {loading: true}); renderContent();
+        try { cloudflareProbes.set(id, await api('cloudflare/' + enc(id) + '/verify', 'POST', {}, 35000)); }
+        catch (error) { cloudflareProbes.set(id, {error: error.message}); }
+        renderContent();
+      }
+      function cloudflareRemove(id) {
+        confirmAction('Remove Cloudflare connection?', 'This removes the saved token from Piso. It does not change anything at Cloudflare.', 'Remove', async () => {
+          await api('cloudflare/' + enc(id), 'DELETE');
+          cloudflareProbes.delete(id);
+          await changed(['cloudflare', 'secrets', 'rules']);
+        });
+      }
+      function cloudflareShowCapabilities(id) {
+        const c = list('cloudflare').find(x => x.id === id);
+        if (!c) return;
+        const hints = cloudflareHints.map(([key, label]) => {
+          const value = c.config?.hints?.[key];
+          return `<div><dt>${esc(label)}</dt><dd>${esc(value === 'allowed' ? 'Allowed' : value === 'denied' ? 'Not allowed' : 'Unknown')}</dd></div>`;
+        }).join('');
+        mountDialog('Capability hints', `<p class="git-capabilities-context">${esc(c.name)}<br><code>${esc(c.config?.accountId || '')} @ api.cloudflare.com</code></p><p>Operator-provided guidance; not verified or enforced by Piso. Cloudflare authorizes every operation.</p><dl class="git-capabilities-list">${hints}</dl><div class="actions dialog-actions">${button('Done', 'close')}</div>`);
+      }
+      function renderCloudflare(intro) {
+        if (cloudflareDraft && $('#cloudflare-wizard')) return;
+        const rows = list('cloudflare').filter(matches);
+        count(rows.length);
+        const connections = rows.map(c => {
+          const p = cloudflareProbes.get(c.id);
+          return `<section class="record git-record" aria-label="${esc(c.name)}">
+        <header class="git-record-head"><h3>${esc(c.name)}</h3>${badge('Gateway only')}${c.r2TokenSet ? badge('R2 token') : ''}</header>
+        <dl class="git-record-meta">
+          <div><dt>Account</dt><dd><code>${esc(c.config?.accountId || '')}</code></dd></div>
+          <div><dt>Operations</dt><dd>${(c.config?.allow || []).length ? (c.config.allow || []).map(a => `<span>${esc(a)}</span>`).join('') : 'Read only'}</dd></div>
+          <div><dt>R2 token</dt><dd>${c.r2TokenSet ? 'Set' : 'Not set'}</dd></div>
+          <div><dt>Worker scope</dt><dd class="git-record-workers">${c.workers?.length ? c.workers.map(w => `<span>${esc(w)}</span>`).join('') : 'All workers'}</dd></div>
+        </dl>
+        <div class="git-record-tools"><div class="actions">
+          ${button('Edit', 'cloudflare-edit', c.id)}
+          ${button(p?.loading ? 'Testing…' : 'Test connection', 'cloudflare-probe', c.id, '', '', p?.loading)}
+          <button type="button" class="quiet" data-action="cloudflare-capabilities" data-id="${esc(c.id)}" aria-haspopup="dialog">View capability hints</button>
+        </div>${button('Remove', 'cloudflare-remove', c.id, 'quiet danger git-remove')}</div>
+        ${p ? `<div class="git-probe-result" aria-live="polite" aria-busy="${!!p.loading}">
+          ${p.loading ? '<p role="status">Testing the connection…</p>' : ''}
+          ${p.error ? `<p class="git-probe-error" role="alert">${esc(p.error)}</p>` : ''}
+          ${p.state === 'ok' ? '<p>The token is live. What the token can do is not otherwise verified.</p>' : ''}
+        </div>` : ''}
+      </section>`;
+        }).join('');
+        replaceContent(intro + (cloudflareDraft ? cloudflareWizard() : connections || empty('Add a Cloudflare connection', 'Supply an API token and the account id. Add an R2 token to inject S3 credentials into Coolify without rendering them.')));
+        if (cloudflareDraft) cloudflareBindInputs();
+      }
+      function cloudflareRedraw() {
+        $('#cloudflare-wizard')?.remove(); renderContent();
+      }
+      function cloudflareBindInputs() {
+        const wizard = $('#cloudflare-wizard');
+        wizard?.addEventListener('input', e => {
+          cloudflareCapture();
+          if (e.target.dataset.cloudflareField === 'confirmHost') {
+            cloudflareDraft.check = null;
+            wizard.querySelector('.git-probe-result')?.remove();
+          }
+        });
+        wizard?.addEventListener('keydown', e => {
+          if (!e.target.closest('.git-spine') || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+          e.preventDefault(); cloudflareGo(cloudflareDraft.step + (e.key === 'ArrowRight' ? 1 : -1));
+        });
+      }
       const intros = {
         secrets: [
           "Secret vault",
@@ -7497,6 +7804,7 @@ function gitBindInputs() {
         git: ["Git", "Supplied tokens for GitHub and Gitea. Permissions are enforced by the Git server.", "Add Git token", "git-add"],
         coolify: ["Coolify", "Coolify API connections. The token stays in the gateway; workers read through Piso tools.", "Add Coolify connection", "coolify-add"],
         namecheap: ["Namecheap", "Namecheap API connections. The key stays in the gateway; workers read through Piso tools and a DNS write is approved by a human.", "Add Namecheap connection", "namecheap-add"],
+        cloudflare: ["Cloudflare", "Cloudflare API connections. The token stays in the gateway; workers read through Piso tools and a mutation is approved by a human. The R2 token is injected into Coolify without rendering.", "Add Cloudflare connection", "cloudflare-add"],
         observability: ["Observability", "Read-only connections to metrics, logs, errors, dashboards and deployments. Credentials stay in the gateway and no worker value is rendered.", "Add observability connection", "observability-add"],
         aiBoost: ["AI Boost", "Review drafts for your connected library. Workers can submit drafts; only you can approve or reject."],
         whitenoise: ["White Noise", "Your White Noise accounts and supervisor connection. Telegram stays connected separately."],
@@ -7840,6 +8148,7 @@ function gitBindInputs() {
         if (sub === "security") return renderSecurity(intro);
         if (sub === "git") return renderGit(intro);
         if (sub === "namecheap") return renderNamecheap(intro);
+        if (sub === "cloudflare") return renderCloudflare(intro);
         if (sub === "coolify") return renderCoolify(intro);
         if (sub === "observability") return renderObservability(intro);
         if (sub === "aiBoost") return renderBoostReview(intro);
@@ -10051,7 +10360,7 @@ function gitBindInputs() {
         if (name === "tabs-toggle") return toggleTabs();
         if (["repo-approve", "repo-reject", "repo-retry"].includes(name)) return repoDecision(name.slice(5), id, source);
         if (["deploy-approve", "deploy-reject", "deploy-retry"].includes(name)) return deploymentDecision(name.slice(7), id, source);
-        if (["plan-create-project", "plan-approve", "plan-reject", "plan-deploy", "plan-refresh"].includes(name)) return deploymentPlanAction(name, id, source);
+        if (["plan-run-all", "plan-run-step", "plan-complete", "plan-reject"].includes(name)) return deploymentPlanAction(name, id, source);
         if (["dns-approve", "dns-reject", "dns-retry"].includes(name)) return dnsDecision(name.slice(4), id, source);
         if (name === "git-capabilities") return gitShowCapabilities(id);
         if (name === "coolify-capabilities") return coolifyShowCapabilities(id);
@@ -10073,6 +10382,14 @@ function gitBindInputs() {
         if (name === "namecheap-check") return namecheapCheckCredentials();
         if (name === "namecheap-probe") return namecheapProbe(id);
         if (name === "namecheap-remove") return namecheapRemove(id);
+        if (name === "cloudflare-capabilities") return cloudflareShowCapabilities(id);
+        if (name === "cloudflare-add" || name === "cloudflare-edit") { $('#cloudflare-wizard')?.remove(); return cloudflareStart(id); }
+        if (name === "cloudflare-goto") return cloudflareGo(id);
+        if (name === "cloudflare-cancel") { if (cloudflareDraft?.busy) return; cloudflareDraft = null; $('#cloudflare-wizard')?.remove(); return renderContent(); }
+        if (name === "cloudflare-save") return cloudflareSave();
+        if (name === "cloudflare-check") return cloudflareCheckCredentials();
+        if (name === "cloudflare-probe") return cloudflareProbe(id);
+        if (name === "cloudflare-remove") return cloudflareRemove(id);
         if (name === "observability-capabilities") return observabilityShowCapabilities(id);
         if (name === "observability-add" || name === "observability-edit") { $('#observability-wizard')?.remove(); return observabilityStart(id); }
         if (name === "observability-goto") return observabilityGo(id);
@@ -10564,7 +10881,9 @@ function gitBindInputs() {
               "mcpPending",
               "git",
               "coolify",
+              "cloudflare",
               "coolifyDeployments",
+              "plans",
               "coolifyDeploymentPlans",
               "repoCreations",
               "connections",
