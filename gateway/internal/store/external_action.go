@@ -32,21 +32,22 @@ const (
 	ProviderNamecheap  = "namecheap"
 	ProviderCloudflare = "cloudflare"
 
-	ActionCreateRepo = "create_repo"
-	ActionDeploy     = "deploy"
-	ActionRestart    = "restart"
-	ActionCancel     = "cancel"
-	ActionSetCommit  = "set_commit"
-	ActionSetEnv     = "set_env"
-	ActionDeleteEnv  = "delete_env"
-	ActionCreateApp  = "create_app"
-	ActionDeleteApp  = "delete_app"
-	ActionCreateProject    = "create_project"
-	ActionCreateComposeApp = "create_compose_app"
-	ActionSetEnvMany       = "set_env_many"
-	ActionCreateDB   = "create_db"
-	ActionDeleteDB   = "delete_db"
-	ActionSetHosts   = "dns_set_hosts"
+	ActionCreateRepo        = "create_repo"
+	ActionSetActionsSecrets = "set_actions_secrets"
+	ActionDeploy            = "deploy"
+	ActionRestart           = "restart"
+	ActionCancel            = "cancel"
+	ActionSetCommit         = "set_commit"
+	ActionSetEnv            = "set_env"
+	ActionDeleteEnv         = "delete_env"
+	ActionCreateApp         = "create_app"
+	ActionDeleteApp         = "delete_app"
+	ActionCreateProject     = "create_project"
+	ActionCreateComposeApp  = "create_compose_app"
+	ActionSetEnvMany        = "set_env_many"
+	ActionCreateDB          = "create_db"
+	ActionDeleteDB          = "delete_db"
+	ActionSetHosts          = "dns_set_hosts"
 
 	ActionZoneCreate     = "zone_create"
 	ActionDNSRecords     = "dns_records"
@@ -89,8 +90,8 @@ type ExternalActionRec struct {
 	StepInputs []PlanStepInput `json:"stepInputs,omitempty"`
 	// StepOutputs declare the values the step produces.
 	StepOutputs []PlanStepOutput `json:"stepOutputs,omitempty"`
-	CreatedAt      time.Time       `json:"createdAt"`
-	UpdatedAt      time.Time       `json:"updatedAt"`
+	CreatedAt   time.Time        `json:"createdAt"`
+	UpdatedAt   time.Time        `json:"updatedAt"`
 	// StartedAt is when execution began. Unlike UpdatedAt it does not move on
 	// each poll, so it is what the stuck-action timeout measures.
 	StartedAt time.Time `json:"startedAt,omitempty"`
@@ -125,6 +126,15 @@ type PlanStepOutput struct {
 // computes readiness on read and re-checks it before execute.
 type ReadinessProvider interface {
 	Ready(secret SecretRec, rec ExternalActionRec, prior map[string]json.RawMessage) (bool, string)
+}
+
+// RawTargetValidator is an optional interface. The store calls it with the
+// un-resolved proposal target, before any $step:/$input:/$secret: reference is
+// substituted. A provider uses it to refuse a payload that would persist a
+// plaintext secret in the plan record. Validate still runs on the resolved
+// target at readiness and execute time.
+type RawTargetValidator interface {
+	ValidateRawTarget(target json.RawMessage) error
 }
 
 // ExternalActionsForPlan returns a plan's steps in order.
@@ -262,6 +272,11 @@ func (s *Store) ProposeExternalAction(caller WorkerRec, kind, action, requestID,
 	}
 	if err := provider.Validate(target); err != nil {
 		return ExternalActionRec{}, false, err
+	}
+	if rv, ok := provider.(RawTargetValidator); ok {
+		if err := rv.ValidateRawTarget(target); err != nil {
+			return ExternalActionRec{}, false, err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

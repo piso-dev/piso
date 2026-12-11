@@ -51,7 +51,7 @@ func (h *Handler) registerPlan() {
 	})
 	h.Register(Tool{
 		Name:        "deployment_plan_step_add",
-		Description: "Add a step to a draft plan. provider and action name the connector mutation (for example git/create_repo, namecheap/register_domain, cloudflare/zone_create, cloudflare/dns_records, cloudflare/r2_bucket_create, cloudflare/r2_credentials, coolify/create_project, coolify/create_compose_app, coolify/set_env, coolify/set_env_many, coolify/deploy). target is the provider's own payload. targets and inputs may reference an earlier step's result with $step:<id>.<field>, a connection secret with $secret:<id>.<name>, or a human value with $input:<name>. Version-fenced.",
+		Description: "Add a step to a draft plan. provider and action name the connector mutation (for example git/create_repo, git/set_actions_secrets, namecheap/register_domain, cloudflare/zone_create, cloudflare/dns_records, cloudflare/r2_bucket_create, cloudflare/r2_credentials, coolify/create_project, coolify/create_compose_app, coolify/set_env, coolify/set_env_many, coolify/deploy). target is the provider's own payload. targets and inputs may reference an earlier step's result with $step:<id>.<field>, a connection secret with $secret:<id>.<name>, or a human value with $input:<name>. git/set_actions_secrets takes {repository, secrets:[{name,value}]}; every value must be a $input: or $secret: reference, and the Git connection must enable Actions-secret writes. Version-fenced.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

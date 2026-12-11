@@ -452,7 +452,7 @@ func (s *Store) resolvePlanAction(rec ExternalActionRec) ExternalActionRec {
 	if json.Unmarshal(rec.Target, &doc) != nil {
 		return rec
 	}
-	doc = s.substituteRefs(doc, steps, rec.PlanID)
+	doc = s.substituteRefs(doc, steps, rec.PlanID, rec.ID)
 	b, err := json.Marshal(doc)
 	if err != nil {
 		return rec
@@ -461,18 +461,18 @@ func (s *Store) resolvePlanAction(rec ExternalActionRec) ExternalActionRec {
 	return rec
 }
 
-func (s *Store) substituteRefs(v any, steps []ExternalActionRec, planID string) any {
+func (s *Store) substituteRefs(v any, steps []ExternalActionRec, planID, stepID string) any {
 	switch x := v.(type) {
 	case string:
-		return s.resolveRefString(x, steps, planID)
+		return s.resolveRefString(x, steps, planID, stepID)
 	case map[string]any:
 		for k := range x {
-			x[k] = s.substituteRefs(x[k], steps, planID)
+			x[k] = s.substituteRefs(x[k], steps, planID, stepID)
 		}
 		return x
 	case []any:
 		for i := range x {
-			x[i] = s.substituteRefs(x[i], steps, planID)
+			x[i] = s.substituteRefs(x[i], steps, planID, stepID)
 		}
 		return x
 	default:
@@ -480,9 +480,15 @@ func (s *Store) substituteRefs(v any, steps []ExternalActionRec, planID string) 
 	}
 }
 
-func (s *Store) resolveRefString(str string, steps []ExternalActionRec, planID string) string {
+func (s *Store) resolveRefString(str string, steps []ExternalActionRec, planID, stepID string) string {
 	if rest, ok := strings.CutPrefix(str, "$input:"); ok {
 		name := strings.TrimSpace(rest)
+		// The dashboard keys a supplied value by "<stepId>.<name>", which is
+		// unambiguous when two steps declare the same input name. Fall back to
+		// the bare name for a caller that keys by name alone.
+		if v, ok := s.planInput(planID, stepID+"."+name); ok {
+			return v
+		}
 		if v, ok := s.planInput(planID, name); ok {
 			return v
 		}

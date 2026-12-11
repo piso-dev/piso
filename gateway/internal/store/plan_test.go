@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"piso/gateway/internal/gitaccess"
 )
 
 // One smoke test for the generic plan: a step reference resolves from an
@@ -101,5 +103,60 @@ func TestPlanInputReferenceResolves(t *testing.T) {
 	}
 	if got["value"] != "postgres://example" {
 		t.Fatalf("input not resolved: %v", got["value"])
+	}
+}
+
+// The dashboard keys a supplied value by "<stepId>.<name>" so two steps may
+// declare the same input name. The bare-name lookup is a fallback.
+func TestPlanInputReferenceUsesStepQualifiedKey(t *testing.T) {
+	st := planStore(t)
+	st.SetPlanInputs("plan_x", map[string]string{"s1.DB": "postgres://qualified"})
+	rec := ExternalActionRec{ID: "s1", PlanID: "plan_x", Target: json.RawMessage(`{"value":"$input:DB"}`)}
+	var got map[string]any
+	if err := json.Unmarshal(st.resolvePlanAction(rec).Target, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["value"] != "postgres://qualified" {
+		t.Fatalf("qualified input not resolved: %v", got["value"])
+	}
+}
+
+func TestGitActionsSecretsValidateAndRaw(t *testing.T) {
+	p := gitActionsSecretsProvider{}
+	ref := json.RawMessage(`{"repository":"$step:s1.name","secrets":[{"name":"NPM_TOKEN","value":"$input:NPM_TOKEN"}]}`)
+	if err := p.Validate(ref); err != nil {
+		t.Fatalf("valid target refused: %v", err)
+	}
+	if err := p.ValidateRawTarget(ref); err != nil {
+		t.Fatalf("valid raw target refused: %v", err)
+	}
+	// Validate runs on the resolved target at execute time, so a literal is
+	// allowed there; the raw check is what refuses it at proposal time.
+	literal := json.RawMessage(`{"repository":"acme/app","secrets":[{"name":"NPM_TOKEN","value":"plaintext"}]}`)
+	if err := p.Validate(literal); err != nil {
+		t.Fatalf("resolved target refused: %v", err)
+	}
+	if err := p.ValidateRawTarget(literal); err == nil {
+		t.Fatal("a plaintext value was accepted at proposal time")
+	}
+	dup := json.RawMessage(`{"repository":"acme/app","secrets":[{"name":"K","value":"$input:K"},{"name":"K","value":"$input:K"}]}`)
+	if err := p.Validate(dup); err == nil {
+		t.Fatal("a duplicate secret name was accepted")
+	}
+	noRepo := json.RawMessage(`{"secrets":[{"name":"K","value":"$input:K"}]}`)
+	if err := p.Validate(noRepo); err == nil {
+		t.Fatal("a missing repository was accepted")
+	}
+}
+
+func TestGitActionsSecretsRequiresConnectionGrant(t *testing.T) {
+	p := gitActionsSecretsProvider{}
+	secret := SecretRec{Kind: gitaccess.Kind, Git: &gitaccess.Config{Provider: "gitea", BaseURL: "https://git.test"}}
+	if err := p.Revalidate(secret, ExternalActionRec{}, true); err == nil {
+		t.Fatal("the connection grant was not required")
+	}
+	secret.Git.AllowActionsSecrets = true
+	if err := p.Revalidate(secret, ExternalActionRec{}, true); err != nil {
+		t.Fatalf("a granted connection was refused: %v", err)
 	}
 }
