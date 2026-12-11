@@ -102,7 +102,7 @@ test('sectioned views render a vertical tab strip with popovers and a toggle', a
   assert.equal(page.querySelector(':scope > .subnav'), null, 'the strip lives inside .page-side, not loose in #page');
   const strip = w.document.querySelector('.section-tabs');
   const tabs = [...strip.querySelectorAll('[data-action="section"]')];
-  assert.equal(tabs.length, 11);
+  assert.equal(tabs.length, 12);
   for (const tab of tabs) {
     assert.ok(tab.dataset.tip, 'every tab carries a popover');
     assert.ok(tab.querySelector('.tab-icon'));

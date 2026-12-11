@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"piso/gateway/internal/cloudflare"
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/namecheap"
 	"piso/gateway/internal/observability"
@@ -24,6 +25,7 @@ func (s *Server) connectionViews() []connectionView {
 	return []connectionView{
 		s.gitConnection(),
 		s.namecheapConnection(),
+		s.cloudflareConnector(),
 		s.boostConnection(),
 		s.observabilityConnection(observability.ProviderGrafana),
 		s.observabilityConnection(observability.ProviderGlitchTip),
@@ -63,6 +65,21 @@ func (s *Server) gitConnection() connectionView {
 	if n > 0 {
 		out.Status = "ok"
 		out.Detail = strconv.Itoa(n) + " token connection" + plural(n)
+	}
+	return out
+}
+
+func (s *Server) cloudflareConnector() connectionView {
+	out := connectionView{ID: "cloudflare", Name: "Cloudflare", Status: "none", Detail: "Not connected"}
+	n := 0
+	for _, rec := range s.Store.Secrets() {
+		if rec.Kind == cloudflare.Kind && rec.Cloudflare != nil && !rec.Revoked {
+			n++
+		}
+	}
+	if n > 0 {
+		out.Status = "ok"
+		out.Detail = strconv.Itoa(n) + " API connection" + plural(n)
 	}
 	return out
 }

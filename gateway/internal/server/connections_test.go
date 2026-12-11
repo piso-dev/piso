@@ -22,7 +22,7 @@ func TestConnectionsListsServices(t *testing.T) {
 	}
 	// Compare ids in rail order rather than a count, so adding an adapter row
 	// does not make this test wrong about every other entry.
-	want := []string{"git", "namecheap", "ai-boost", "grafana", "glitchtip", "coolify", "hammerspace"}
+	want := []string{"git", "namecheap", "cloudflare", "ai-boost", "grafana", "glitchtip", "coolify", "hammerspace"}
 	if len(out.Connections) != len(want) {
 		t.Fatalf("got %d connections, want %d: %+v", len(out.Connections), len(want), out.Connections)
 	}
