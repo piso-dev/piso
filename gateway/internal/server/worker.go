@@ -50,6 +50,8 @@ func (s *Server) WorkerHandler() http.Handler {
 	mux.HandleFunc("POST /api/v1/worker/messages/ack", s.handleWorkerAckMessages)
 	mux.HandleFunc("POST /api/v1/worker/reply", s.handleWorkerReply)
 	mux.HandleFunc("POST /api/v1/worker/status", s.handleWorkerStatus)
+	mux.HandleFunc("GET /api/v1/worker/nudges", s.handleWorkerGetNudges)
+	mux.HandleFunc("POST /api/v1/worker/nudges/ack", s.handleWorkerAckNudges)
 	s.mountMCP(mux)
 	return mux
 }

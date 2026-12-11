@@ -77,6 +77,9 @@ class FakeGateway:
         self.statuses = []
         self.status_supported = True
         self._next_status = 100
+        self.nudges_pending = []
+        self.acked_nudges = []
+        self.nudge_polls = []
 
     def lease(self):
         self.leases += 1
@@ -87,6 +90,14 @@ class FakeGateway:
 
     def ack(self, ids):
         self.acked.extend(ids)
+
+    def nudges(self, wait, channels=()):
+        self.nudge_polls.append((wait, tuple(channels)))
+        pending, self.nudges_pending = self.nudges_pending, []
+        return {"nudges": pending}
+
+    def ack_nudges(self, ids):
+        self.acked_nudges.extend(ids)
 
     def reply(self, chat_id, text):
         self.replies.append((chat_id, text))
@@ -648,6 +659,9 @@ class GatewayClientTest(unittest.TestCase):
                 elif self.path == "/api/v1/worker/messages/ack":
                     state["acked"].extend(body.get("ids", []))
                     self._json(200, {"ok": True})
+                elif self.path == "/api/v1/worker/nudges/ack":
+                    state.setdefault("acked_nudges", []).extend(body.get("ids", []))
+                    self._json(200, {"ok": True})
                 elif self.path == "/api/v1/worker/reply":
                     state["replies"].append((body.get("chatId"), body.get("text")))
                     self._json(200, {"ok": True})
@@ -659,6 +673,10 @@ class GatewayClientTest(unittest.TestCase):
                     self._json(404, {"error": "not found"})
 
             def do_GET(self):
+                if self.path.startswith("/api/v1/worker/nudges"):
+                    state.setdefault("nudge_polls", []).append(self.path)
+                    self._json(200, {"nudges": state.get("nudges", [])})
+                    return
                 if state["not_supervisor"]:
                     self._json(409, {"error": "not the supervisor"})
                     return
@@ -745,6 +763,11 @@ class EndToEndTest(unittest.TestCase):
                     self._json(200, {"ok": True})
 
             def do_GET(self):
+                if self.path.startswith("/api/v1/worker/nudges"):
+                    # The nudge poll must never consume the chat mailbox.
+                    state.setdefault("nudge_polls", []).append(self.path)
+                    self._json(200, {"nudges": state.get("nudges", [])})
+                    return
                 if self.path.startswith("/api/v1/worker/whitenoise/messages"):
                     pending, state["messages"] = state["messages"], []
                     self._json(200, {"messages": pending})
@@ -801,6 +824,121 @@ class EndToEndTest(unittest.TestCase):
         self.assertTrue(self.state["statuses"][1][1].startswith("✅ done"))
         self.assertIn("<pre>hi</pre>", self.state["statuses"][1][1])
         self.assertEqual(self.state["modes"], ["HTML", "HTML"])
+
+
+class NudgeTest(unittest.TestCase):
+    """The session-addressed queue: a gateway event must continue the session
+    that produced it, not a chat and not a lease owner."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
+        self.addCleanup(self.temp.cleanup)
+        session.STATE_DIR = self.temp.name
+        session.STATE_FILE = os.path.join(self.temp.name, "supervisor.json")
+        session.STATE_PLAIN = os.path.join(self.temp.name, "supervisor.state")
+        self.spawned = []
+        self.spawned_sessions = []
+
+    def make(self):
+        gw = FakeGateway()
+
+        def spawn(chat_id, on_event, on_response):
+            self.spawned.append(chat_id)
+            return FakePi(on_event, on_response)
+
+        def spawn_session(session_id, on_event, on_response):
+            self.spawned_sessions.append(session_id)
+            return FakePi(on_event, on_response)
+
+        return gw, session.Supervisor(gw, spawn, spawn_session=spawn_session)
+
+    def test_a_live_chat_session_is_reused_and_steered(self):
+        _gw, sup = self.make()
+        sup.feed({"chatId": 9, "text": "proposing the plan"})
+        self.assertEqual(self.spawned, [9])
+        sup.sessions[9].rpc.sent.clear()
+        sup.deliver_nudge({"id": "n1", "session": "tg-9", "kind": "prompt", "text": "plan complete"})
+        # No second process on the same transcript, and the running turn is
+        # steered rather than restarted.
+        self.assertEqual(self.spawned, [9])
+        self.assertEqual(self.spawned_sessions, [])
+        self.assertEqual(sup.sessions[9].rpc.sent[-1]["type"], "steer")
+        self.assertEqual(sup.sessions[9].rpc.sent[-1]["message"], "plan complete")
+
+    def test_an_unknown_session_is_spawned_by_its_id(self):
+        _gw, sup = self.make()
+        sup.deliver_nudge({"id": "n1", "session": "ctl-planner", "text": "plan complete"})
+        self.assertEqual(self.spawned_sessions, ["ctl-planner"])
+        sess = sup.sessions[("session", "ctl-planner")]
+        self.assertIsNone(sess.chat_id)
+        self.assertEqual(sess.session, "ctl-planner")
+        self.assertEqual(sess.rpc.sent[-1]["type"], "prompt")
+        self.assertEqual(sess.rpc.sent[-1]["message"], "plan complete")
+
+    def test_a_nudge_session_never_tries_to_reply(self):
+        gw, sup = self.make()
+        sup.deliver_nudge({"id": "n1", "session": "ctl-op", "text": "go"})
+        sess = sup.sessions[("session", "ctl-op")]
+        sup.on_message_end(sess, {"role": "assistant", "stopReason": "stop", "content": "done"})
+        sup.on_event(sess, {"type": "agent_settled"})
+        self.assertEqual(gw.replies, [])
+        self.assertEqual(gw.statuses, [])
+
+    def test_the_ack_follows_pis_answer_not_the_write(self):
+        gw, sup = self.make()
+        sup.deliver_nudge({"id": "n1", "session": "ctl-op", "text": "go"})
+        sess = sup.sessions[("session", "ctl-op")]
+        self.assertEqual(gw.acked_nudges, [], "a write is not an acknowledgement")
+        sess.rpc.respond(sess.rpc.sent[-1]["id"], "prompt")
+        self.assertEqual(gw.acked_nudges, ["n1"])
+
+    def test_a_failed_write_is_left_unacked_for_redelivery(self):
+        gw, sup = self.make()
+        sup.deliver_nudge({"id": "n1", "session": "ctl-op", "text": "go"})
+        sess = sup.sessions[("session", "ctl-op")]
+
+        def dead(_cmd, _handler=None):
+            raise BrokenPipeError("pi rpc process has exited")
+
+        sess.rpc.send = dead
+        self.assertFalse(sup.deliver_nudge({"id": "n2", "session": "ctl-op", "text": "again"}))
+        # Neither n1 (still awaiting pi's answer) nor the failed n2 is acked.
+        self.assertEqual(gw.acked_nudges, [])
+
+    def test_abort_and_new_are_sent_and_acked(self):
+        gw, sup = self.make()
+        sup.deliver_nudge({"id": "n1", "session": "ctl-op", "text": "go"})
+        sess = sup.sessions[("session", "ctl-op")]
+        sess.busy = True
+        sup.deliver_nudge({"id": "n2", "session": "ctl-op", "kind": "abort"})
+        self.assertEqual(sess.rpc.sent[-1]["type"], "abort")
+        sup.deliver_nudge({"id": "n3", "session": "ctl-op", "kind": "new"})
+        self.assertEqual(sess.rpc.sent[-1]["type"], "new_session")
+        self.assertEqual(gw.acked_nudges, ["n2", "n3"])
+
+    def test_poll_names_the_channels_this_process_owns(self):
+        gw, sup = self.make()
+        sup.drain_nudges()
+        self.assertEqual(gw.nudge_polls, [(sup.wait, session.NUDGE_CHANNELS)])
+
+    def test_pi_argv_names_a_nudge_session_and_picks_its_prompt(self):
+        argv = session.pi_argv(session="ctl-op")
+        self.assertEqual(argv[argv.index("--session-id") + 1], "ctl-op")
+        self.assertIn("telegram-prompt.md", " ".join(argv))
+        known = session.pi_argv(9)
+        self.assertEqual(known[known.index("--session-id") + 1], "tg-9")
+        wn = session.pi_argv(session="wn-0123abcd")
+        self.assertIn("whitenoise-prompt.md", " ".join(wn))
+
+    def test_a_whitenoise_chat_session_is_matched_by_its_nudge_id(self):
+        _gw, sup = self.make()
+        chat = ("whitenoise", "connection", "conversation")
+        sup.feed({"channel": "whitenoise", "connectionId": chat[1], "conversationId": chat[2],
+                  "senderId": "person", "text": "hello"})
+        sid = session.session_id(chat)
+        sup.deliver_nudge({"id": "n1", "session": sid, "text": "plan complete"})
+        self.assertEqual(self.spawned_sessions, [])
+        self.assertEqual(sup.sessions[chat].rpc.sent[-1]["message"], "plan complete")
 
 
 if __name__ == "__main__":

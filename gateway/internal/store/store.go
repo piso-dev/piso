@@ -76,6 +76,10 @@ type State struct {
 	// is the durable queue between the poller and a worker that may be absent or
 	// busy; only an ack removes a message.
 	Mailbox []MailMessage `json:"mailbox,omitempty"`
+	// Nudges holds messages addressed to a pi session rather than a chat, so a
+	// gateway event can wake the agent that produced it. Same handshake as the
+	// mailbox: hand-out, ack, visibility timeout.
+	Nudges []Nudge `json:"nudges,omitempty"`
 	// PiProvider is the legacy single shared pi models.json pointer. It is
 	// migrated into PiProviders on load and never written again.
 	PiProvider *PiProviderRec `json:"piProvider,omitempty"`
@@ -422,6 +426,10 @@ type Store struct {
 	// onMailbox wakes a worker's long-poll when a Telegram message is enqueued.
 	onMailbox chan struct{}
 
+	// onNudge wakes the session-addressed long-poll. It is separate from
+	// onMailbox so the two queues never wake each other's readers.
+	onNudge chan struct{}
+
 	// onTelegram wakes the Telegram poller when the coordinator says the front
 	// door moved (a claim, a revocation), so the holder refetches the allow-list
 	// now instead of at its next renewal.
@@ -493,6 +501,7 @@ func New(path, logPath, patternsPath, activitiesPath string, maxLog int) (*Store
 	s := &Store{
 		path: path, logPath: logPath, patternsPath: patternsPath, maxLog: maxLog,
 		onMailbox:   make(chan struct{}, 8),
+		onNudge:     make(chan struct{}, 8),
 		onTelegram:  make(chan struct{}, 8),
 		unreachable: map[string][]UnreachablePort{},
 	}
