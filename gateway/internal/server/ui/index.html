@@ -7655,7 +7655,7 @@ function gitBindInputs() {
         d.check = {loading: true};
         cloudflareRedraw();
         try {
-          const status = await api('cloudflare/probe', 'POST', {apiToken: d.apiToken, confirmHost: d.confirmHost}, 35000);
+          const status = await api('cloudflare/probe', 'POST', {apiToken: d.apiToken, accountId: d.accountId.trim(), confirmHost: d.confirmHost}, 35000);
           d.check = {...status, loading: false};
         } catch (error) {
           d.check = {error: error.message};

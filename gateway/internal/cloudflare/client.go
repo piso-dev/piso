@@ -264,8 +264,8 @@ type envelope struct {
 	} `json:"result_info"`
 }
 
-// VerifyToken checks that the token is live and reports its status. It is the
-// read-only probe the dashboard uses before saving a connection.
+// VerifyToken checks that a saved connection's token is live and reports its
+// status. It is the read-only probe the dashboard uses on a saved connection.
 func VerifyToken(ctx context.Context, client *http.Client, cfg Config, token string) (TokenStatus, error) {
 	norm, err := cfg.Normalize()
 	if err != nil {
@@ -274,25 +274,56 @@ func VerifyToken(ctx context.Context, client *http.Client, cfg Config, token str
 	return verifyToken(ctx, client, norm, token)
 }
 
-// ProbeToken checks a token the operator has not saved yet. The token's own
-// verify call is the whole check: Cloudflare's API host is fixed, so there is
-// no origin to confirm and no account id to pin. The reply says what the token
-// can see, which is what the operator needs before saving it.
-func ProbeToken(ctx context.Context, client *http.Client, token string) (TokenStatus, error) {
-	return verifyToken(ctx, client, Config{}, token)
+// ProbeToken checks a token the operator has not saved yet. A Cloudflare
+// connection always pins one account, so the token is verified against that
+// account. The reply says what the token can see, which is what the operator
+// needs before saving it.
+func ProbeToken(ctx context.Context, client *http.Client, accountID, token string) (TokenStatus, error) {
+	cfg, err := Config{AccountID: accountID}.Normalize()
+	if err != nil {
+		return TokenStatus{}, err
+	}
+	return verifyToken(ctx, client, cfg, token)
 }
 
+// verifyToken checks a token at the account endpoint, then falls back to the
+// user endpoint. An account-owned token is not valid at the user endpoint and a
+// user-owned token is not valid at the account endpoint, so both token types
+// verify without the caller having to know which one it holds. The account
+// endpoint is tried first because a connection is bound to one account.
 func verifyToken(ctx context.Context, client *http.Client, cfg Config, token string) (TokenStatus, error) {
-	env, err := call(ctx, client, cfg, token, http.MethodGet, "/user/tokens/verify", nil, nil)
+	accountPath := "/accounts/" + cfg.AccountID + "/tokens/verify"
+	out, err := verifyTokenAt(ctx, client, cfg, token, accountPath)
+	if err == nil {
+		return out, nil
+	}
+	// Fall back only on a definite Cloudflare answer. A transport failure would
+	// fail the user endpoint the same way, and the account error is the useful
+	// one to report.
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return TokenStatus{}, err
+	}
+	if userOut, userErr := verifyTokenAt(ctx, client, cfg, token, "/user/tokens/verify"); userErr == nil {
+		return userOut, nil
+	}
+	return TokenStatus{}, err
+}
+
+// verifyTokenAt performs the verify call for one endpoint and checks that the
+// token is active. The path is carried into the error so a failure names the
+// endpoint Cloudflare rejected.
+func verifyTokenAt(ctx context.Context, client *http.Client, cfg Config, token, path string) (TokenStatus, error) {
+	env, err := call(ctx, client, cfg, token, http.MethodGet, path, nil, nil)
 	if err != nil {
 		return TokenStatus{}, err
 	}
 	var out TokenStatus
 	if err := json.Unmarshal(env.Result, &out); err != nil {
-		return TokenStatus{}, &APIError{Method: http.MethodGet, Path: "/user/tokens/verify", Message: "response was not the expected JSON"}
+		return TokenStatus{}, &APIError{Method: http.MethodGet, Path: path, Message: "response was not the expected JSON"}
 	}
 	if !strings.EqualFold(out.Status, "active") {
-		return out, &APIError{Method: http.MethodGet, Path: "/user/tokens/verify", Message: "token status is " + out.Status}
+		return out, &APIError{Method: http.MethodGet, Path: path, Message: "token status is " + out.Status}
 	}
 	return out, nil
 }

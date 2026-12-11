@@ -59,7 +59,7 @@ func (s *Server) registerCloudflare(mux *http.ServeMux) {
 			writeJSON(w, 502, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, status)
+		writeJSON(w, 200, map[string]any{"host": cfg.AllowedHost(), "state": "ok", "message": "the token is live", "status": status})
 	})
 	mux.HandleFunc("POST /api/v1/cloudflare/{id}/zones", func(w http.ResponseWriter, r *http.Request) {
 		rec, cfg, ok := s.cloudflareConnectionByID(r.PathValue("id"))
@@ -94,10 +94,12 @@ func (s *Server) registerCloudflare(mux *http.ServeMux) {
 	// The probe checks a credential the operator has not saved yet. Cloudflare's
 	// API host is fixed, so there is no unauthenticated health read worth doing:
 	// the check is the token's own verify call, and it is only sent once the
-	// destination is confirmed.
+	// destination is confirmed. The account id is required because an
+	// account-owned token only verifies under its account.
 	mux.HandleFunc("POST /api/v1/cloudflare/probe", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			APIToken    string `json:"apiToken"`
+			AccountID   string `json:"accountId"`
 			ConfirmHost bool   `json:"confirmHost"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
@@ -108,13 +110,17 @@ func (s *Server) registerCloudflare(mux *http.ServeMux) {
 			writeJSON(w, 400, map[string]string{"error": "API token required"})
 			return
 		}
+		if strings.TrimSpace(in.AccountID) == "" {
+			writeJSON(w, 400, map[string]string{"error": "account id required"})
+			return
+		}
 		if !in.ConfirmHost {
 			writeJSON(w, 400, map[string]string{"error": "confirm the credential destination before sending the token"})
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), cloudflare.Timeout)
 		defer cancel()
-		status, err := cloudflare.ProbeToken(ctx, s.httpClient(), in.APIToken)
+		status, err := cloudflare.ProbeToken(ctx, s.httpClient(), in.AccountID, in.APIToken)
 		if err != nil {
 			writeJSON(w, 502, map[string]string{"error": err.Error()})
 			return
