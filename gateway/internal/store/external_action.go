@@ -53,6 +53,7 @@ const (
 	ActionCreateDB            = "create_db"
 	ActionDeleteDB            = "delete_db"
 	ActionSetHosts            = "dns_set_hosts"
+	ActionSetNameservers      = "set_nameservers"
 
 	ActionZoneCreate     = "zone_create"
 	ActionDNSRecords     = "dns_records"

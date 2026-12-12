@@ -7300,6 +7300,7 @@ function gitBindInputs() {
       const namecheapOperations = [
         ['read', 'Read domains and DNS records', true],
         ['dnsWrite', 'Propose replacing a domain\u2019s DNS records', false],
+        ['nsWrite', 'Change a domain\u2019s nameservers', false],
         ['register', 'Buy a new domain', false],
       ];
       // These are operator notes, not enforcement: the checkboxes above are the
@@ -7318,7 +7319,7 @@ function gitBindInputs() {
           apiKey: '', apiUser: config.apiUser || '', clientIP: config.clientIP || '',
           sandbox: !!config.sandbox, userName: config.userName || '',
           workers: (connection?.workers || []).join(', '),
-          allow: {read: true, dnsWrite: allow.includes('dnsWrite'), register: allow.includes('register')},
+          allow: {read: true, dnsWrite: allow.includes('dnsWrite'), nsWrite: allow.includes('nsWrite'), register: allow.includes('register')},
           registrant: {name: r.name || '', organization: r.organization || '', address1: r.address1 || '', address2: r.address2 || '', city: r.city || '', state: r.state || '', postalCode: r.postalCode || '', country: r.country || '', phone: r.phone || '', email: r.email || ''},
           maxPriceUsd: config.maxPriceUsd ?? '',
           hints: {...(config.hints || {})}, confirmHost: false,

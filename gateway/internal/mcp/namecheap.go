@@ -116,6 +116,51 @@ func (h *Handler) registerNamecheap() {
 		},
 		Call: h.toolNamecheapDomainStatus,
 	})
+	h.Register(Tool{
+		Name:        "namecheap_nameservers_get",
+		Description: "Read a domain's current delegation: the nameservers the registry points at, whether Namecheap's own DNS is in use, and a revision identifying this exact list. Read-only.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"domain":       map[string]any{"type": "string", "description": "Registrable domain, for example example.com"},
+				"connectionId": map[string]any{"type": "string", "description": "Optional Namecheap connection id. Required only when more than one connection can reach the domain."},
+			},
+			"required":             []string{"domain"},
+			"additionalProperties": false,
+		},
+		Call: h.toolNamecheapNameserversGet,
+	})
+	h.Register(Tool{
+		Name:        "namecheap_nameservers_propose",
+		Description: "Propose a change to a domain's delegation, for a human to approve in the dashboard. mode custom sets the nameservers (2 to 12); mode default reverts to Namecheap's own DNS. The gateway reads the live nameservers and pins them, so a delegation that changes before approval is refused rather than overwritten. This does not write anything; use namecheap_nameservers_status to follow the decision.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"domain":       map[string]any{"type": "string", "description": "Registrable domain, for example example.com"},
+				"mode":         map[string]any{"type": "string", "enum": []string{"custom", "default"}, "description": "custom sets nameservers; default reverts to Namecheap DNS."},
+				"nameservers":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "The nameserver hostnames. Required for mode custom."},
+				"rationale":    map[string]any{"type": "string", "description": "Why the change is wanted, in one or two plain sentences"},
+				"requestId":    map[string]any{"type": "string", "description": "Idempotency key. Repeating it with the same payload returns the same proposal."},
+				"connectionId": map[string]any{"type": "string", "description": "Optional Namecheap connection id. Required only when more than one connection can reach the domain."},
+			},
+			"required":             []string{"domain", "mode", "rationale", "requestId"},
+			"additionalProperties": false,
+		},
+		Write: true, Call: h.toolNamecheapNameserversPropose,
+	})
+	h.Register(Tool{
+		Name:        "namecheap_nameservers_status",
+		Description: "Read the state of nameserver changes this worker proposed: pending, applied, failed, rejected, or unknown, with the read-back delegation and any error. Pass id or requestId for one, or neither to list the worker's own proposals, newest first. Read-only.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":        map[string]any{"type": "string", "description": "Proposal id returned by namecheap_nameservers_propose"},
+				"requestId": map[string]any{"type": "string", "description": "The requestId the proposal was made with"},
+			},
+			"additionalProperties": false,
+		},
+		Call: h.toolNamecheapNameserversStatus,
+	})
 }
 
 // opSchema is one delta operation. The gateway turns a list of these into the
@@ -630,4 +675,147 @@ func tldOfDomain(domain string) string {
 		return tld
 	}
 	return domain
+}
+
+// NamecheapNameserverProposal is the worker's view of a delegation change.
+type NamecheapNameserverProposal struct {
+	ID           string                   `json:"id"`
+	Status       string                   `json:"status"`
+	ConnectionID string                   `json:"connectionId"`
+	Domain       string                   `json:"domain"`
+	Mode         string                   `json:"mode"`
+	Nameservers  []string                 `json:"nameservers,omitempty"`
+	BaseRevision string                   `json:"baseRevision"`
+	Rationale    string                   `json:"rationale"`
+	Revision     int                      `json:"revision"`
+	Retryable    bool                     `json:"retryable,omitempty"`
+	Error        string                   `json:"error,omitempty"`
+	Result       *namecheap.NameserverSet `json:"result,omitempty"`
+	CreatedAt    time.Time                `json:"createdAt"`
+	UpdatedAt    time.Time                `json:"updatedAt"`
+}
+
+func namecheapNameserverView(r store.NameserverChangeRec) NamecheapNameserverProposal {
+	nameservers := r.Nameservers
+	if nameservers == nil {
+		nameservers = []string{}
+	}
+	return NamecheapNameserverProposal{
+		ID: r.ID, Status: r.Status, ConnectionID: r.ConnectionID, Domain: r.Domain,
+		Mode: r.Mode, Nameservers: nameservers, BaseRevision: r.BaseRevision,
+		Rationale: r.Rationale, Revision: r.Revision, Retryable: r.Retryable,
+		Error: r.Error, Result: r.Result, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+	}
+}
+
+func (h *Handler) toolNamecheapNameserversGet(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	in, rpcErr := h.namecheapReadArgs(args)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if caller.InternetDisabled {
+		return nil, &rpcError{Code: codeServer, Message: "internet access is disabled for this worker"}
+	}
+	if h.Store == nil {
+		return nil, &rpcError{Code: codeInternal, Message: "Namecheap access unavailable"}
+	}
+	rec, rpcErr := h.namecheapConnectionFor(caller, in.connectionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	cfg, err := rec.Namecheap.Normalize()
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), namecheap.Timeout)
+	defer cancel()
+	set, err := namecheap.GetNameservers(ctx, h.NamecheapHTTPClient, cfg, rec.Value, in.domain)
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	return set, nil
+}
+
+func (h *Handler) toolNamecheapNameserversPropose(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		Domain       string   `json:"domain"`
+		Mode         string   `json:"mode"`
+		Nameservers  []string `json:"nameservers"`
+		Rationale    string   `json:"rationale"`
+		RequestID    string   `json:"requestId"`
+		ConnectionID string   `json:"connectionId"`
+	}
+	if err := namecheapArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(in.Domain) == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "domain is required"}
+	}
+	mode := strings.ToLower(strings.TrimSpace(in.Mode))
+	if mode != "custom" && mode != "default" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "mode must be custom or default"}
+	}
+	if mode == "custom" && len(in.Nameservers) == 0 {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "mode custom requires at least one nameserver"}
+	}
+	if caller.InternetDisabled {
+		return nil, &rpcError{Code: codeServer, Message: "internet access is disabled for this worker"}
+	}
+	if h.Store == nil {
+		return nil, &rpcError{Code: codeInternal, Message: "Namecheap access unavailable"}
+	}
+	rec, rpcErr := h.namecheapConnectionFor(caller, in.ConnectionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	cfg, err := rec.Namecheap.Normalize()
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	if !cfg.Permits(namecheap.OpNSWrite) {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "the Namecheap connection does not permit nameserver changes"}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), namecheap.Timeout)
+	defer cancel()
+	// Read the live delegation and pin it, so the approval is of the list that
+	// exists now and a later change is refused.
+	live, err := namecheap.GetNameservers(ctx, h.NamecheapHTTPClient, cfg, rec.Value, in.Domain)
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	proposal, _, err := h.Store.ProposeNameserverChange(caller, in.RequestID, rec.ID, in.Domain, mode, live.Revision, in.Nameservers, in.Rationale)
+	if err != nil {
+		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
+	}
+	return namecheapNameserverView(proposal), nil
+}
+
+func (h *Handler) toolNamecheapNameserversStatus(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		ID        string `json:"id"`
+		RequestID string `json:"requestId"`
+	}
+	if len(bytes.TrimSpace(args)) > 0 && !bytes.Equal(bytes.TrimSpace(args), []byte("null")) {
+		if err := namecheapArgs(args, &in); err != nil {
+			return nil, err
+		}
+	}
+	if h.Store == nil {
+		return nil, &rpcError{Code: codeInternal, Message: "Namecheap access unavailable"}
+	}
+	out := []NamecheapNameserverProposal{}
+	for _, r := range h.Store.NameserverChanges() {
+		if r.Worker != caller.Name && r.Slug != caller.Slug {
+			continue
+		}
+		if in.ID != "" && r.ID != in.ID || in.RequestID != "" && r.RequestID != in.RequestID {
+			continue
+		}
+		out = append(out, namecheapNameserverView(r))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	if (in.ID != "" || in.RequestID != "") && len(out) == 0 {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "no nameserver change with that id belongs to this worker"}
+	}
+	return map[string]any{"changes": out}, nil
 }

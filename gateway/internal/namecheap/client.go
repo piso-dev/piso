@@ -213,13 +213,36 @@ type xmlResponse struct {
 	RequestedCmd string     `xml:"RequestedCommand"`
 	// Go rejects a path combined with an attribute flag on one field, so each
 	// result element gets its own struct and its attributes are read there.
-	Hosts    xmlHostsResult    `xml:"CommandResponse>DomainDNSGetHostsResult"`
-	SetHosts xmlSetHostsResult `xml:"CommandResponse>DomainDNSSetHostsResult"`
-	Domains  []xmlDomain       `xml:"CommandResponse>DomainGetListResult>Domain"`
-	Balances xmlBalancesResult `xml:"CommandResponse>UserGetBalancesResult"`
-	Checks   []xmlCheckResult  `xml:"CommandResponse>DomainCheckResult"`
-	Created  xmlCreateResult   `xml:"CommandResponse>DomainCreateResult"`
-	Pricing  xmlPricingResult  `xml:"CommandResponse>UserGetPricingResult"`
+	Hosts      xmlHostsResult      `xml:"CommandResponse>DomainDNSGetHostsResult"`
+	SetHosts   xmlSetHostsResult   `xml:"CommandResponse>DomainDNSSetHostsResult"`
+	GetList    xmlGetListResult    `xml:"CommandResponse>DomainDNSGetListResult"`
+	SetCustom  xmlSetCustomResult  `xml:"CommandResponse>DomainDNSSetCustomResult"`
+	SetDefault xmlSetDefaultResult `xml:"CommandResponse>DomainDNSSetDefaultResult"`
+	Domains    []xmlDomain         `xml:"CommandResponse>DomainGetListResult>Domain"`
+	Balances   xmlBalancesResult   `xml:"CommandResponse>UserGetBalancesResult"`
+	Checks     []xmlCheckResult    `xml:"CommandResponse>DomainCheckResult"`
+	Created    xmlCreateResult     `xml:"CommandResponse>DomainCreateResult"`
+	Pricing    xmlPricingResult    `xml:"CommandResponse>UserGetPricingResult"`
+}
+
+type xmlGetListResult struct {
+	Domain      string          `xml:"Domain,attr"`
+	UsingOurDNS string          `xml:"IsUsingOurDNS,attr"`
+	Nameservers []xmlNameserver `xml:"Nameserver"`
+}
+
+type xmlNameserver struct {
+	Name string `xml:",chardata"`
+}
+
+type xmlSetCustomResult struct {
+	Domain    string `xml:"Domain,attr"`
+	IsSuccess string `xml:"IsSuccess,attr"`
+}
+
+type xmlSetDefaultResult struct {
+	Domain    string `xml:"Domain,attr"`
+	IsSuccess string `xml:"IsSuccess,attr"`
 }
 
 type xmlCheckResult struct {
