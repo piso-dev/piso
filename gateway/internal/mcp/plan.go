@@ -45,14 +45,15 @@ func (h *Handler) registerPlan() {
 	})
 	h.Register(Tool{
 		Name:        "deployment_plan_create",
-		Description: "Create an empty draft plan. Add steps with deployment_plan_step_add. Idempotent by requestId. Pass session (your pi session id) so a plan failure can wake this session with the failing step and its error.",
+		Description: "Create an empty draft plan. Add steps with deployment_plan_step_add. Idempotent by requestId. Pass a short title that names this deployment for the human; derive it from the repository and the exchange with the user, for example 'Deploy v1-mono to production'. Pass session (your pi session id) so a plan failure can wake this session with the failing step and its error.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"requestId": map[string]any{"type": "string"},
+				"title":     map[string]any{"type": "string", "description": "A short label for the plan, one line, at most 200 characters. The board card and the plan page header show it."},
 				"session":   map[string]any{"type": "string", "description": "The pi session id to wake if the plan fails, for example tg-..., wn-... or ctl-...."},
 			},
-			"required": []string{"requestId"}, "additionalProperties": false,
+			"required": []string{"requestId", "title"}, "additionalProperties": false,
 		},
 		Write: true, Call: h.toolPlanCreate,
 	})
@@ -88,6 +89,19 @@ func (h *Handler) registerPlan() {
 			"required": []string{"id", "expectedVersion", "stepId"}, "additionalProperties": false,
 		},
 		Write: true, Call: h.toolPlanStepRemove,
+	})
+	h.Register(Tool{
+		Name:        "deployment_plan_set_title",
+		Description: "Replace a draft plan's title. Version-fenced. Use it when the name changes after the exchange with the user.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id": idProp, "expectedVersion": versionProp,
+				"title": map[string]any{"type": "string", "description": "A short label for the plan, one line, at most 200 characters."},
+			},
+			"required": []string{"id", "expectedVersion", "title"}, "additionalProperties": false,
+		},
+		Write: true, Call: h.toolPlanSetTitle,
 	})
 	h.Register(Tool{
 		Name:        "deployment_plan_submit",
@@ -136,7 +150,7 @@ func (h *Handler) planStepsJSON(plan store.PlanRec) []map[string]any {
 			"id": st.ID, "order": st.PlanOrder, "provider": st.Provider, "action": st.Action,
 			"title": st.StepTitle, "state": store.StepState(st), "reason": reason,
 			"ready": ready, "error": st.Error, "retryable": st.Retryable,
-			"target": st.Target, "result": store.RedactStepResult(st.Result),
+			"target": store.RedactStepTarget(st.Target), "result": store.RedactStepResult(st.Result),
 			"inputs": st.StepInputs, "outputs": st.StepOutputs,
 		})
 	}
@@ -153,7 +167,7 @@ func (h *Handler) toolPlanList(caller store.WorkerRec, args json.RawMessage) (an
 			continue
 		}
 		out = append(out, map[string]any{
-			"id": rec.ID, "status": rec.Status, "version": rec.Version,
+			"id": rec.ID, "title": rec.Title, "status": rec.Status, "version": rec.Version,
 			"stepCount": len(rec.Steps), "lastAction": rec.LastAction, "updatedAt": rec.UpdatedAt,
 		})
 	}
@@ -172,7 +186,7 @@ func (h *Handler) toolPlanGet(caller store.WorkerRec, args json.RawMessage) (any
 		return nil, rerr
 	}
 	return map[string]any{
-		"id": rec.ID, "status": rec.Status, "version": rec.Version,
+		"id": rec.ID, "title": rec.Title, "status": rec.Status, "version": rec.Version,
 		"lastAction": rec.LastAction, "steps": h.planStepsJSON(rec),
 	}, nil
 }
@@ -203,6 +217,7 @@ func (h *Handler) toolPlanCreate(caller store.WorkerRec, args json.RawMessage) (
 	var in struct {
 		RequestID string `json:"requestId"`
 		Session   string `json:"session"`
+		Title     string `json:"title"`
 	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return nil, &rpcError{Code: codeInvalidParams, Message: "invalid arguments"}
@@ -210,7 +225,7 @@ func (h *Handler) toolPlanCreate(caller store.WorkerRec, args json.RawMessage) (
 	if h.Store == nil {
 		return nil, &rpcError{Code: codeInternal, Message: "plans unavailable"}
 	}
-	rec, _, err := h.Store.ProposePlan(caller, in.RequestID, in.Session)
+	rec, _, err := h.Store.ProposePlan(caller, in.RequestID, in.Session, in.Title)
 	if err != nil {
 		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
 	}
@@ -253,6 +268,28 @@ func (h *Handler) toolPlanStepAdd(caller store.WorkerRec, args json.RawMessage) 
 		return map[string]any{"ok": false, "conflict": true, "currentVersion": updated.Version, "plan": updated}, nil
 	}
 	return map[string]any{"ok": true, "version": updated.Version, "stepId": step.ID, "order": step.PlanOrder}, nil
+}
+
+func (h *Handler) toolPlanSetTitle(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		ID              string `json:"id"`
+		ExpectedVersion int    `json:"expectedVersion"`
+		Title           string `json:"title"`
+	}
+	if err := json.Unmarshal(args, &in); err != nil || in.ID == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "id is required"}
+	}
+	if _, rerr := h.ownPlanRec(caller, in.ID); rerr != nil {
+		return nil, rerr
+	}
+	updated, conflict, err := h.Store.PlanSetTitle(caller, in.ID, in.ExpectedVersion, in.Title)
+	if err != nil {
+		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
+	}
+	if conflict {
+		return map[string]any{"ok": false, "conflict": true, "currentVersion": updated.Version}, nil
+	}
+	return map[string]any{"ok": true, "title": updated.Title, "version": updated.Version}, nil
 }
 
 func (h *Handler) toolPlanStepRemove(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {

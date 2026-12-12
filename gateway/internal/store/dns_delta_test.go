@@ -15,7 +15,7 @@ import (
 func TestProposePlanStoresSession(t *testing.T) {
 	st := planStore(t)
 	caller := WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
-	plan, _, err := st.ProposePlan(caller, "s1", "tg-abc123")
+	plan, _, err := st.ProposePlan(caller, "s1", "tg-abc123", "DNS change")
 	if err != nil {
 		t.Fatal(err)
 	}

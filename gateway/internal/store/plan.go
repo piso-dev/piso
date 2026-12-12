@@ -27,6 +27,10 @@ type PlanRec struct {
 	RequestID string `json:"requestId,omitempty"`
 	Worker    string `json:"worker"`
 	Slug      string `json:"slug"`
+	// Title is the human label for the whole plan, set by the worker from its
+	// exchange with the user. It names the plan on the board card and in the
+	// plan page header. Empty means the title was never set.
+	Title string `json:"title,omitempty"`
 	// Session is the pi session that authored the plan. It is what a failure
 	// notice is addressed to, so the session that must continue is woken rather
 	// than the worker's chat.
@@ -68,7 +72,7 @@ func (s *Store) planRecIndexLocked(id string) int {
 
 // ProposePlan creates an empty draft. The worker then adds steps. Idempotent by
 // requestId: a repeated request returns the stored plan.
-func (s *Store) ProposePlan(caller WorkerRec, requestID, session string) (PlanRec, bool, error) {
+func (s *Store) ProposePlan(caller WorkerRec, requestID, session, title string) (PlanRec, bool, error) {
 	requestID = strings.TrimSpace(requestID)
 	if requestID == "" || len(requestID) > 128 || strings.ContainsAny(requestID, "\x00\r\n") {
 		return PlanRec{}, false, fmt.Errorf("requestId is required (maximum 128 characters)")
@@ -76,6 +80,13 @@ func (s *Store) ProposePlan(caller WorkerRec, requestID, session string) (PlanRe
 	session = strings.TrimSpace(session)
 	if len(session) > 128 || strings.ContainsAny(session, "\x00\r\n") {
 		return PlanRec{}, false, fmt.Errorf("session must be at most 128 characters")
+	}
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return PlanRec{}, false, fmt.Errorf("a title is required")
+	}
+	if len(title) > 200 || strings.ContainsAny(title, "\x00\r\n") {
+		return PlanRec{}, false, fmt.Errorf("title must be at most 200 characters on one line")
 	}
 	if caller.InternetDisabled {
 		return PlanRec{}, false, fmt.Errorf("internet access is disabled for this worker")
@@ -93,6 +104,7 @@ func (s *Store) ProposePlan(caller WorkerRec, requestID, session string) (PlanRe
 		RequestID:  requestID,
 		Worker:     caller.Name,
 		Slug:       caller.Slug,
+		Title:      title,
 		Session:    session,
 		Status:     PlanStatusDraft,
 		Version:    1,
@@ -237,6 +249,22 @@ func (s *Store) PlanSubmit(caller WorkerRec, id string, expectedVersion int) (Pl
 	}, "submit")
 }
 
+// PlanSetTitle replaces the plan's title. Editing is allowed only while the
+// plan is a draft, so the header a human approved does not change under it.
+func (s *Store) PlanSetTitle(caller WorkerRec, id string, expectedVersion int, title string) (PlanRec, bool, error) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return PlanRec{}, false, fmt.Errorf("a title is required")
+	}
+	if len(title) > 200 || strings.ContainsAny(title, "\x00\r\n") {
+		return PlanRec{}, false, fmt.Errorf("title must be at most 200 characters on one line")
+	}
+	return s.mutatePlanWorker(caller, id, expectedVersion, func(rec *PlanRec) error {
+		rec.Title = title
+		return nil
+	}, "set_title")
+}
+
 func (s *Store) mutatePlanWorker(caller WorkerRec, id string, expectedVersion int, fn func(*PlanRec) error, action string) (PlanRec, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -269,10 +297,11 @@ func (s *Store) mutatePlanWorker(caller WorkerRec, id string, expectedVersion in
 	return rec, false, nil
 }
 
-// PlanSetRunning starts Run all.
+// PlanSetRunning starts Run all. A draft may run: the human's Run is the
+// approval, and starting freezes the plan against further worker edits.
 func (s *Store) PlanSetRunning(id string) (PlanRec, error) {
 	return s.applyPlanRec(id, func(rec *PlanRec) error {
-		if rec.Status != PlanStatusSubmitted && rec.Status != PlanStatusBlocked {
+		if rec.Status != PlanStatusDraft && rec.Status != PlanStatusSubmitted && rec.Status != PlanStatusBlocked {
 			return fmt.Errorf("a %s plan cannot run", rec.Status)
 		}
 		rec.Status = PlanStatusRunning
@@ -626,6 +655,53 @@ func secretOutputValue(result json.RawMessage, name string) string {
 		return ""
 	}
 	return doc.SecretOutputs[name]
+}
+
+// secretTargetKeys are object keys whose plaintext string value is masked
+// before a step target is returned by a read. A value that is a $reference is
+// kept: it names where the value comes from, not the value itself. The stored
+// target is unchanged, so execution still sends the authored payload.
+var secretTargetKeys = map[string]bool{
+	"value": true, "secret": true, "password": true, "token": true,
+	"apikey": true, "api_key": true, "accesskey": true, "secretkey": true,
+}
+
+// RedactStepTarget masks plaintext values under sensitive keys in a step
+// target before it is returned by a read. It is display-only.
+func RedactStepTarget(target json.RawMessage) json.RawMessage {
+	if len(target) == 0 {
+		return target
+	}
+	var doc any
+	if json.Unmarshal(target, &doc) != nil {
+		return target
+	}
+	out, err := json.Marshal(redactTargetValue(doc))
+	if err != nil {
+		return target
+	}
+	return out
+}
+
+func redactTargetValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		for k := range x {
+			if s, ok := x[k].(string); ok && secretTargetKeys[strings.ToLower(k)] && s != "" && !strings.HasPrefix(s, "$") {
+				x[k] = "••••••"
+				continue
+			}
+			x[k] = redactTargetValue(x[k])
+		}
+		return x
+	case []any:
+		for i := range x {
+			x[i] = redactTargetValue(x[i])
+		}
+		return x
+	default:
+		return v
+	}
 }
 
 // RedactStepResult removes minted secret outputs from a step result before it

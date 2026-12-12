@@ -62,7 +62,7 @@ func TestCoolifyToolSurfaceIsPlanOnly(t *testing.T) {
 	}
 	for _, name := range []string{
 		"deployment_plan_create", "deployment_plan_step_add",
-		"deployment_plan_step_remove", "deployment_plan_submit",
+		"deployment_plan_step_remove", "deployment_plan_set_title", "deployment_plan_submit",
 	} {
 		tool, ok := h.tools[name]
 		if !ok {

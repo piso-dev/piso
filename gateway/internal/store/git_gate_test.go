@@ -175,7 +175,7 @@ func TestGateWaitingAndPlanStatus(t *testing.T) {
 	}
 
 	caller := WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
-	plan, _, err := st.ProposePlan(caller, "p-status", "")
+	plan, _, err := st.ProposePlan(caller, "p-status", "", "Release gate")
 	if err != nil {
 		t.Fatalf("propose: %v", err)
 	}

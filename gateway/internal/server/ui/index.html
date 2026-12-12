@@ -24,6 +24,7 @@
         --violet: #c3aef0;
         --teal: #86cdc4;
         --moss: #bcc98b;
+        --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
         --rail: 220px;
         font-family: "Segoe UI", system-ui, sans-serif;
         color: var(--text);
@@ -1935,6 +1936,183 @@
         align-items: center;
         gap: 8px;
       }
+      /* A step's request payload is a two-column grid: the field name on the
+         left, its content on the right, top aligned. A long document, such as
+         a compose file, collapses behind a bar button. */
+      .plan-kv-list {
+        display: grid;
+        gap: 8px;
+        padding: 4px 0;
+      }
+      .plan-kv-row {
+        display: grid;
+        grid-template-columns: minmax(120px, 180px) 1fr;
+        gap: 12px;
+        align-items: start;
+      }
+      .plan-kv-key {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .plan-kv-val {
+        min-width: 0;
+        font-size: 13px;
+        overflow-wrap: anywhere;
+      }
+      .plan-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        width: 100%;
+        gap: 8px;
+        padding: 6px 10px;
+        background: var(--inset);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        color: var(--muted);
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .plan-bar:hover {
+        color: var(--text);
+        border-color: var(--muted);
+      }
+      .plan-bar-chevron { font-size: 11px; }
+      .plan-bar-body {
+        display: grid;
+        gap: 6px;
+        margin-top: 8px;
+      }
+      /* The body stays in the DOM when collapsed, so an entered input value
+         survives the toggle and the run gate can still read it. */
+      .plan-bar-body[hidden] { display: none; }
+      .plan-kv-val pre {
+        margin: 0;
+        padding: 12px;
+        background: var(--inset);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        overflow-x: auto;
+        font-family: var(--mono, monospace);
+        font-size: 12px;
+        white-space: pre;
+      }
+      .yaml-key { color: var(--blue); }
+      .yaml-comment { color: var(--muted); font-style: italic; }
+      /* A record set or change list keeps its columns aligned and does not
+         wrap; a table wider than its column scrolls sideways instead of
+         squishing. */
+      .plan-table-wrap {
+        max-width: 100%;
+        overflow-x: auto;
+      }
+      .plan-records {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+      }
+      .plan-records th,
+      .plan-records td {
+        text-align: left;
+        padding: 4px 8px;
+        border-bottom: 1px solid var(--line);
+        white-space: nowrap;
+      }
+      .plan-records th {
+        color: var(--muted);
+        font-weight: 500;
+      }
+      .plan-change-action {
+        text-transform: uppercase;
+        font-size: 10px;
+        letter-spacing: .04em;
+        color: var(--muted);
+      }
+      .plan-change-action.add { color: var(--green); }
+      .plan-change-action.delete { color: var(--red); }
+      /* A $step: reference is a chip that jumps to the step that produces the
+         value, so a reader can follow a value without decoding an id. */
+      .plan-ref {
+        display: inline-flex;
+        align-items: center;
+        padding: 1px 7px;
+        background: var(--inset);
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        color: var(--text);
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .plan-ref:hover {
+        border-color: var(--muted);
+      }
+      .plan-ref-missing {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      /* An input that replaces its own $input: reference. It has no chrome, so
+         it reads as the table value it stands for; the green tint and the
+         caret mark it as a value the human supplies. */
+      .plan-inline-input {
+        width: 100%;
+        min-width: 0;
+        padding: 0;
+        margin: 0;
+        border: 0;
+        background: transparent;
+        color: var(--green);
+        font: inherit;
+        font-size: inherit;
+        outline: none;
+        caret-color: var(--green);
+      }
+      .plan-inline-input::placeholder {
+        color: var(--muted);
+      }
+      /* The values a step produces, listed at the bottom of its panel. */
+      .plan-outputs {
+        display: grid;
+        gap: 6px;
+        padding-top: 8px;
+        border-top: 1px dashed var(--line);
+      }
+      .plan-outputs-label {
+        color: var(--muted);
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: .04em;
+      }
+      .plan-output-list {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .plan-output {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 2px 8px;
+        background: var(--inset);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        font-family: var(--mono, monospace);
+        font-size: 12px;
+      }
+      .plan-output-secret {
+        color: var(--muted);
+        font-family: inherit;
+        font-size: 10px;
+        text-transform: uppercase;
+        letter-spacing: .04em;
+      }
+      @keyframes plan-flash {
+        0%, 100% { background: transparent; }
+        30% { background: var(--inset); }
+      }
+      .plan-step-flash {
+        animation: plan-flash 1.4s ease;
+      }
       .card-actions {
         display: flex;
         flex-wrap: wrap;
@@ -3023,7 +3201,7 @@
         coolify: "coolify",
         cloudflare: "cloudflare",
         coolifyDeployments: "coolify/deployments",
-        plans: "plans",
+        deploymentPlans: "plans",
         coolifyDeploymentPlans: "coolify-deployment-plans",
         namecheap: "namecheap",
         observability: "observability",
@@ -3880,6 +4058,7 @@
         const n =
           list("asks").length +
           list("plans").length +
+          list("deploymentPlans").filter((r) => planOpen(r.status)).length +
           list("mcpPending").length +
           list("repoCreations").filter(r => ["proposed", "failed", "unknown", "creating"].includes(r.status)).length +
           list("coolifyDeployments").filter(r => deployOpen(r.status)).length +
@@ -4552,19 +4731,21 @@
       const planRunning = (s) => s === "running";
       const planDone = (s) => s === "complete" || s === "failed";
       const planTone = (s) => s === "failed" ? "bad" : s === "complete" ? "ok" : "info";
+      // The plan title names the whole plan. It is the worker's label, not the
+      // first step's, so a plan is never titled after one step of many.
+      const planTitle = (r) => (r.title || "").trim() || "Untitled plan";
       // The board card is a summary. It links to the plan page, where every
       // input and action lives. No inputs and no buttons on the card itself.
       function deploymentPlanCard(r) {
         const steps = r.steps || [];
         const done = steps.filter(x => x.state === "done").length;
         const failed = steps.filter(x => x.state === "failed" || x.state === "unknown").length;
-        const title = steps[0]?.title || "Deployment plan";
         const hint = (r.status === "draft" || r.status === "submitted") ? "Open to review and run."
           : r.status === "running" ? "Open to watch progress."
           : r.status === "blocked" ? "Open; a step is waiting."
           : "Open for the result.";
         return `<a class="card inbox" data-type="proposal" data-key="plan-${esc(r.id)}" href="#/deployments/${enc(r.id)}">
-          <div class="card-top"><span class="card-title">${esc(title)}</span><span class="card-note">v${esc(String(r.version))}</span></div>
+          <div class="card-top"><span class="card-title">${esc(planTitle(r))}</span><span class="card-note">v${esc(String(r.version))}</span></div>
           <div class="card-kicker"><span class="type-chip">deployment plan</span>${badge(planStatusLabels[r.status] || r.status, planTone(r.status))}<span>${esc(r.slug || "")}</span></div>
           <p class="card-note">${steps.length} step${steps.length === 1 ? "" : "s"} · ${done} done${failed ? ` · ${failed} failed` : ""}</p>
           ${failed ? `<p class="notice error" role="alert">${failed} step${failed === 1 ? "" : "s"} did not finish.</p>` : ""}
@@ -4572,6 +4753,205 @@
         </a>`;
       }
       const planStepTone = (s) => (s === "failed" || s === "unknown") ? "bad" : s === "done" ? "ok" : s === "blocked" ? "warn" : "info";
+      // The target is the exact payload the gateway sends for a step. Short
+      // fields are shown inline so the reader sees what will happen without a
+      // click. A long document is collapsed, and carries a stable data-key so
+      // the 10-second poll does not close it under the reader.
+      const planTargetLabels = { dockerComposeRaw: "Compose file" };
+      const planCodeKey = (stepId, key) => "plan-code-" + stepId + "-" + key;
+      // Which collapsible rows the reader opened. It is module state, not DOM
+      // state, so the 10-second poll does not close them. `seen` records a row
+      // that started open because it carries an input, so a later close sticks.
+      const planUI = { open: new Set(), seen: new Set() };
+      const planKeyAcronyms = { id: "ID", uuid: "UUID", url: "URL", uri: "URI", ttl: "TTL", dns: "DNS", mx: "MX", api: "API", ip: "IP", fqdn: "FQDN" };
+      // baseRevision -> "Base revision", applicationUuid -> "Application UUID".
+      function humanizeKey(key) {
+        const words = String(key)
+          .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+          .replace(/[_-]+/g, " ")
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean);
+        return words.map((w, i) => {
+          const lower = w.toLowerCase();
+          if (planKeyAcronyms[lower]) return planKeyAcronyms[lower];
+          return i === 0 ? lower.charAt(0).toUpperCase() + lower.slice(1) : lower;
+        }).join(" ");
+      }
+      // A small YAML highlighter: keys and comments only, which is enough to
+      // read a compose file. It escapes as it goes, so the result is safe.
+      function yamlHighlight(text) {
+        return String(text).split("\n").map((line) => {
+          const comment = line.match(/^(\s*)(#.*)$/);
+          if (comment) return esc(comment[1]) + `<span class="yaml-comment">${esc(comment[2])}</span>`;
+          const kv = line.match(/^(\s*(?:-\s+)?)([A-Za-z0-9_.-]+)(:)(.*)$/);
+          if (kv) return esc(kv[1]) + `<span class="yaml-key">${esc(kv[2])}</span>${esc(kv[3])}${esc(kv[4])}`;
+          return esc(line);
+        }).join("\n");
+      }
+      // A record set or a change list is a table: the columns stay aligned and
+      // do not wrap, and a table wider than its column scrolls sideways instead
+      // of squishing.
+      function planRecordTable(items, withOp) {
+        const hasOp = withOp ?? items.some((r) => r && typeof r === "object" && r.op);
+        const cells = items.map((r) => {
+          if (!r || typeof r !== "object")
+            return `<tr><td colspan="${hasOp ? 5 : 4}">${esc(String(r))}</td></tr>`;
+          return `<tr>${hasOp ? `<td>${esc(r.op || "")}</td>` : ""}<td>${esc(r.type || "")}</td><td>${esc(r.name || "")}</td><td>${esc(r.address || "")}</td><td>${esc(r.ttl ?? "")}</td></tr>`;
+        }).join("");
+        return `<div class="plan-table-wrap"><table class="plan-records"><thead><tr>${hasOp ? "<th>Op</th>" : ""}<th>Type</th><th>Name</th><th>Address</th><th>TTL</th></tr></thead><tbody>${cells}</tbody></table></div>`;
+      }
+      function planChangesTable(changes) {
+        const cells = changes.map((c) => {
+          const action = c?.action || "change";
+          const r = action === "delete" ? c?.before : c?.after;
+          const rec = r && typeof r === "object" ? r : {};
+          return `<tr><td><span class="plan-change-action ${esc(action)}">${esc(action)}</span></td><td>${esc(rec.type || "")}</td><td>${esc(rec.name || "")}</td><td>${esc(rec.address || "")}</td><td>${esc(rec.ttl ?? "")}</td></tr>`;
+        }).join("");
+        return `<div class="plan-table-wrap plan-changes"><table class="plan-records"><thead><tr><th>Action</th><th>Type</th><th>Name</th><th>Address</th><th>TTL</th></tr></thead><tbody>${cells}</tbody></table></div>`;
+      }
+      // A $step:<id>.<field> value becomes a chip that jumps to the step that
+      // produces the value. A $input:<name> value becomes the input itself, so
+      // the value is entered where it is used. Any other string is escaped text.
+      function planRefText(value, refs, stepId, inputs, inlineInputs) {
+        const text = String(value);
+        const input = /^\$input:(.+)$/.exec(text);
+        if (input) {
+          const name = input[1].trim();
+          if (inlineInputs) inlineInputs.add(name);
+          return planInlineInput(stepId, name, inputs);
+        }
+        const m = /^\$step:([^.]+)\.(.+)$/.exec(text);
+        if (!m) return esc(text);
+        const ref = refs && refs.get(m[1]);
+        const field = m[2];
+        if (!ref) return `<code class="plan-ref-missing" title="This step is not in the plan">${esc(text)}</code>`;
+        return `<button type="button" class="plan-ref" data-action="plan-jump" data-id="${esc(m[1])}" title="Go to step ${ref.n}">Step ${ref.n} | ${esc(field)}</button>`;
+      }
+      // An input that stands in for its own $input: reference. It keeps the
+      // cell's metrics and shows the caret and green tint of a supplied value.
+      function planInlineInput(stepId, name, inputs) {
+        const inp = inputs && inputs.get(name);
+        const key = stepId + "." + name;
+        const type = inp && inp.kind === "secret" ? "password" : "text";
+        const required = inp && inp.required ? 1 : 0;
+        const label = (inp && (inp.label || inp.name)) || name;
+        const help = inp && inp.help ? ` title="${esc(inp.help)}"` : "";
+        return `<input class="plan-inline-input" type="${type}" data-plan-val="${esc(key)}" data-plan-required="${required}" autocomplete="off" placeholder="${esc(label)}"${help}>`;
+      }
+      // Applications is a one-column list; envs are key/value rows.
+      function planStringListTable(items, refs, stepId, inputs, inlineInputs, heading) {
+        const rows = items.map((v) => `<tr><td>${planRefText(v, refs, stepId, inputs, inlineInputs)}</td></tr>`).join("");
+        return `<div class="plan-table-wrap"><table class="plan-records"><thead><tr><th>${esc(heading)}</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+      }
+      function planKeyValueTable(items, refs, stepId, inputs, inlineInputs) {
+        const rows = items.map((r) => {
+          const obj = r && typeof r === "object" ? r : {};
+          const key = obj.key ?? obj.name ?? "";
+          const value = obj.value ?? "";
+          return `<tr><td>${esc(String(key))}</td><td>${planRefText(value, refs, stepId, inputs, inlineInputs)}</td></tr>`;
+        }).join("");
+        return `<div class="plan-table-wrap"><table class="plan-records"><thead><tr><th>Key</th><th>Value</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+      }
+      function planRow(stepId, key, content) {
+        const label = planTargetLabels[key] || humanizeKey(key);
+        return `<div class="plan-kv-row" data-key="${esc(planCodeKey(stepId, key))}"><div class="plan-kv-key">${esc(label)}</div><div class="plan-kv-val">${content}</div></div>`;
+      }
+      function planBar(key, label, open) {
+        return `<button type="button" class="plan-bar" data-action="plan-toggle" data-id="${esc(key)}" aria-expanded="${open}" aria-label="${open ? "Hide" : "Show"} ${esc(label)}"><span class="plan-bar-label">${open ? "Hide" : "Show"}</span><span class="plan-bar-chevron" aria-hidden="true">${open ? "▴" : "▾"}</span></button>`;
+      }
+      function planCollapsibleRow(stepId, key, label, body) {
+        const rowKey = planCodeKey(stepId, key);
+        // A row that carries an inline input starts open, so the field is
+        // visible and the run gate can see it. Once the reader closes it, the
+        // row stays closed across polls.
+        const hasInput = body.includes("plan-inline-input");
+        if (hasInput && !planUI.seen.has(rowKey)) {
+          planUI.seen.add(rowKey);
+          planUI.open.add(rowKey);
+        }
+        const open = planUI.open.has(rowKey);
+        // A plain body is dropped when closed. A body with an input stays in
+        // the DOM and is hidden, so the value survives a collapse and the run
+        // gate can still read it.
+        const content = planBar(rowKey, label, open) + (hasInput
+          ? `<div class="plan-bar-body"${open ? "" : " hidden"}>${body}</div>`
+          : (open ? `<div class="plan-bar-body">${body}</div>` : ""));
+        return planRow(stepId, key, content);
+      }
+      function planTargetRow(stepId, key, value, refs, inputs, inlineInputs) {
+        if (value === null || value === undefined || value === "") return "";
+        const label = planTargetLabels[key] || humanizeKey(key);
+        if (Array.isArray(value)) {
+          if (key === "changes") return planCollapsibleRow(stepId, key, label, planChangesTable(value));
+          if (key === "applications") return planRow(stepId, key, planStringListTable(value, refs, stepId, inputs, inlineInputs, "Application"));
+          if (key === "envs") return planCollapsibleRow(stepId, key, label, planKeyValueTable(value, refs, stepId, inputs, inlineInputs));
+          if (value.length && value.every((v) => v && typeof v === "object" && ("address" in v || "type" in v)))
+            return planCollapsibleRow(stepId, key, label, planRecordTable(value));
+          return planCollapsibleRow(stepId, key, label, `<pre>${esc(JSON.stringify(value, null, 2))}</pre>`);
+        }
+        if (typeof value === "object")
+          return planCollapsibleRow(stepId, key, label, `<pre>${esc(JSON.stringify(value, null, 2))}</pre>`);
+        const text = String(value);
+        if (text.includes("\n") || /compose/i.test(key))
+          return planCollapsibleRow(stepId, key, label, `<pre class="plan-yaml">${yamlHighlight(text)}</pre>`);
+        return planRow(stepId, key, planRefText(text, refs, stepId, inputs, inlineInputs));
+      }
+      function planStepTargetMarkup(s, refs, inlineInputs) {
+        const target = s.target;
+        if (!target || typeof target !== "object" || Array.isArray(target)) return "";
+        const inputs = new Map((s.inputs || []).map((inp) => [inp.name, inp]));
+        const rows = Object.entries(target).map(([k, v]) => planTargetRow(s.id, k, v, refs, inputs, inlineInputs)).join("");
+        if (!rows) return "";
+        return `<div class="plan-kv-list">${rows}</div>`;
+      }
+      // The values a step produces, so a reader can connect a later step's
+      // $step: chip to the step that made the value. Declared outputs come
+      // first; the keys of a finished step's result fill in the rest.
+      function planOutputsMarkup(s) {
+        const outs = [];
+        const seen = new Set();
+        for (const o of s.outputs || []) {
+          if (!o || !o.name || seen.has(o.name)) continue;
+          seen.add(o.name);
+          outs.push({name: o.name, secret: !!o.secret, description: o.description || ""});
+        }
+        let result = s.result;
+        if (typeof result === "string") {
+          try { result = JSON.parse(result); } catch { result = null; }
+        }
+        if (result && typeof result === "object" && !Array.isArray(result)) {
+          for (const [name, value] of Object.entries(result)) {
+            if (seen.has(name)) continue;
+            seen.add(name);
+            // Only a scalar is useful as a tooltip; an object or array is not.
+            const desc = value === null || typeof value === "object" ? "" : String(value);
+            outs.push({name, description: desc});
+          }
+        }
+        if (!outs.length) return "";
+        const items = outs.map((o) => {
+          const title = o.description ? ` title="${esc(o.description)}"` : "";
+          return `<span class="plan-output"${title}>${esc(o.name)}${o.secret ? ` <span class="plan-output-secret">secret</span>` : ""}</span>`;
+        }).join("");
+        return `<div class="plan-outputs"><span class="plan-outputs-label">Outputs</span><div class="plan-output-list">${items}</div></div>`;
+      }
+      function planToggle(key) {
+        if (!key) return;
+        if (planUI.open.has(key)) planUI.open.delete(key);
+        else planUI.open.add(key);
+        renderContent();
+      }
+      // Jump to the step that produces a referenced value, and flash its panel
+      // so the eye lands on the right place.
+      function planJump(stepId) {
+        if (!stepId) return;
+        const el = document.querySelector(`.plan-step[data-step="${CSS.escape(stepId)}"]`);
+        if (!el) return;
+        el.scrollIntoView({behavior: "smooth", block: "center"});
+        el.classList.add("plan-step-flash");
+        setTimeout(() => el.classList.remove("plan-step-flash"), 1500);
+      }
       function planInputControl(stepId, inp) {
         const key = stepId + "." + inp.name;
         if (inp.kind === "option")
@@ -4615,34 +4995,56 @@
       function planGateChanged(e) {
         const scope = e.target?.closest?.("[data-plan]");
         if (!scope) return;
-        const plan = list("plans").find(x => x.id === scope.dataset.plan);
+        const plan = list("deploymentPlans").find(x => x.id === scope.dataset.plan);
         if (plan) syncPlanGate(plan, scope);
       }
+      // Two cells can reference the same $input: name; keep them in step so the
+      // reader sees one value.
+      function planMirrorInput(e) {
+        const el = e.target;
+        const key = el && el.dataset ? el.dataset.planVal : "";
+        if (!key) return;
+        document.querySelectorAll(`[data-plan-val="${CSS.escape(key)}"]`).forEach((other) => {
+          if (other !== el && other.value !== el.value) other.value = el.value;
+        });
+      }
       document.addEventListener("input", planGateChanged);
+      document.addEventListener("input", planMirrorInput);
       document.addEventListener("change", planGateChanged);
       // The plan page is the only interactive surface: inputs, per-step Run,
       // Run all, Reject, and Complete.
       function deploymentPlanDetailMarkup(r) {
         const steps = r.steps || [];
+        // A step id resolves to its 1-based number, so a $step: reference can
+        // read as "Step 3 | uuid" and link to the panel that produces it.
+        const refs = new Map(steps.map((s, i) => [s.id, {n: i + 1}]));
         const stepMarkup = steps.map((s, i) => {
-          const inputs = (s.inputs || []).map(inp => planInputControl(s.id, inp)).join("");
+          // An input shown inline in the target is not repeated as a labelled
+          // field below it.
+          const inlineInputs = new Set();
+          const target = planStepTargetMarkup(s, refs, inlineInputs);
+          const inputs = (s.inputs || []).filter(inp => !inlineInputs.has(inp.name)).map(inp => planInputControl(s.id, inp)).join("");
           const result = s.result ? `<p class="card-note">Result: <code>${esc(typeof s.result === "string" ? s.result : JSON.stringify(s.result))}</code></p>` : "";
           const run = s.canRun ? button("Run", "plan-run-step", s.id, "primary") : "";
           return `<div class="plan-step" data-step="${esc(s.id)}">
             <div class="plan-step-head"><span class="plan-step-no">${i + 1}</span><span class="plan-step-name"><code>${esc(s.provider)}/${esc(s.action)}</code>${s.title ? ` · ${esc(s.title)}` : ""}</span>${badge(planStatusLabels[s.state] || s.state, planStepTone(s.state))}</div>
             ${s.reason ? `<p class="card-note">${esc(s.reason)}</p>` : ""}
             ${s.error ? `<p class="notice error" role="alert">${esc(s.error)}</p>` : ""}
+            ${target}
             ${inputs}
             ${result}
             ${run}
+            ${planOutputsMarkup(s)}
           </div>`;
         }).join("");
         const verbs = [];
-        if (r.status === "submitted" || r.status === "blocked") verbs.push(button("Run all >", "plan-run-all", r.id, "primary"));
+        // Run all sits at the top of the page, not only on the first runnable
+        // step, so a human does not scroll to start the plan.
+        if (planOpen(r.status) && steps.length) verbs.push(button("Run all", "plan-run-all", r.id, "primary"));
         if (r.allDone) verbs.push(button("Mark as complete", "plan-complete", r.id, "primary"));
         if (r.status !== "complete") verbs.push(button("Reject", "plan-reject", r.id));
         return `<article class="task-detail plan-detail" data-key="deployment-plan-${esc(r.id)}" data-type="proposal" data-plan="${esc(r.id)}">
-          <header><h2>Deployment plan</h2><div class="detail-tags"><span class="type-chip">deployment plan</span>${badge(planStatusLabels[r.status] || r.status, planTone(r.status))}<span class="card-note">v${esc(String(r.version))}</span></div></header>
+          <header><h2>${esc(planTitle(r))}</h2><div class="detail-tags"><span class="type-chip">deployment plan</span>${badge(planStatusLabels[r.status] || r.status, planTone(r.status))}<span class="card-note">v${esc(String(r.version))}</span></div></header>
           <div class="card-actions">${verbs.join("")}</div>
           <p class="card-note" data-plan-gate-note></p>
           <section><h2>Steps</h2>${stepMarkup || '<p class="card-note">No steps yet.</p>'}</section>
@@ -4654,9 +5056,9 @@
           replaceContent(back + '<p class="column-empty">No plan selected.</p>');
           return;
         }
-        const plan = list("plans").find(x => x.id === deployUI.id);
+        const plan = list("deploymentPlans").find(x => x.id === deployUI.id);
         if (!plan) {
-          replaceContent(back + (loaded.has("plans")
+          replaceContent(back + (loaded.has("deploymentPlans")
             ? '<p class="column-empty">This plan was not found.</p>'
             : '<p role="status">Loading the plan…</p>'));
           return;
@@ -4677,12 +5079,23 @@
         const scope = source?.closest("[data-plan]") || document.querySelector(`[data-plan="${id}"]`);
         const planId = scope?.dataset?.plan || id;
         const stepId = source?.closest("[data-step]")?.dataset?.step || id;
+        const run = () => runDeploymentPlanAction(name, planId, stepId, scope, source);
+        // Run and Reject change a live system, so each asks first.
+        if (name === "plan-run-all")
+          return confirmAction("Run every step?", "The steps run in order and each one changes a live system. The plan cannot be edited while it runs.", "Run all", run);
+        if (name === "plan-run-step")
+          return confirmAction("Run this step?", "This runs the step against the provider now.", "Run step", run);
+        if (name === "plan-reject")
+          return confirmAction("Reject this plan?", "This deletes the plan and its steps. It does not undo a step that already ran.", "Reject plan", run);
+        return run();
+      }
+      async function runDeploymentPlanAction(name, planId, stepId, scope, source) {
         if (planBusy.has(planId)) return;
         planBusy.add(planId);
         if (source) source.disabled = true;
         try {
           if (name === "plan-run-all") {
-            const plan = list("plans").find(x => x.id === planId);
+            const plan = list("deploymentPlans").find(x => x.id === planId);
             const missing = plan ? planInputState(plan, scope).all : [];
             if (missing.length) { notify("Supply " + missing.join(", ") + " first."); return; }
             await api("plans/" + enc(planId) + "/run-all", "POST", planRunBody(scope), 35000);
@@ -4693,7 +5106,7 @@
           } else if (name === "plan-reject") {
             await api("plans/" + enc(planId) + "/reject", "POST", {}, 35000);
             notify("Plan rejected.");
-            await changed(["plans", "activities"]);
+            await changed(["deploymentPlans", "activities"]);
             location.hash = "#/tasks";
             return;
           }
@@ -4702,7 +5115,7 @@
           notify(error.message);
         } finally {
           planBusy.delete(planId);
-          await changed(["plans", "activities"]);
+          await changed(["deploymentPlans", "activities"]);
         }
       }
       const deployDecisionBusy = new Set();
@@ -4861,12 +5274,12 @@
           .sort((a, b) => (b.priority || 0) - (a.priority || 0) ||
             String(a.createdAt || "").localeCompare(String(b.createdAt || "")));
         return [
-          {def: BOARD[0], cards: [...inboxCards(), ...list("plans").filter(r => planOpen(r.status)).map(deploymentPlanCard)]},
+          {def: BOARD[0], cards: [...inboxCards(), ...list("deploymentPlans").filter(r => planOpen(r.status)).map(deploymentPlanCard)]},
           {def: BOARD[1], cards: queued.map((t) => taskCard(t))},
           {def: BOARD[2], cards: taskUI.active.filter(paused).map((t) => taskCard(t))},
-          {def: BOARD[3], cards: [...byStatus("working"), ...list("repoCreations").filter(r => r.status === "creating").map(repoCreationCard), ...list("plans").filter(r => planRunning(r.status)).map(deploymentPlanCard), ...list("coolifyDeployments").filter(r => deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => r.status === "applying").map(dnsChangeCard), ...list("domainRegistrations").filter(r => r.status === "registering").map(domainRegistrationCard)]},
+          {def: BOARD[3], cards: [...byStatus("working"), ...list("repoCreations").filter(r => r.status === "creating").map(repoCreationCard), ...list("deploymentPlans").filter(r => planRunning(r.status)).map(deploymentPlanCard), ...list("coolifyDeployments").filter(r => deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => r.status === "applying").map(dnsChangeCard), ...list("domainRegistrations").filter(r => r.status === "registering").map(domainRegistrationCard)]},
           {def: BOARD[4], cards: byStatus("waiting")},
-          {def: BOARD[5], cards: [...taskUI.finished.map((t) => taskCard(t)), ...list("repoCreations").filter(r => ["created", "rejected"].includes(r.status)).map(repoCreationCard), ...list("plans").filter(r => planDone(r.status)).map(deploymentPlanCard), ...list("coolifyDeployments").filter(r => !deployOpen(r.status) && !deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => ["applied", "rejected"].includes(r.status)).map(dnsChangeCard), ...list("domainRegistrations").filter(r => ["registered", "rejected"].includes(r.status)).map(domainRegistrationCard)]},
+          {def: BOARD[5], cards: [...taskUI.finished.map((t) => taskCard(t)), ...list("repoCreations").filter(r => ["created", "rejected"].includes(r.status)).map(repoCreationCard), ...list("deploymentPlans").filter(r => planDone(r.status)).map(deploymentPlanCard), ...list("coolifyDeployments").filter(r => !deployOpen(r.status) && !deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => ["applied", "rejected"].includes(r.status)).map(dnsChangeCard), ...list("domainRegistrations").filter(r => ["registered", "rejected"].includes(r.status)).map(domainRegistrationCard)]},
         ];
       }
       function boardMarkup() {
@@ -10356,6 +10769,8 @@ function gitBindInputs() {
         if (name === "tabs-toggle") return toggleTabs();
         if (["repo-approve", "repo-reject", "repo-retry"].includes(name)) return repoDecision(name.slice(5), id, source);
         if (["deploy-approve", "deploy-reject", "deploy-retry"].includes(name)) return deploymentDecision(name.slice(7), id, source);
+        if (name === "plan-toggle") return planToggle(id);
+        if (name === "plan-jump") return planJump(id);
         if (["plan-run-all", "plan-run-step", "plan-complete", "plan-reject"].includes(name)) return deploymentPlanAction(name, id, source);
         if (["dns-approve", "dns-reject", "dns-retry"].includes(name)) return dnsDecision(name.slice(4), id, source);
         if (name === "git-capabilities") return gitShowCapabilities(id);
@@ -10765,7 +11180,7 @@ function gitBindInputs() {
         });
         es.addEventListener("activity", schedule);
         const updates = {
-          planning: ["plans"],
+          planning: ["deploymentPlans"],
           asks: ["asks"],
           route: ["routes", "workers"],
           mcp: ["mcp", "mcpPending"],
@@ -10879,7 +11294,7 @@ function gitBindInputs() {
               "coolify",
               "cloudflare",
               "coolifyDeployments",
-              "plans",
+              "deploymentPlans",
               "coolifyDeploymentPlans",
               "repoCreations",
               "connections",

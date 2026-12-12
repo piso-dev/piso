@@ -14,9 +14,12 @@ import (
 func TestPlanStepReferenceAndSubmit(t *testing.T) {
 	st := planStore(t)
 	caller := WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
-	plan, created, err := st.ProposePlan(caller, "p1", "")
+	plan, created, err := st.ProposePlan(caller, "p1", "", "Deploy acme")
 	if err != nil || !created {
 		t.Fatalf("created=%v err=%v", created, err)
+	}
+	if plan.Title != "Deploy acme" {
+		t.Fatalf("title = %q", plan.Title)
 	}
 	plan, step, conflict, err := st.PlanAddStep(caller, plan.ID, plan.Version,
 		ProviderCoolify, ActionCreateProject, "conn", "Create project",
@@ -54,6 +57,43 @@ func TestPlanStepReferenceAndSubmit(t *testing.T) {
 	}
 }
 
+func TestPlanTitleRequiredAndVersionFenced(t *testing.T) {
+	st := planStore(t)
+	caller := WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	if _, _, err := st.ProposePlan(caller, "no-title", "", "  "); err == nil {
+		t.Fatal("an empty title was accepted")
+	}
+	plan, _, err := st.ProposePlan(caller, "title-1", "", "First name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, conflict, err := st.PlanSetTitle(caller, plan.ID, plan.Version, "Second name")
+	if err != nil || conflict || updated.Title != "Second name" {
+		t.Fatalf("set title: updated=%+v conflict=%v err=%v", updated, conflict, err)
+	}
+	if _, conflict, err := st.PlanSetTitle(caller, plan.ID, plan.Version, "Stale name"); err != nil || !conflict {
+		t.Fatalf("stale write conflict=%v err=%v", conflict, err)
+	}
+}
+
+// A draft may run: the human's Run is the approval, and starting freezes the
+// plan against further worker edits.
+func TestDraftPlanCanRun(t *testing.T) {
+	st := planStore(t)
+	caller := WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	plan, _, err := st.ProposePlan(caller, "run-draft", "", "Run a draft")
+	if err != nil {
+		t.Fatal(err)
+	}
+	running, err := st.PlanSetRunning(plan.ID)
+	if err != nil {
+		t.Fatalf("draft run refused: %v", err)
+	}
+	if running.Status != PlanStatusRunning || !running.RunAll {
+		t.Fatalf("plan did not start: %+v", running)
+	}
+}
+
 func TestR2CredentialsValidate(t *testing.T) {
 	p := r2CredentialsProvider{}
 	ok := json.RawMessage(`{"accountId":"4793d734c0b8e484dfc37ec392b5fa8a","bucket":"my-bucket"}`)
@@ -63,6 +103,20 @@ func TestR2CredentialsValidate(t *testing.T) {
 	bad := json.RawMessage(`{"accountId":"","bucket":"my-bucket"}`)
 	if err := p.Validate(bad); err == nil {
 		t.Fatal("an empty account id was accepted")
+	}
+}
+
+func TestRedactStepTargetMasksPlaintextAndKeepsCompose(t *testing.T) {
+	raw := json.RawMessage(`{"name":"app","dockerComposeRaw":"services:\n  db:\n    image: postgres","envs":[{"key":"DB_URL","value":"postgres://user:pw@db/app"},{"key":"REF","value":"$secret:s1.accessKeyId"}]}`)
+	red := RedactStepTarget(raw)
+	if strings.Contains(string(red), "postgres://user:pw@db/app") {
+		t.Fatal("a plaintext value leaked from a target")
+	}
+	if !strings.Contains(string(red), "image: postgres") {
+		t.Fatal("the compose document was dropped")
+	}
+	if !strings.Contains(string(red), "$secret:s1.accessKeyId") {
+		t.Fatal("a reference was masked")
 	}
 }
 

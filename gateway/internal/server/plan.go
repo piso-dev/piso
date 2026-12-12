@@ -19,6 +19,7 @@ import (
 
 type planView struct {
 	ID         string           `json:"id"`
+	Title      string           `json:"title,omitempty"`
 	Worker     string           `json:"worker"`
 	Slug       string           `json:"slug"`
 	Status     string           `json:"status"`
@@ -41,13 +42,18 @@ type planStepView struct {
 	CanRun    bool                   `json:"canRun"`
 	Inputs    []store.PlanStepInput  `json:"inputs,omitempty"`
 	Outputs   []store.PlanStepOutput `json:"outputs,omitempty"`
-	Result    json.RawMessage        `json:"result,omitempty"`
+	// Target is the authored payload. It is what the plan page shows under the
+	// step; the stored target is unchanged and is what execution sends. Literal
+	// values are shown as authored, so a value that must not appear on the page
+	// uses a $input: or $secret: reference instead.
+	Target json.RawMessage `json:"target,omitempty"`
+	Result json.RawMessage `json:"result,omitempty"`
 }
 
 func (s *Server) planView(plan store.PlanRec) planView {
 	steps := s.Store.ExternalActionsForPlan(plan.ID)
 	view := planView{
-		ID: plan.ID, Worker: plan.Worker, Slug: plan.Slug, Status: plan.Status,
+		ID: plan.ID, Title: plan.Title, Worker: plan.Worker, Slug: plan.Slug, Status: plan.Status,
 		Version: plan.Version, Steps: []planStepView{}, AllDone: s.Store.PlanAllDone(plan),
 		LastAction: plan.LastAction,
 	}
@@ -60,7 +66,8 @@ func (s *Server) planView(plan store.PlanRec) planView {
 			ID: st.ID, Provider: st.Provider, Action: st.Action, Title: st.StepTitle,
 			Order: st.PlanOrder, State: state, Reason: reason, Error: st.Error,
 			Retryable: st.Retryable, CanRun: canRun,
-			Inputs: st.StepInputs, Outputs: st.StepOutputs, Result: store.RedactStepResult(st.Result),
+			Inputs: st.StepInputs, Outputs: st.StepOutputs,
+			Target: st.Target, Result: store.RedactStepResult(st.Result),
 		})
 	}
 	return view
