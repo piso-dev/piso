@@ -119,6 +119,26 @@ func (nameserverChangeProvider) Execute(ctx context.Context, client *http.Client
 
 func init() { registerActionProvider(nameserverChangeProvider{}) }
 
+// ExpandTarget turns a delegation change into its pinned form at authoring time:
+// the gateway reads the live nameservers and pins the revision, so the approval
+// is of the list that exists now.
+func (nameserverChangeProvider) ExpandTarget(ctx context.Context, client *http.Client, secret SecretRec, target json.RawMessage) (json.RawMessage, error) {
+	t, err := decodeNameserverTarget(target)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := secret.Namecheap.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	live, err := namecheap.GetNameservers(ctx, client, cfg, secret.Value, t.Domain)
+	if err != nil {
+		return nil, err
+	}
+	t.BaseRevision = live.Revision
+	return json.Marshal(t)
+}
+
 func decodeNameserverTarget(target json.RawMessage) (nameserverChangeTarget, error) {
 	var t nameserverChangeTarget
 	if len(target) == 0 {

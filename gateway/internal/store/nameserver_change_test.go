@@ -1,8 +1,12 @@
 package store
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 
 	"piso/gateway/internal/namecheap"
@@ -41,6 +45,30 @@ func TestNameserverChangeValidateAndGrant(t *testing.T) {
 	}
 	if err := p.Revalidate(granted, ExternalActionRec{Target: custom}, false); err == nil {
 		t.Fatal("an unapproved change was allowed")
+	}
+}
+
+func TestExpandNameserverPlanStepTargetPinsRevision(t *testing.T) {
+	st := planStore(t)
+	cfg := namecheap.Config{ApiUser: "acct", ClientIP: "203.0.113.10", Allow: []string{namecheap.OpRead, namecheap.OpNSWrite}}
+	if err := st.AddSecret(SecretRec{ID: "nc", Kind: namecheap.Kind, Namecheap: &cfg, Value: "key", Workers: []string{"demo"}, GatewayOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	const getList = `<?xml version="1.0"?><ApiResponse Status="OK"><Errors/><CommandResponse Type="x"><DomainDNSGetListResult Domain="example.com" IsUsingOurDNS="false"><Nameserver>ns1.old.com</Nameserver><Nameserver>ns2.old.com</Nameserver></DomainDNSGetListResult></CommandResponse></ApiResponse>`
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(getList)), Header: http.Header{}}, nil
+	})}
+	target := json.RawMessage(`{"domain":"example.com","host":"api.namecheap.com","mode":"custom","nameservers":["ns1.cloudflare.com","ns2.cloudflare.com"]}`)
+	out, err := st.ExpandPlanStepTarget(context.Background(), client, ProviderNamecheap, ActionSetNameservers, "nc", target)
+	if err != nil {
+		t.Fatalf("expand: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if rev, _ := got["baseRevision"].(string); rev == "" {
+		t.Fatalf("baseRevision not pinned: %s", out)
 	}
 }
 
