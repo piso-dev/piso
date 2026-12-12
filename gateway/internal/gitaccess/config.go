@@ -20,11 +20,15 @@ type Config struct {
 	AllowRepoCreationWithoutApproval bool `json:"allowRepoCreationWithoutApproval,omitempty"`
 	// AllowActionsSecrets is a default-deny opt-in. A plan step that writes
 	// repository Actions secrets is refused unless the connection enables it.
-	AllowActionsSecrets bool              `json:"allowActionsSecrets,omitempty"`
-	Provider            string            `json:"provider"`
-	TokenType           string            `json:"tokenType"`
-	BaseURL             string            `json:"baseURL"`
-	Hints               map[string]string `json:"hints"`
+	AllowActionsSecrets bool `json:"allowActionsSecrets,omitempty"`
+	// AllowActionsVariables is a default-deny opt-in for plaintext repository
+	// Actions variables (for example an image name). A plan step that writes
+	// them is refused unless the connection enables it.
+	AllowActionsVariables bool              `json:"allowActionsVariables,omitempty"`
+	Provider              string            `json:"provider"`
+	TokenType             string            `json:"tokenType"`
+	BaseURL               string            `json:"baseURL"`
+	Hints                 map[string]string `json:"hints"`
 }
 
 // Normalize never contacts the host. Confirming the destination precedes any

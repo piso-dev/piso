@@ -105,6 +105,39 @@ func TestListApplicationsWhitelistsFields(t *testing.T) {
 	}
 }
 
+func TestListServersReadsPublicIPsFromSettings(t *testing.T) {
+	client := transport(func(r *http.Request) (*http.Response, error) {
+		return jsonResponse(200, `[{"uuid":"s1","name":"main","ip":"10.0.0.1","settings":{"public_ipv4":"203.0.113.9","public_ipv6":"2001:db8::1","wildcard_domain":"https://*.example.com","is_cloudflare_tunnel":true}}]`), nil
+	})
+	servers, err := ListServers(context.Background(), client, testConfig(t), "tok")
+	if err != nil || len(servers) != 1 {
+		t.Fatalf("servers=%+v err=%v", servers, err)
+	}
+	s := servers[0]
+	if s.PublicIPv4 != "203.0.113.9" || s.PublicIPv6 != "2001:db8::1" || s.IP != "10.0.0.1" {
+		t.Fatalf("addresses wrong: %+v", s)
+	}
+	if !s.IsCloudflareTunnel || s.WildcardDomain != "https://*.example.com" {
+		t.Fatalf("settings wrong: %+v", s)
+	}
+}
+
+// The history endpoint answers {count, deployments}, not a bare array.
+func TestApplicationDeploymentsDecodesTheEnvelope(t *testing.T) {
+	var path, query string
+	client := transport(func(r *http.Request) (*http.Response, error) {
+		path, query = r.URL.Path, r.URL.RawQuery
+		return jsonResponse(200, `{"count":1,"deployments":[{"deployment_uuid":"dep-1","status":"finished","commit":"abc123","application_id":"app-1"}]}`), nil
+	})
+	deps, err := ApplicationDeployments(context.Background(), client, testConfig(t), "tok", "app-1", 0, 5)
+	if err != nil || len(deps) != 1 || deps[0].DeploymentUUID != "dep-1" || deps[0].Commit != "abc123" {
+		t.Fatalf("deps=%+v err=%v", deps, err)
+	}
+	if path != "/api/v1/deployments/applications/app-1" || !strings.Contains(query, "take=5") {
+		t.Fatalf("path=%q query=%q", path, query)
+	}
+}
+
 func TestRevisionChangesWithTheDeployedCommit(t *testing.T) {
 	base := Application{UUID: "app-1", GitRepository: "r", GitBranch: "main", GitCommitSHA: "abc", BuildPack: "nixpacks", FQDN: "https://web.example.com"}
 	if Revision(base, "cfg") != Revision(base, "cfg") {

@@ -50,7 +50,7 @@ func overlayCoolify(t *testing.T, apps string) *http.Client {
 	t.Helper()
 	var seen []string
 	return coolifyTransport(t, map[string]string{
-		"/api/v1/servers":      `[{"uuid":"srv-app","name":"application-1","ip":"10.0.0.3"}]`,
+		"/api/v1/servers":      `[{"uuid":"srv-app","name":"application-1","ip":"10.0.0.3","settings":{"public_ipv4":"203.0.113.7"}}]`,
 		"/api/v1/projects":     `[{"uuid":"proj-1","name":"acme"}]`,
 		"/api/v1/applications": apps,
 	}, &seen)
@@ -125,11 +125,16 @@ func TestCoolifyServersListOverlaysHostMetrics(t *testing.T) {
 	if strings.Contains(query, "job=") {
 		t.Fatalf("selector must not filter on job, which is integrations/unix: %q", query)
 	}
-	// The raw Coolify ip is still withheld even though the wireguard IP is now
-	// returned.
-	encoded, _ := json.Marshal(listing)
-	if strings.Contains(string(encoded), "10.0.0.3") {
-		t.Fatal("the Coolify-reported ip leaked into the summary")
+	// The Coolify-reported public IP and the internal wireguard IP are both
+	// returned, and they are distinct addresses.
+	if srv.PublicIP != "203.0.113.7" || srv.PublicIPSource != "coolify" {
+		t.Fatalf("public ip = %q source %q", srv.PublicIP, srv.PublicIPSource)
+	}
+	if srv.CoolifyIP != "10.0.0.3" {
+		t.Fatalf("coolify ip = %q", srv.CoolifyIP)
+	}
+	if srv.WireguardIP == srv.PublicIP {
+		t.Fatal("public and internal addresses must be distinct")
 	}
 }
 

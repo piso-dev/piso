@@ -104,6 +104,12 @@ type PlanServer struct {
 	UUID  string   `json:"uuid"`
 	Name  string   `json:"name,omitempty"`
 	Roles []string `json:"roles,omitempty"`
+	// PublicIP is the public IPv4 a plan's DNS step points an A record at.
+	// PublicHost is a stable public hostname a CNAME can target when no public
+	// IP is available. Either may be empty.
+	PublicIP   string `json:"publicIp,omitempty"`
+	PublicIPv6 string `json:"publicIpv6,omitempty"`
+	PublicHost string `json:"publicHost,omitempty"`
 }
 
 // PlanGlobal is one team shared variable the plan may reference. The value is

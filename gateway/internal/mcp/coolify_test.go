@@ -84,7 +84,6 @@ func TestCoolifyToolSurfaceIsPlanOnly(t *testing.T) {
 	}
 }
 
-
 func TestCoolifyServersListSummarisesTopologyAndPorts(t *testing.T) {
 	st := activityStore(t)
 	cfg, err := (coolify.Config{
@@ -106,7 +105,7 @@ func TestCoolifyServersListSummarisesTopologyAndPorts(t *testing.T) {
 	h := New(st, nil, t.TempDir())
 	var seen []string
 	h.CoolifyHTTPClient = coolifyTransport(t, map[string]string{
-		"/api/v1/servers":      `[{"uuid":"srv-app","name":"application-1","ip":"10.0.0.3"}]`,
+		"/api/v1/servers":      `[{"uuid":"srv-app","name":"application-1","ip":"10.0.0.3","settings":{"public_ipv4":"203.0.113.9"}}]`,
 		"/api/v1/projects":     `[{"uuid":"proj-1","name":"acme"}]`,
 		"/api/v1/applications": `[{"uuid":"app1","name":"api","server_id":"srv-app","ports_mappings":"8000:8080","ports_exposes":"8080","description":"storefront API","git_repository":"https://github.com/acme/shop"}]`,
 	}, &seen)
@@ -149,11 +148,49 @@ func TestCoolifyServersListSummarisesTopologyAndPorts(t *testing.T) {
 	if strings.Contains(string(encoded), "real-token") {
 		t.Fatal("token leaked into the server summary")
 	}
-	if strings.Contains(string(encoded), "10.0.0.3") {
-		t.Fatal("server IP leaked into the server summary")
+	if srv.PublicIP != "203.0.113.9" || srv.PublicIPSource != "coolify" {
+		t.Fatalf("public ip missing: %+v", srv)
+	}
+	if srv.CoolifyIP != "10.0.0.3" {
+		t.Fatalf("coolify ip wrong: %+v", srv)
 	}
 	if strings.Contains(string(encoded), `"ip"`) {
 		t.Fatal("raw ip field present in the server summary")
+	}
+}
+
+// A private-network server may expose its public address only through its
+// server ip (a public IP) or its ip being a stable public name. The summary
+// falls back to both, and rejects internal or private values.
+func TestCoolifyServersListFallsBackToServerAddress(t *testing.T) {
+	st := coolifyStore(t, []string{"demo"}, true)
+	var seen []string
+	h := New(st, nil, t.TempDir())
+	h.CoolifyHTTPClient = coolifyTransport(t, map[string]string{
+		"/api/v1/servers":      `[{"uuid":"srv-1","name":"primary","ip":"server.example.com"},{"uuid":"srv-2","name":"app","ip":"203.0.113.9"},{"uuid":"srv-3","name":"db","ip":"10.0.0.2"},{"uuid":"srv-4","name":"local","ip":"host.docker.internal"}]`,
+		"/api/v1/projects":     `[]`,
+		"/api/v1/applications": `[]`,
+	}, &seen)
+	result, rpcErr := h.tools["coolify_servers_list"].Call(store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}, json.RawMessage(`{}`))
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	listing := result.(*coolifyServersListing)
+	byName := map[string]coolifyServerView{}
+	for _, s := range listing.Connections[0].Servers {
+		byName[s.Name] = s
+	}
+	if s := byName["primary"]; s.PublicHost != "server.example.com" || s.PublicHostSource != "serverHost" || s.PublicIP != "" {
+		t.Fatalf("primary = %+v", s)
+	}
+	if s := byName["app"]; s.PublicIP != "203.0.113.9" || s.PublicIPSource != "serverIp" || s.PublicHost != "" {
+		t.Fatalf("app = %+v", s)
+	}
+	if s := byName["db"]; s.PublicIP != "" || s.PublicIPSource != "absent" || s.PublicHost != "" {
+		t.Fatalf("db = %+v", s)
+	}
+	if s := byName["local"]; s.PublicIP != "" || s.PublicHost != "" {
+		t.Fatalf("local = %+v", s)
 	}
 }
 
@@ -178,7 +215,6 @@ func TestCoolifyGlobalEnvListOmitsValues(t *testing.T) {
 		t.Fatalf("a shown-once variable must be marked locked: %+v", listing.Connections[0].Variables[1])
 	}
 }
-
 
 func TestCoolifyInternetDisabled(t *testing.T) {
 	h := New(coolifyStore(t, []string{"demo"}, true), nil, t.TempDir())

@@ -40,37 +40,53 @@ func (h *Handler) registerCloudflare() {
 		Call:        h.toolCloudflareBucketsList,
 	})
 	h.Register(Tool{
-		Name:        "cloudflare_r2_bucket_propose",
-		Description: "Propose creating an R2 bucket, for a human to approve in the dashboard. R2 bucket names are unique across all Cloudflare accounts and a bucket cannot be renamed, so the name you send is the name that is created. The proposal is refused if the connection does not permit creating buckets. This does not create anything; use cloudflare_r2_bucket_status to follow the decision.",
+		Name:        "cloudflare_dns_get",
+		Description: "Read one zone's DNS records and the revision of the full observed set, so a cloudflare/dns_records plan step can pin its baseRevision. Give zone (name) or zoneId. The returned records are the managed set, without the zone's own NS and SOA records, which a plan step neither names nor deletes. Read-only; no API token is returned.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"bucket":       map[string]any{"type": "string", "description": "Bucket name: 3-63 lowercase letters, digits and hyphens, beginning and ending with a letter or digit"},
-				"location":     map[string]any{"type": "string", "description": "Optional location hint: auto (default), wnam, enam, weur, eeur, apac, or oc"},
-				"rationale":    map[string]any{"type": "string", "description": "Why the bucket is wanted, in one or two plain sentences"},
-				"requestId":    map[string]any{"type": "string", "description": "Idempotency key. Repeating it with the same payload returns the same proposal."},
-				"connectionId": map[string]any{"type": "string", "description": "Optional Cloudflare connection id. Required only when more than one connection is assigned to this worker."},
+				"zone":         map[string]any{"type": "string", "description": "Zone name, for example example.com."},
+				"zoneId":       map[string]any{"type": "string", "description": "Zone id, from cloudflare_zones_list."},
+				"connectionId": map[string]any{"type": "string", "description": "Optional Cloudflare connection id. Required only when more than one is assigned to this worker."},
 			},
-			"required":             []string{"bucket", "rationale", "requestId"},
 			"additionalProperties": false,
 		},
-		Call: h.toolCloudflareBucketPropose,
+		Call: h.toolCloudflareDNSGet,
 	})
 	h.Register(Tool{
-		Name:        "cloudflare_r2_bucket_status",
-		Description: "Read the state of bucket creations this worker proposed: pending, applied, failed, rejected, or unknown, with any error. Pass id or requestId for one, or neither to list the worker's own proposals, newest first. Read-only.",
+		Name:        "cloudflare_dns_propose",
+		Description: "Propose a delta change to a zone's DNS records, for a human to approve in the dashboard. Send only the records that change (add, set, remove); the gateway reads the live zone, applies the ops, and stores the resulting managed set. If the zone changes before a human approves, the write is refused rather than applied over it. This does not write anything; use cloudflare_dns_status to follow the decision.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"id":        map[string]any{"type": "string", "description": "Proposal id returned by cloudflare_r2_bucket_propose"},
+				"zone":         map[string]any{"type": "string", "description": "Zone name, for example example.com."},
+				"zoneId":       map[string]any{"type": "string", "description": "Zone id, from cloudflare_zones_list."},
+				"ops":          map[string]any{"type": "array", "description": "The changes to apply. Records no op names are preserved.", "items": cloudflareOpSchema()},
+				"rationale":    map[string]any{"type": "string", "description": "Why the change is wanted, in one or two plain sentences"},
+				"requestId":    map[string]any{"type": "string", "description": "Idempotency key. Repeating it with the same payload returns the same proposal."},
+				"connectionId": map[string]any{"type": "string", "description": "Optional Cloudflare connection id. Required only when more than one is assigned to this worker."},
+			},
+			"required":             []string{"ops", "rationale", "requestId"},
+			"additionalProperties": false,
+		},
+		Call: h.toolCloudflareDNSPropose,
+	})
+	h.Register(Tool{
+		Name:        "cloudflare_dns_status",
+		Description: "Read the state of DNS changes this worker proposed: pending, applied, failed, rejected, or unknown, with the difference each one carries and any error. Pass id or requestId for one, or neither to list the worker's own proposals, newest first. Read-only.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":        map[string]any{"type": "string", "description": "Proposal id returned by cloudflare_dns_propose"},
 				"requestId": map[string]any{"type": "string", "description": "The requestId the proposal was made with"},
 			},
 			"additionalProperties": false,
 		},
-		Call: h.toolCloudflareBucketStatus,
+		Call: h.toolCloudflareDNSStatus,
 	})
-	// DNS-record and Cloudflare Registrar tools are out of this slice. A DNS
-	// step is added through deployment_plan_step_add with its own target.
+	// Cloudflare Registrar tools are out of this slice. A bucket is created
+	// with the cloudflare/r2_bucket_create plan step; a DNS change with
+	// cloudflare/dns_records.
 }
 
 // CloudflareZoneListing is the zones_list result: one entry per connection, so
@@ -232,47 +248,174 @@ func (h *Handler) toolCloudflareBucketsList(caller store.WorkerRec, args json.Ra
 	return out, nil
 }
 
-// CloudflareBucketProposal is the worker's view of a proposed bucket creation.
-type CloudflareBucketProposal struct {
-	ID           string             `json:"id"`
-	Status       string             `json:"status"`
-	ConnectionID string             `json:"connectionId"`
-	AccountID    string             `json:"accountId"`
-	Bucket       string             `json:"bucket"`
-	Location     string             `json:"location"`
-	Rationale    string             `json:"rationale"`
-	Revision     int                `json:"revision"`
-	Existed      bool               `json:"existed,omitempty"`
-	Retryable    bool               `json:"retryable,omitempty"`
-	Error        string             `json:"error,omitempty"`
-	Result       *cloudflare.Bucket `json:"result,omitempty"`
-	CreatedAt    time.Time          `json:"createdAt"`
-	UpdatedAt    time.Time          `json:"updatedAt"`
+// CloudflareDNSListing is the cloudflare_dns_get result: one entry per matching
+// zone. Records is the managed set, without the zone's own NS and SOA records,
+// because a cloudflare/dns_records plan step neither names nor deletes them.
+// Revision is the digest of the full observed set, which is exactly what the
+// plan step pins as baseRevision.
+type CloudflareDNSListing struct {
+	Zones    []CloudflareDNSZone `json:"zones"`
+	Complete bool                `json:"complete"`
+	Errors   []CloudflareError   `json:"errors"`
 }
 
-func cloudflareProposalView(r store.R2BucketChangeRec) CloudflareBucketProposal {
-	return CloudflareBucketProposal{ID: r.ID, Status: r.Status, ConnectionID: r.ConnectionID, AccountID: r.AccountID, Bucket: r.Bucket, Location: r.Location, Rationale: r.Rationale, Revision: r.Revision, Existed: r.Existed, Retryable: r.Retryable, Error: r.Error, Result: r.Result, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
+type CloudflareDNSZone struct {
+	ConnectionID string                 `json:"connectionId"`
+	AccountID    string                 `json:"accountId"`
+	ZoneID       string                 `json:"zoneId"`
+	Zone         string                 `json:"zone"`
+	Revision     string                 `json:"revision"`
+	Records      []cloudflare.DNSRecord `json:"records"`
+	Truncated    bool                   `json:"truncated,omitempty"`
 }
 
-func (h *Handler) toolCloudflareBucketPropose(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+// toolCloudflareDNSGet reads a zone's records and the revision of the set. The
+// agent passes the revision back as baseRevision and the managed records as the
+// desired set of a cloudflare/dns_records plan step.
+func (h *Handler) toolCloudflareDNSGet(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
 	var in struct {
-		Bucket       string `json:"bucket"`
-		Location     string `json:"location"`
-		Rationale    string `json:"rationale"`
-		RequestID    string `json:"requestId"`
+		Zone         string `json:"zone"`
+		ZoneID       string `json:"zoneId"`
 		ConnectionID string `json:"connectionId"`
 	}
 	if err := cloudflareArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(in.Bucket) == "" {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "bucket is required"}
+	zone := strings.TrimSpace(in.Zone)
+	zoneID := strings.TrimSpace(in.ZoneID)
+	if zone == "" && zoneID == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "zone or zoneId is required"}
 	}
-	if err := cloudflare.ValidateBucketName(in.Bucket); err != nil {
-		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
+	if caller.InternetDisabled {
+		return nil, &rpcError{Code: codeServer, Message: "internet access is disabled for this worker"}
 	}
-	if err := cloudflare.ValidateLocation(in.Location); err != nil {
-		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
+	if h.Store == nil {
+		return nil, &rpcError{Code: codeInternal, Message: "Cloudflare access unavailable"}
+	}
+	conns := h.cloudflareConnections(caller)
+	if in.ConnectionID != "" {
+		rec, rpcErr := h.cloudflareConnectionFor(caller, in.ConnectionID)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		conns = []store.SecretRec{rec}
+	}
+	out := CloudflareDNSListing{Complete: true, Zones: []CloudflareDNSZone{}, Errors: []CloudflareError{}}
+	ctx, cancel := context.WithTimeout(context.Background(), cloudflare.Timeout)
+	defer cancel()
+	for _, rec := range conns {
+		cfg, err := rec.Cloudflare.Normalize()
+		if err != nil {
+			out.Complete = false
+			out.Errors = append(out.Errors, CloudflareError{rec.ID, err.Error()})
+			continue
+		}
+		zones, err := cloudflare.ListZones(ctx, h.CloudflareHTTPClient, cfg, rec.Value)
+		if err != nil {
+			out.Complete = false
+			out.Errors = append(out.Errors, CloudflareError{rec.ID, err.Error()})
+			continue
+		}
+		for _, z := range zones.Zones {
+			if zoneID != "" && z.ID != zoneID {
+				continue
+			}
+			if zone != "" && !strings.EqualFold(z.Name, zone) {
+				continue
+			}
+			records, truncated, err := cloudflare.ListDNSRecords(ctx, h.CloudflareHTTPClient, cfg, rec.Value, z.ID)
+			if err != nil {
+				out.Complete = false
+				out.Errors = append(out.Errors, CloudflareError{rec.ID, err.Error()})
+				continue
+			}
+			managed := make([]cloudflare.DNSRecord, 0, len(records))
+			for _, r := range records {
+				if !cloudflare.ManagedByCloudflare(r.Type) {
+					managed = append(managed, r)
+				}
+			}
+			out.Zones = append(out.Zones, CloudflareDNSZone{
+				ConnectionID: rec.ID, AccountID: cfg.AccountID,
+				ZoneID: z.ID, Zone: z.Name,
+				Revision: cloudflare.RecordsRevision(records),
+				Records:  managed, Truncated: truncated,
+			})
+		}
+	}
+	return out, nil
+}
+
+// CloudflareDNSProposal is the worker's view of a proposed DNS change. No API
+// token or raw provider object is part of it.
+type CloudflareDNSProposal struct {
+	ID           string                    `json:"id"`
+	Status       string                    `json:"status"`
+	ConnectionID string                    `json:"connectionId"`
+	ZoneID       string                    `json:"zoneId"`
+	Zone         string                    `json:"zone"`
+	BaseRevision string                    `json:"baseRevision"`
+	Changes      []store.CFDNSRecordChange `json:"changes"`
+	Records      []cloudflare.DNSRecord    `json:"records"`
+	Revision     int                       `json:"revision"`
+	Retryable    bool                      `json:"retryable,omitempty"`
+	Error        string                    `json:"error,omitempty"`
+	CreatedAt    time.Time                 `json:"createdAt"`
+	UpdatedAt    time.Time                 `json:"updatedAt"`
+}
+
+func cloudflareOpSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"op":       map[string]any{"type": "string", "enum": []string{"add", "set", "remove"}},
+			"type":     map[string]any{"type": "string", "description": "A, AAAA, CNAME, TXT, MX, and so on."},
+			"name":     map[string]any{"type": "string", "description": "@ for the zone itself, otherwise the label."},
+			"value":    map[string]any{"type": "string", "description": "The record content. Required for add and set."},
+			"ttl":      map[string]any{"type": "integer", "description": "TTL in seconds. 1 means automatic."},
+			"proxied":  map[string]any{"type": "boolean"},
+			"priority": map[string]any{"type": "integer"},
+		},
+		"required": []string{"op", "type", "name"},
+	}
+}
+
+func cloudflareDNSProposalView(r store.CloudflareDNSRecordRec) CloudflareDNSProposal {
+	changes := r.Changes
+	if changes == nil {
+		changes = []store.CFDNSRecordChange{}
+	}
+	records := r.Records
+	if records == nil {
+		records = []cloudflare.DNSRecord{}
+	}
+	return CloudflareDNSProposal{
+		ID: r.ID, Status: r.Status, ConnectionID: r.ConnectionID,
+		ZoneID: r.ZoneID, Zone: r.Zone, BaseRevision: r.BaseRevision,
+		Changes: changes, Records: records, Revision: r.Revision,
+		Retryable: r.Retryable, Error: r.Error, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+	}
+}
+
+func (h *Handler) toolCloudflareDNSPropose(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		Zone         string          `json:"zone"`
+		ZoneID       string          `json:"zoneId"`
+		Ops          []cloudflare.Op `json:"ops"`
+		Rationale    string          `json:"rationale"`
+		RequestID    string          `json:"requestId"`
+		ConnectionID string          `json:"connectionId"`
+	}
+	if err := cloudflareArgs(args, &in); err != nil {
+		return nil, err
+	}
+	zone := strings.TrimSpace(in.Zone)
+	zoneID := strings.TrimSpace(in.ZoneID)
+	if zone == "" && zoneID == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "zone or zoneId is required"}
+	}
+	if len(in.Ops) == 0 {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "at least one op is required; use add, set or remove"}
 	}
 	if caller.InternetDisabled {
 		return nil, &rpcError{Code: codeServer, Message: "internet access is disabled for this worker"}
@@ -284,14 +427,62 @@ func (h *Handler) toolCloudflareBucketPropose(caller store.WorkerRec, args json.
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	proposal, _, err := h.Store.ProposeR2Bucket(caller, in.RequestID, rec.ID, in.Bucket, in.Location, in.Rationale)
+	cfg, err := rec.Cloudflare.Normalize()
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	if !cfg.Permits(cloudflare.OpDNSWrite) {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "the Cloudflare connection does not permit DNS changes"}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cloudflare.Timeout)
+	defer cancel()
+	zones, err := cloudflare.ListZones(ctx, h.CloudflareHTTPClient, cfg, rec.Value)
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	var match cloudflare.Zone
+	found := false
+	for _, cand := range zones.Zones {
+		if zoneID != "" && cand.ID == zoneID {
+			match, found = cand, true
+			break
+		}
+		if zone != "" && strings.EqualFold(cand.Name, zone) {
+			match, found = cand, true
+			break
+		}
+	}
+	if !found {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "no zone matches; check cloudflare_zones_list"}
+	}
+	observed, truncated, err := cloudflare.ListDNSRecords(ctx, h.CloudflareHTTPClient, cfg, rec.Value, match.ID)
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	if truncated {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "the zone has more records than the gateway reads in one pass; not proposing a change"}
+	}
+	managed := make([]cloudflare.DNSRecord, 0, len(observed))
+	for _, r := range observed {
+		if !cloudflare.ManagedByCloudflare(r.Type) {
+			managed = append(managed, r)
+		}
+	}
+	desired, err := cloudflare.ApplyOps(managed, in.Ops)
 	if err != nil {
 		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
 	}
-	return cloudflareProposalView(proposal), nil
+	if cloudflare.RecordsRevision(managed) == cloudflare.RecordsRevision(desired) {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "the ops leave the zone unchanged; there is nothing to approve"}
+	}
+	proposal, _, err := h.Store.ProposeCloudflareDNSRecords(caller, in.RequestID, rec.ID, match.ID, match.Name, cloudflare.RecordsRevision(observed), observed, desired, in.Rationale)
+	if err != nil {
+		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
+	}
+	return cloudflareDNSProposalView(proposal), nil
 }
 
-func (h *Handler) toolCloudflareBucketStatus(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+func (h *Handler) toolCloudflareDNSStatus(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
 	var in struct {
 		ID        string `json:"id"`
 		RequestID string `json:"requestId"`
@@ -304,21 +495,19 @@ func (h *Handler) toolCloudflareBucketStatus(caller store.WorkerRec, args json.R
 	if h.Store == nil {
 		return nil, &rpcError{Code: codeInternal, Message: "Cloudflare access unavailable"}
 	}
-	out := []CloudflareBucketProposal{}
-	for _, r := range h.Store.R2BucketChanges() {
-		// A proposal belongs to the worker that made it, or to whoever now holds
-		// that worker's slug after a restart.
+	out := []CloudflareDNSProposal{}
+	for _, r := range h.Store.CloudflareDNSRecordChanges() {
 		if r.Worker != caller.Name && r.Slug != caller.Slug {
 			continue
 		}
 		if in.ID != "" && r.ID != in.ID || in.RequestID != "" && r.RequestID != in.RequestID {
 			continue
 		}
-		out = append(out, cloudflareProposalView(r))
+		out = append(out, cloudflareDNSProposalView(r))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	if (in.ID != "" || in.RequestID != "") && len(out) == 0 {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "no bucket request with that id belongs to this worker"}
+		return nil, &rpcError{Code: codeInvalidParams, Message: "no DNS change with that id belongs to this worker"}
 	}
-	return map[string]any{"requests": out}, nil
+	return map[string]any{"changes": out}, nil
 }

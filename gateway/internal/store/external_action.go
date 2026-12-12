@@ -32,22 +32,27 @@ const (
 	ProviderNamecheap  = "namecheap"
 	ProviderCloudflare = "cloudflare"
 
-	ActionCreateRepo        = "create_repo"
-	ActionSetActionsSecrets = "set_actions_secrets"
-	ActionDeploy            = "deploy"
-	ActionRestart           = "restart"
-	ActionCancel            = "cancel"
-	ActionSetCommit         = "set_commit"
-	ActionSetEnv            = "set_env"
-	ActionDeleteEnv         = "delete_env"
-	ActionCreateApp         = "create_app"
-	ActionDeleteApp         = "delete_app"
-	ActionCreateProject     = "create_project"
-	ActionCreateComposeApp  = "create_compose_app"
-	ActionSetEnvMany        = "set_env_many"
-	ActionCreateDB          = "create_db"
-	ActionDeleteDB          = "delete_db"
-	ActionSetHosts          = "dns_set_hosts"
+	ActionCreateRepo          = "create_repo"
+	ActionSetActionsSecrets   = "set_actions_secrets"
+	ActionSetActionsVariables = "set_actions_variables"
+	ActionWaitMerge           = "wait_merge"
+	ActionWaitImage           = "wait_image"
+	ActionWaitCI              = "wait_ci"
+	ActionReadApp             = "read_app"
+	ActionDeploy              = "deploy"
+	ActionRestart             = "restart"
+	ActionCancel              = "cancel"
+	ActionSetCommit           = "set_commit"
+	ActionSetEnv              = "set_env"
+	ActionDeleteEnv           = "delete_env"
+	ActionCreateApp           = "create_app"
+	ActionDeleteApp           = "delete_app"
+	ActionCreateProject       = "create_project"
+	ActionCreateComposeApp    = "create_compose_app"
+	ActionSetEnvMany          = "set_env_many"
+	ActionCreateDB            = "create_db"
+	ActionDeleteDB            = "delete_db"
+	ActionSetHosts            = "dns_set_hosts"
 
 	ActionZoneCreate     = "zone_create"
 	ActionDNSRecords     = "dns_records"
@@ -138,6 +143,25 @@ type RawTargetValidator interface {
 }
 
 // ExternalActionsForPlan returns a plan's steps in order.
+// ExpandPlanStepTarget lets a provider expand a delta target at authoring time.
+// It returns the target unchanged when the provider has no expander, so a
+// caller can call it unconditionally.
+func (s *Store) ExpandPlanStepTarget(ctx context.Context, client *http.Client, provider, action, connectionID string, target json.RawMessage) (json.RawMessage, error) {
+	p, ok := lookupActionProvider(provider, action)
+	if !ok {
+		return target, nil
+	}
+	ex, ok := p.(TargetExpander)
+	if !ok {
+		return target, nil
+	}
+	secret, ok := s.SecretByID(connectionID)
+	if !ok {
+		return nil, fmt.Errorf("connection is unavailable")
+	}
+	return ex.ExpandTarget(ctx, client, secret, target)
+}
+
 func (s *Store) ExternalActionsForPlan(planID string) []ExternalActionRec {
 	out := []ExternalActionRec{}
 	for _, r := range s.ExternalActions() {
@@ -212,6 +236,27 @@ type PollState struct {
 	Running bool   // still in progress
 	Failed  bool   // terminal failure
 	Detail  string // human-readable outcome
+	// Result, when set on a successful poll, becomes the step result. It lets a
+	// gate report the artifact it observed, for example the merged commit.
+	Result json.RawMessage
+}
+
+// TargetExpander is an optional interface. The plan-step authoring path calls
+// it to expand a delta target into the full target that will be pinned, so the
+// gateway does the read at authoring time and the approval is of the exact
+// resulting set. A provider that does not implement it stores its target
+// unchanged.
+type TargetExpander interface {
+	ExpandTarget(ctx context.Context, client *http.Client, secret SecretRec, target json.RawMessage) (json.RawMessage, error)
+}
+
+// GateProvider is a read-only step that pauses a plan until an external
+// condition holds. The executor polls it like a tracked operation, and the
+// plan reads as waiting while it does. It performs no mutation.
+type GateProvider interface {
+	ActionProvider
+	// Gate marks the provider as a wait condition rather than a mutation.
+	Gate() bool
 }
 
 var actionProviders = map[string]ActionProvider{}
@@ -509,7 +554,11 @@ func (s *Store) PollExternalAction(ctx context.Context, client *http.Client, id 
 		saved, perr := s.persistOutcome(id, rec, nil, &ActionError{Retryable: false, Err: fmt.Errorf("%s", state.Detail)})
 		return saved, true, perr
 	}
-	saved, perr := s.persistOutcome(id, rec, rec.Result, nil)
+	result := rec.Result
+	if len(state.Result) > 0 {
+		result = state.Result
+	}
+	saved, perr := s.persistOutcome(id, rec, result, nil)
 	return saved, true, perr
 }
 

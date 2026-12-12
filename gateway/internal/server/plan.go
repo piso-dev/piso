@@ -3,7 +3,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"log"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"piso/gateway/internal/store"
@@ -15,30 +18,30 @@ import (
 // them.
 
 type planView struct {
-	ID         string            `json:"id"`
-	Worker     string            `json:"worker"`
-	Slug       string            `json:"slug"`
-	Status     string            `json:"status"`
-	Version    int               `json:"version"`
-	Steps      []planStepView    `json:"steps"`
-	AllDone    bool              `json:"allDone"`
-	LastAction store.PlanAction  `json:"lastAction,omitempty"`
+	ID         string           `json:"id"`
+	Worker     string           `json:"worker"`
+	Slug       string           `json:"slug"`
+	Status     string           `json:"status"`
+	Version    int              `json:"version"`
+	Steps      []planStepView   `json:"steps"`
+	AllDone    bool             `json:"allDone"`
+	LastAction store.PlanAction `json:"lastAction,omitempty"`
 }
 
 type planStepView struct {
-	ID       string               `json:"id"`
-	Provider string               `json:"provider"`
-	Action   string               `json:"action"`
-	Title    string               `json:"title"`
-	Order    int                  `json:"order"`
-	State    string               `json:"state"`
-	Reason   string               `json:"reason,omitempty"`
-	Error    string               `json:"error,omitempty"`
-	Retryable bool                `json:"retryable,omitempty"`
-	CanRun   bool                 `json:"canRun"`
-	Inputs   []store.PlanStepInput  `json:"inputs,omitempty"`
-	Outputs  []store.PlanStepOutput `json:"outputs,omitempty"`
-	Result   json.RawMessage      `json:"result,omitempty"`
+	ID        string                 `json:"id"`
+	Provider  string                 `json:"provider"`
+	Action    string                 `json:"action"`
+	Title     string                 `json:"title"`
+	Order     int                    `json:"order"`
+	State     string                 `json:"state"`
+	Reason    string                 `json:"reason,omitempty"`
+	Error     string                 `json:"error,omitempty"`
+	Retryable bool                   `json:"retryable,omitempty"`
+	CanRun    bool                   `json:"canRun"`
+	Inputs    []store.PlanStepInput  `json:"inputs,omitempty"`
+	Outputs   []store.PlanStepOutput `json:"outputs,omitempty"`
+	Result    json.RawMessage        `json:"result,omitempty"`
 }
 
 func (s *Server) planView(plan store.PlanRec) planView {
@@ -228,11 +231,32 @@ func (s *Server) handlePlanReject(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"deleted": true, "redirect": "#/tasks"})
 }
 
+// nudgePlanFailure wakes the session that authored a failed plan with the
+// failing step and its error, which carries the bounded provider detail (for
+// example a CI log tail). It is idempotent by plan id and step revision, so a
+// second pass does not enqueue twice.
+func (s *Server) nudgePlanFailure(plan store.PlanRec, step store.ExternalActionRec, reason string) {
+	if plan.Session == "" || plan.Worker == "" {
+		return
+	}
+	label := step.StepTitle
+	if label == "" {
+		label = step.Action
+	}
+	if label == "" {
+		label = step.ID
+	}
+	text := fmt.Sprintf("Plan %s failed at step %q: %s", plan.ID, label, strings.TrimSpace(reason))
+	if _, err := s.Nudge(NudgeRequest{Worker: plan.Worker, Session: plan.Session, Kind: "prompt", Text: text, Key: "plan-fail-" + plan.ID + "-" + strconv.Itoa(step.Revision)}); err != nil {
+		log.Printf("plan %s: failure nudge: %v", plan.ID, err)
+	}
+}
+
 // runPlanPass walks every running plan and advances its first unfinished step.
 // It is called from the external-action loop so a restart resumes.
 func (s *Server) runPlanPass(ctx context.Context) {
 	for _, plan := range s.Store.Plans() {
-		if plan.Status != store.PlanStatusRunning {
+		if plan.Status != store.PlanStatusRunning && plan.Status != store.PlanStatusWaiting {
 			continue
 		}
 		steps := s.Store.ExternalActionsForPlan(plan.ID)
@@ -247,12 +271,23 @@ func (s *Server) runPlanPass(ctx context.Context) {
 			continue
 		}
 		step := *current
+		// A gate pauses the plan on an external condition with no human
+		// action. The executor keeps polling it; the plan resumes when it opens.
+		if store.GateWaiting(step) {
+			s.Store.PlanSetWaiting(plan.ID)
+			continue
+		}
+		if plan.Status == store.PlanStatusWaiting {
+			s.Store.PlanSetResumed(plan.ID)
+		}
 		if step.Status == store.ActionStatusUnknown {
 			s.Store.PlanSetStatus(plan.ID, store.PlanStatusFailed, "unknown")
+			s.nudgePlanFailure(plan, step, "the outcome is unknown: "+step.Error)
 			continue
 		}
 		if step.Status == store.ActionStatusFailed && !step.Retryable {
 			s.Store.PlanSetStatus(plan.ID, store.PlanStatusFailed, "failed")
+			s.nudgePlanFailure(plan, step, step.Error)
 			continue
 		}
 		if step.Status == store.ActionStatusApproved {

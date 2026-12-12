@@ -646,7 +646,13 @@ func resolveServerRef(ctx context.Context, s *Server, cfg coolify.Config, token,
 	}
 	planCtx := coolify.PlanContext{}
 	for _, srv := range servers {
-		entry := coolify.PlanServer{UUID: srv.UUID, Name: srv.Name}
+		entry := coolify.PlanServer{UUID: srv.UUID, Name: srv.Name, PublicIP: srv.PublicIPv4, PublicIPv6: srv.PublicIPv6}
+		if entry.PublicIP == "" && coolify.IsPublicIPv4(srv.IP) {
+			entry.PublicIP = strings.TrimSpace(srv.IP)
+		}
+		if entry.PublicIP == "" {
+			entry.PublicHost = coolify.ServerHost(srv.IP)
+		}
 		if topo, ok := cfg.ServerTopology(srv.UUID); ok {
 			for _, role := range topo.Roles {
 				entry.Roles = append(entry.Roles, role.Name)

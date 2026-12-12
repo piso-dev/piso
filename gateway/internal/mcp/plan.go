@@ -1,7 +1,10 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"time"
 
 	"piso/gateway/internal/store"
 )
@@ -42,16 +45,20 @@ func (h *Handler) registerPlan() {
 	})
 	h.Register(Tool{
 		Name:        "deployment_plan_create",
-		Description: "Create an empty draft plan. Add steps with deployment_plan_step_add. Idempotent by requestId.",
+		Description: "Create an empty draft plan. Add steps with deployment_plan_step_add. Idempotent by requestId. Pass session (your pi session id) so a plan failure can wake this session with the failing step and its error.",
 		InputSchema: map[string]any{
-			"type": "object", "properties": map[string]any{"requestId": map[string]any{"type": "string"}},
+			"type": "object",
+			"properties": map[string]any{
+				"requestId": map[string]any{"type": "string"},
+				"session":   map[string]any{"type": "string", "description": "The pi session id to wake if the plan fails, for example tg-..., wn-... or ctl-...."},
+			},
 			"required": []string{"requestId"}, "additionalProperties": false,
 		},
 		Write: true, Call: h.toolPlanCreate,
 	})
 	h.Register(Tool{
 		Name:        "deployment_plan_step_add",
-		Description: "Add a step to a draft plan. provider and action name the connector mutation (for example git/create_repo, git/set_actions_secrets, namecheap/register_domain, cloudflare/zone_create, cloudflare/dns_records, cloudflare/r2_bucket_create, cloudflare/r2_credentials, coolify/create_project, coolify/create_compose_app, coolify/set_env, coolify/set_env_many, coolify/deploy). target is the provider's own payload. targets and inputs may reference an earlier step's result with $step:<id>.<field>, a connection secret with $secret:<id>.<name>, or a human value with $input:<name>. git/set_actions_secrets takes {repository, secrets:[{name,value}]}; every value must be a $input: or $secret: reference, and the Git connection must enable Actions-secret writes. Version-fenced.",
+		Description: "Add a step to a draft plan. provider and action name the connector mutation (for example git/create_repo, git/set_actions_secrets, git/set_actions_variables, git/wait_merge, git/wait_image, git/wait_ci, namecheap/register_domain, cloudflare/zone_create, cloudflare/dns_records, cloudflare/r2_bucket_create, cloudflare/r2_credentials, coolify/create_project, coolify/create_compose_app, coolify/read_app, coolify/set_env, coolify/set_env_many, coolify/deploy). target is the provider's own payload. targets and inputs may reference an earlier step's result with $step:<id>.<field>, a connection secret with $secret:<id>.<name>, or a human value with $input:<name>. git/set_actions_secrets takes {repository, secrets:[{name,value}]}; every value must be a $input: or $secret: reference, and the Git connection must enable Actions-secret writes. git/wait_merge takes {repository, branch, timeoutSeconds?} and pauses the plan, polling the branch, until a new commit lands; its result carries the merged commit as $step:<id>.commit. git/wait_image takes {owner, package, version, type?, timeoutSeconds?} and pauses until that package version is published at the Git server; it is the release image gate. coolify/read_app takes {applicationUuid} and returns the live {revision, commit, fqdn, status}, for a release deploy to pin the revision that exists after the image tag is set. git/set_actions_variables takes {repository, variables:[{name,value}]} and upserts plaintext Actions variables (for example an image name); it needs the Git connection's Actions-variables grant. git/wait_ci takes {repository, commit, event?, workflow?, timeoutSeconds?} and pauses the plan until the Actions run for the commit concludes; it succeeds on a green run and fails with a bounded log tail. It is the preferred release gate: a green gateway-owned workflow already implies the image was pushed. Version-fenced.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -65,7 +72,7 @@ func (h *Handler) registerPlan() {
 				"inputs":       map[string]any{"type": "array", "items": map[string]any{"type": "object", "additionalProperties": true}},
 				"outputs":      map[string]any{"type": "array", "items": map[string]any{"type": "object", "additionalProperties": true}},
 			},
-			"required": []string{"id", "expectedVersion", "provider", "action", "target"},
+			"required":             []string{"id", "expectedVersion", "provider", "action", "target"},
 			"additionalProperties": false,
 		},
 		Write: true, Call: h.toolPlanStepAdd,
@@ -91,6 +98,22 @@ func (h *Handler) registerPlan() {
 		},
 		Write: true, Call: h.toolPlanSubmit,
 	})
+}
+
+// planStepClient picks the HTTP client a provider's authoring-time read uses.
+func (h *Handler) planStepClient(provider string) *http.Client {
+	switch provider {
+	case store.ProviderCloudflare:
+		return h.CloudflareHTTPClient
+	case store.ProviderNamecheap:
+		return h.NamecheapHTTPClient
+	case store.ProviderCoolify:
+		return h.CoolifyHTTPClient
+	case store.ProviderGit:
+		return h.GitHTTPClient
+	default:
+		return nil
+	}
 }
 
 func (h *Handler) ownPlanRec(caller store.WorkerRec, id string) (store.PlanRec, *rpcError) {
@@ -179,6 +202,7 @@ func (h *Handler) toolPlanValidate(caller store.WorkerRec, args json.RawMessage)
 func (h *Handler) toolPlanCreate(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
 	var in struct {
 		RequestID string `json:"requestId"`
+		Session   string `json:"session"`
 	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return nil, &rpcError{Code: codeInvalidParams, Message: "invalid arguments"}
@@ -186,7 +210,7 @@ func (h *Handler) toolPlanCreate(caller store.WorkerRec, args json.RawMessage) (
 	if h.Store == nil {
 		return nil, &rpcError{Code: codeInternal, Message: "plans unavailable"}
 	}
-	rec, _, err := h.Store.ProposePlan(caller, in.RequestID)
+	rec, _, err := h.Store.ProposePlan(caller, in.RequestID, in.Session)
 	if err != nil {
 		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
 	}
@@ -195,14 +219,14 @@ func (h *Handler) toolPlanCreate(caller store.WorkerRec, args json.RawMessage) (
 
 func (h *Handler) toolPlanStepAdd(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
 	var in struct {
-		ID              string               `json:"id"`
-		ExpectedVersion int                  `json:"expectedVersion"`
-		Provider        string               `json:"provider"`
-		Action          string               `json:"action"`
-		ConnectionID    string               `json:"connectionId"`
-		Title           string               `json:"title"`
-		Target          json.RawMessage      `json:"target"`
-		Rationale       string               `json:"rationale"`
+		ID              string                 `json:"id"`
+		ExpectedVersion int                    `json:"expectedVersion"`
+		Provider        string                 `json:"provider"`
+		Action          string                 `json:"action"`
+		ConnectionID    string                 `json:"connectionId"`
+		Title           string                 `json:"title"`
+		Target          json.RawMessage        `json:"target"`
+		Rationale       string                 `json:"rationale"`
 		Inputs          []store.PlanStepInput  `json:"inputs"`
 		Outputs         []store.PlanStepOutput `json:"outputs"`
 	}
@@ -212,6 +236,15 @@ func (h *Handler) toolPlanStepAdd(caller store.WorkerRec, args json.RawMessage) 
 	if _, rerr := h.ownPlanRec(caller, in.ID); rerr != nil {
 		return nil, rerr
 	}
+	// A provider may need a read to expand a delta into the pinned target. The
+	// gateway does it here, at authoring, so the approval is of the exact set.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	expanded, eerr := h.Store.ExpandPlanStepTarget(ctx, h.planStepClient(in.Provider), in.Provider, in.Action, in.ConnectionID, in.Target)
+	cancel()
+	if eerr != nil {
+		return nil, &rpcError{Code: codeInvalidParams, Message: eerr.Error()}
+	}
+	in.Target = expanded
 	updated, step, conflict, err := h.Store.PlanAddStep(caller, in.ID, in.ExpectedVersion, in.Provider, in.Action, in.ConnectionID, in.Title, in.Target, in.Rationale, in.Inputs, in.Outputs)
 	if err != nil {
 		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}

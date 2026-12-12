@@ -39,6 +39,9 @@ type cfDNSRecordsTarget struct {
 	BaseRevision string                 `json:"baseRevision"`
 	Records      []cloudflare.DNSRecord `json:"records"`
 	Changes      []CFDNSRecordChange    `json:"changes"`
+	// Ops is the delta form: the caller names only the changes and the gateway
+	// reads the zone and applies them. It is exclusive with Records.
+	Ops []cloudflare.Op `json:"ops,omitempty"`
 }
 
 // cfDNSRecordsResult is what a successful apply leaves behind: the batch
@@ -81,6 +84,9 @@ func (cfDNSRecordsProvider) Validate(target json.RawMessage) error {
 	}
 	if t.BaseRevision == "" {
 		return fmt.Errorf("baseRevision is required: a DNS proposal must pin the zone it was built against")
+	}
+	if len(t.Ops) > 0 {
+		return cloudflare.ValidateOps(t.Ops)
 	}
 	if len(t.Records) == 0 {
 		return fmt.Errorf("a DNS proposal must name at least one record")
@@ -150,7 +156,15 @@ func (cfDNSRecordsProvider) Execute(ctx context.Context, client *http.Client, se
 		return nil, &ActionError{Retryable: false, Err: fmt.Errorf("the zone's records changed after the proposal was made; propose the change again")}
 	}
 
-	batch, err := cfDNSRecordsBatch(observed, t.Records)
+	desired := t.Records
+	if len(t.Ops) > 0 {
+		d, aerr := cloudflare.ApplyOps(managedRecords(observed), t.Ops)
+		if aerr != nil {
+			return nil, &ActionError{Retryable: false, Err: aerr}
+		}
+		desired = d
+	}
+	batch, err := cfDNSRecordsBatch(observed, desired)
 	if err != nil {
 		return nil, &ActionError{Retryable: false, Err: err}
 	}
@@ -178,7 +192,7 @@ func (cfDNSRecordsProvider) Execute(ctx context.Context, client *http.Client, se
 	if truncated {
 		return nil, &ActionError{Retryable: false, Ambiguous: true, Err: fmt.Errorf("%w: DNS was applied but the zone read back short", cloudflare.ErrUnconfirmed)}
 	}
-	if verified := cloudflare.RecordsRevision(managedRecords(after)); verified != cloudflare.RecordsRevision(t.Records) {
+	if verified := cloudflare.RecordsRevision(managedRecords(after)); verified != cloudflare.RecordsRevision(desired) {
 		return nil, &ActionError{Retryable: false, Ambiguous: true, Err: fmt.Errorf("%w: the zone does not match the approved records after applying them", cloudflare.ErrUnconfirmed)}
 	} else {
 		result.Verified = verified
@@ -289,6 +303,38 @@ func CFDNSRecordChanges(observed, desired []cloudflare.DNSRecord) []CFDNSRecordC
 		return out[i].Type < out[j].Type
 	})
 	return out
+}
+
+// ExpandTarget turns a delta into the full record set at authoring time, so the
+// pinned target and its base revision come from one read.
+func (cfDNSRecordsProvider) ExpandTarget(ctx context.Context, client *http.Client, secret SecretRec, target json.RawMessage) (json.RawMessage, error) {
+	t, err := decodeCFDNSRecordsTarget(target)
+	if err != nil {
+		return nil, err
+	}
+	if len(t.Ops) == 0 {
+		return target, nil
+	}
+	cfg, err := secret.Cloudflare.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	observed, truncated, err := cloudflare.ListDNSRecords(ctx, client, cfg, secret.Value, t.ZoneID)
+	if err != nil {
+		return nil, err
+	}
+	if truncated {
+		return nil, fmt.Errorf("the zone has more records than the gateway reads in one pass")
+	}
+	desired, err := cloudflare.ApplyOps(managedRecords(observed), t.Ops)
+	if err != nil {
+		return nil, err
+	}
+	t.Records = desired
+	t.BaseRevision = cloudflare.RecordsRevision(observed)
+	t.Changes = CFDNSRecordChanges(observed, desired)
+	t.Ops = nil
+	return json.Marshal(t)
 }
 
 func init() { registerActionProvider(cfDNSRecordsProvider{}) }

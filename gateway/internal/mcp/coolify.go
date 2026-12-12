@@ -210,16 +210,29 @@ type coolifyConnectionSummary struct {
 }
 
 type coolifyServerView struct {
-	ID                string               `json:"id"`
-	Name              string               `json:"name"`
-	WireguardIP       string               `json:"wireguardIp,omitempty"`
-	WireguardIPSource string               `json:"wireguardIpSource,omitempty"`
-	Reachable         bool                 `json:"reachable"`
-	Roles             []coolify.RoleConfig `json:"roles,omitempty"`
-	Capabilities      []string             `json:"capabilities,omitempty"`
-	Ports             coolifyServerPorts   `json:"ports"`
-	PortsSource       string               `json:"portsSource,omitempty"`
-	Applications      []coolifyServerApp   `json:"applications,omitempty"`
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	WireguardIP       string `json:"wireguardIp,omitempty"`
+	WireguardIPSource string `json:"wireguardIpSource,omitempty"`
+	// PublicIP is the Coolify-reported public IPv4 (settings.public_ipv4), the
+	// DNS target. CoolifyIP is the address Coolify connects over, which may be
+	// internal. WireguardIP above is the internal address a compose writes.
+	PublicIP       string `json:"publicIp,omitempty"`
+	PublicIPv6     string `json:"publicIpv6,omitempty"`
+	PublicIPSource string `json:"publicIpSource,omitempty"`
+	// PublicHost is a stable public hostname for the server, a CNAME target
+	// when no public IP is available (for example the primary server).
+	PublicHost         string               `json:"publicHost,omitempty"`
+	PublicHostSource   string               `json:"publicHostSource,omitempty"`
+	CoolifyIP          string               `json:"coolifyIp,omitempty"`
+	WildcardDomain     string               `json:"wildcardDomain,omitempty"`
+	IsCloudflareTunnel bool                 `json:"isCloudflareTunnel,omitempty"`
+	Reachable          bool                 `json:"reachable"`
+	Roles              []coolify.RoleConfig `json:"roles,omitempty"`
+	Capabilities       []string             `json:"capabilities,omitempty"`
+	Ports              coolifyServerPorts   `json:"ports"`
+	PortsSource        string               `json:"portsSource,omitempty"`
+	Applications       []coolifyServerApp   `json:"applications,omitempty"`
 }
 
 type coolifyServerPorts struct {
@@ -343,11 +356,33 @@ func (h *Handler) toolCoolifyServersList(caller store.WorkerRec, args json.RawMe
 		for _, srv := range servers {
 			apps := byServer[srv.UUID]
 			sort.Slice(apps, func(i, j int) bool { return apps[i].Name < apps[j].Name })
-			// The server is represented by its id and the wireguard IP read from
-			// host metrics; the worker writes that literal address into a compose.
-			// The Coolify-reported ip is still deliberately not carried into the
-			// summary.
-			view := coolifyServerView{ID: srv.UUID, Name: srv.Name, Reachable: srv.UnreachableCount == 0}
+			// The server carries two addresses for two purposes: the public IP is
+			// the Coolify-reported address (the target for a DNS record), and the
+			// wireguard IP read from host metrics is the internal address a worker
+			// writes into a compose.
+			view := coolifyServerView{
+				ID: srv.UUID, Name: srv.Name, Reachable: srv.UnreachableCount == 0,
+				CoolifyIP: srv.IP, PublicIPv6: srv.PublicIPv6,
+				WildcardDomain: srv.WildcardDomain, IsCloudflareTunnel: srv.IsCloudflareTunnel,
+			}
+			switch {
+			case srv.PublicIPv4 != "":
+				view.PublicIP = srv.PublicIPv4
+				view.PublicIPSource = "coolify"
+			case coolify.IsPublicIPv4(srv.IP):
+				// Coolify's own rule: a null public_ipv4 falls back to the server
+				// ip, but only when that ip is a public address.
+				view.PublicIP = strings.TrimSpace(srv.IP)
+				view.PublicIPSource = "serverIp"
+			default:
+				view.PublicIPSource = "absent"
+			}
+			if view.PublicIP == "" {
+				if host := coolify.ServerHost(srv.IP); host != "" {
+					view.PublicHost = host
+					view.PublicHostSource = "serverHost"
+				}
+			}
 			if topo, ok := cfg.ServerTopology(srv.UUID); ok {
 				view.Roles = topo.Roles
 				view.Capabilities = roleNames(topo.Roles)
@@ -754,7 +789,13 @@ func (h *Handler) planContext(caller store.WorkerRec, rec store.DeploymentPlanRe
 		return planCtx, nil, &rpcError{Code: codeServer, Message: err.Error()}
 	}
 	for _, srv := range servers {
-		entry := coolify.PlanServer{UUID: srv.UUID, Name: srv.Name}
+		entry := coolify.PlanServer{UUID: srv.UUID, Name: srv.Name, PublicIP: srv.PublicIPv4, PublicIPv6: srv.PublicIPv6}
+		if entry.PublicIP == "" && coolify.IsPublicIPv4(srv.IP) {
+			entry.PublicIP = strings.TrimSpace(srv.IP)
+		}
+		if entry.PublicIP == "" {
+			entry.PublicHost = coolify.ServerHost(srv.IP)
+		}
 		if topo, ok := cfg.ServerTopology(srv.UUID); ok {
 			for _, role := range topo.Roles {
 				entry.Roles = append(entry.Roles, role.Name)

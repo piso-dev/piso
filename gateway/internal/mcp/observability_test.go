@@ -244,26 +244,35 @@ func TestObservabilityErrorsGetParsesFramesAndTags(t *testing.T) {
 	}
 }
 
-func TestObservabilityDeploymentsResolveTheServiceMap(t *testing.T) {
-	st := activityStore(t)
-	seedObservability(t, st, "co1", observability.ProviderCoolify, "https://coolify.internal", []string{"demo"}, map[string]string{"checkout-api": "uuid-123"})
-	var path string
+// The deployment tools read the Coolify connector, so the same connection that
+// lists servers also answers about applications and history.
+func TestDeploymentsListUsesTheCoolifyConnector(t *testing.T) {
+	st := coolifyStore(t, []string{"demo"}, true)
+	var seen []string
 	h := New(st, nil, t.TempDir())
 	h.Now = fixedNow
-	h.ObservabilityHTTPClient = &http.Client{Transport: obsTransport(func(r *http.Request) (*http.Response, error) {
-		path = r.URL.Path
-		return obsReply(`[{"id":5,"uuid":"dep-1","status":"finished","commit":"abc123"}]`), nil
-	})}
-	result, rpcErr := h.toolDeploymentsList(store.WorkerRec{Slug: "demo"}, json.RawMessage(`{"application":"checkout-api"}`))
+	h.CoolifyHTTPClient = coolifyTransport(t, map[string]string{
+		"/api/v1/applications":                      `[{"uuid":"uuid-123","name":"checkout-api","status":"running"}]`,
+		"/api/v1/deployments/applications/uuid-123": `{"count":1,"deployments":[{"deployment_uuid":"dep-1","status":"finished","commit":"abc123"}]}`,
+	}, &seen)
+	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	result, rpcErr := h.toolDeploymentsList(caller, json.RawMessage(`{"application":"checkout-api"}`))
 	if rpcErr != nil {
 		t.Fatalf("deployments_list: %s", rpcErr.Message)
-	}
-	if path != "/api/v1/deployments/applications/uuid-123" {
-		t.Fatalf("path = %q", path)
 	}
 	out := result.(map[string]any)
 	if out["count"] != 1 {
 		t.Fatalf("count = %v", out["count"])
+	}
+	// The friendly name resolved to a uuid before the history read.
+	resolved := false
+	for _, p := range seen {
+		if strings.HasSuffix(p, "/deployments/applications/uuid-123") {
+			resolved = true
+		}
+	}
+	if !resolved {
+		t.Fatalf("service name was not resolved: paths = %v", seen)
 	}
 }
 

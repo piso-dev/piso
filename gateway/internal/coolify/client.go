@@ -65,7 +65,10 @@ type Application struct {
 	PortsMappings string `json:"portsMappings,omitempty"`
 	ServerUUID    string `json:"serverUuid,omitempty"`
 	ServerName    string `json:"serverName,omitempty"`
-	UpdatedAt     string `json:"updatedAt,omitempty"`
+	// ProjectUUID is the Coolify project the application belongs to. It lets a
+	// create reconcile by name within one project instead of duplicating.
+	ProjectUUID string `json:"projectUuid,omitempty"`
+	UpdatedAt   string `json:"updatedAt,omitempty"`
 	// Revision identifies this exact observed state. A deployment proposal
 	// pins it and the executor refuses to run against a different one.
 	Revision string `json:"revision"`
@@ -80,12 +83,22 @@ type Project struct {
 // Server is the whitelisted view of one Coolify server. Settings, validation
 // logs, and proxy configuration are not part of it.
 type Server struct {
-	UUID             string `json:"uuid"`
-	Name             string `json:"name"`
+	UUID string `json:"uuid"`
+	Name string `json:"name"`
+	// IP is the address Coolify connects over. It may be internal, so it is not
+	// necessarily a DNS target.
 	IP               string `json:"ip,omitempty"`
 	Port             int    `json:"port,omitempty"`
 	ProxyType        string `json:"proxyType,omitempty"`
 	UnreachableCount int    `json:"unreachableCount,omitempty"`
+	// PublicIPv4 and PublicIPv6 come from the server's settings. They are the
+	// addresses DNS should point at.
+	PublicIPv4     string `json:"publicIpv4,omitempty"`
+	PublicIPv6     string `json:"publicIpv6,omitempty"`
+	WildcardDomain string `json:"wildcardDomain,omitempty"`
+	// IsCloudflareTunnel means the server has no direct public IP; its ingress
+	// is a Cloudflare tunnel.
+	IsCloudflareTunnel bool `json:"isCloudflareTunnel,omitempty"`
 }
 
 // Database is the whitelisted view of one Coolify database. Passwords,
@@ -147,6 +160,7 @@ type applicationWire struct {
 	PortsMappings string `json:"ports_mappings"`
 	ServerUUID    string `json:"server_id"`
 	ServerName    string `json:"server_name"`
+	ProjectUUID   string `json:"project_uuid"`
 	UpdatedAt     string `json:"updated_at"`
 	ConfigHash    string `json:"config_hash"`
 }
@@ -166,6 +180,7 @@ func (w applicationWire) view() Application {
 		PortsMappings: w.PortsMappings,
 		ServerUUID:    w.ServerUUID,
 		ServerName:    w.ServerName,
+		ProjectUUID:   w.ProjectUUID,
 		UpdatedAt:     w.UpdatedAt,
 	}
 	a.Revision = Revision(a, w.ConfigHash)
@@ -179,6 +194,12 @@ type serverWire struct {
 	Port             int    `json:"port"`
 	ProxyType        string `json:"proxy_type"`
 	UnreachableCount int    `json:"unreachable_count"`
+	Settings         struct {
+		PublicIPv4         string `json:"public_ipv4"`
+		PublicIPv6         string `json:"public_ipv6"`
+		WildcardDomain     string `json:"wildcard_domain"`
+		IsCloudflareTunnel bool   `json:"is_cloudflare_tunnel"`
+	} `json:"settings"`
 }
 
 type databaseWire struct {
@@ -238,7 +259,18 @@ func ListServers(ctx context.Context, client *http.Client, cfg Config, token str
 	}
 	out := make([]Server, 0, len(wire))
 	for _, w := range wire {
-		out = append(out, Server{UUID: w.UUID, Name: w.Name, IP: w.IP, Port: w.Port, ProxyType: w.ProxyType, UnreachableCount: w.UnreachableCount})
+		out = append(out, Server{
+			UUID:               w.UUID,
+			Name:               w.Name,
+			IP:                 w.IP,
+			Port:               w.Port,
+			ProxyType:          w.ProxyType,
+			UnreachableCount:   w.UnreachableCount,
+			PublicIPv4:         w.Settings.PublicIPv4,
+			PublicIPv6:         w.Settings.PublicIPv6,
+			WildcardDomain:     w.Settings.WildcardDomain,
+			IsCloudflareTunnel: w.Settings.IsCloudflareTunnel,
+		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].UUID < out[j].UUID })
 	return out, nil
@@ -274,6 +306,36 @@ func ListDeployments(ctx context.Context, client *http.Client, cfg Config, token
 		out = append(out, deploymentView(w))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].DeploymentUUID < out[j].DeploymentUUID })
+	return out, nil
+}
+
+// ApplicationDeployments reads one application's deployment history, newest
+// first. It is the history the dashboard shows, not the running-only set that
+// ListDeployments returns.
+func ApplicationDeployments(ctx context.Context, client *http.Client, cfg Config, token, applicationUUID string, skip, take int) ([]Deployment, error) {
+	seg, err := safeSegment(applicationUUID)
+	if err != nil {
+		return nil, err
+	}
+	query := url.Values{}
+	if skip > 0 {
+		query.Set("skip", strconv.Itoa(skip))
+	}
+	if take > 0 {
+		query.Set("take", strconv.Itoa(take))
+	}
+	// The endpoint answers an envelope, not a bare array: {count, deployments}.
+	var envelope struct {
+		Count       int              `json:"count"`
+		Deployments []deploymentWire `json:"deployments"`
+	}
+	if err := call(ctx, client, cfg, token, http.MethodGet, "/deployments/applications/"+seg, query, &envelope); err != nil {
+		return nil, err
+	}
+	out := make([]Deployment, 0, len(envelope.Deployments))
+	for _, w := range envelope.Deployments {
+		out = append(out, deploymentView(w))
+	}
 	return out, nil
 }
 

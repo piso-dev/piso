@@ -16,16 +16,21 @@ import (
 
 const (
 	PlanStatusRunning  = "running"
+	PlanStatusWaiting  = "waiting"
 	PlanStatusBlocked  = "blocked"
 	PlanStatusComplete = "complete"
 )
 
 // PlanRec is one multi-connector plan.
 type PlanRec struct {
-	ID         string     `json:"id"`
-	RequestID  string     `json:"requestId,omitempty"`
-	Worker     string     `json:"worker"`
-	Slug       string     `json:"slug"`
+	ID        string `json:"id"`
+	RequestID string `json:"requestId,omitempty"`
+	Worker    string `json:"worker"`
+	Slug      string `json:"slug"`
+	// Session is the pi session that authored the plan. It is what a failure
+	// notice is addressed to, so the session that must continue is woken rather
+	// than the worker's chat.
+	Session    string     `json:"session,omitempty"`
 	Status     string     `json:"status"`
 	Version    int        `json:"version"`
 	Steps      []string   `json:"steps"`
@@ -63,10 +68,14 @@ func (s *Store) planRecIndexLocked(id string) int {
 
 // ProposePlan creates an empty draft. The worker then adds steps. Idempotent by
 // requestId: a repeated request returns the stored plan.
-func (s *Store) ProposePlan(caller WorkerRec, requestID string) (PlanRec, bool, error) {
+func (s *Store) ProposePlan(caller WorkerRec, requestID, session string) (PlanRec, bool, error) {
 	requestID = strings.TrimSpace(requestID)
 	if requestID == "" || len(requestID) > 128 || strings.ContainsAny(requestID, "\x00\r\n") {
 		return PlanRec{}, false, fmt.Errorf("requestId is required (maximum 128 characters)")
+	}
+	session = strings.TrimSpace(session)
+	if len(session) > 128 || strings.ContainsAny(session, "\x00\r\n") {
+		return PlanRec{}, false, fmt.Errorf("session must be at most 128 characters")
 	}
 	if caller.InternetDisabled {
 		return PlanRec{}, false, fmt.Errorf("internet access is disabled for this worker")
@@ -84,6 +93,7 @@ func (s *Store) ProposePlan(caller WorkerRec, requestID string) (PlanRec, bool, 
 		RequestID:  requestID,
 		Worker:     caller.Name,
 		Slug:       caller.Slug,
+		Session:    session,
 		Status:     PlanStatusDraft,
 		Version:    1,
 		Steps:      []string{},
@@ -262,11 +272,67 @@ func (s *Store) mutatePlanWorker(caller WorkerRec, id string, expectedVersion in
 // PlanSetRunning starts Run all.
 func (s *Store) PlanSetRunning(id string) (PlanRec, error) {
 	return s.applyPlanRec(id, func(rec *PlanRec) error {
-		if rec.Status != PlanStatusSubmitted && rec.Status != PlanStatusBlocked { return fmt.Errorf("a %s plan cannot run", rec.Status) }
+		if rec.Status != PlanStatusSubmitted && rec.Status != PlanStatusBlocked {
+			return fmt.Errorf("a %s plan cannot run", rec.Status)
+		}
 		rec.Status = PlanStatusRunning
 		rec.RunAll = true
 		return nil
 	}, "run_all")
+}
+
+// PlanSetWaiting marks a running plan paused on a gate. RunAll stays true, so
+// the plan resumes by itself when the gate opens. The write is skipped while
+// the plan is already waiting, so polling does not churn the version fence.
+func (s *Store) PlanSetWaiting(id string) (PlanRec, error) {
+	return s.setPlanRunnerStatus(id, PlanStatusWaiting, "waiting")
+}
+
+// PlanSetResumed returns a waiting plan to running once its gate opens.
+func (s *Store) PlanSetResumed(id string) (PlanRec, error) {
+	return s.setPlanRunnerStatus(id, PlanStatusRunning, "resumed")
+}
+
+// setPlanRunnerStatus writes a runner-owned status transition. It is a no-op
+// when the plan is already in the target state.
+func (s *Store) setPlanRunnerStatus(id, status, action string) (PlanRec, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := s.planRecIndexLocked(id)
+	if i < 0 {
+		return PlanRec{}, fmt.Errorf("plan not found")
+	}
+	rec := s.state.Plans[i]
+	if rec.Status == status {
+		return rec, nil
+	}
+	before := rec
+	rec.Status = status
+	rec.Version++
+	rec.LastAction = PlanAction{By: "gateway", Action: action, At: time.Now().UTC()}
+	rec.UpdatedAt = rec.LastAction.At
+	s.state.Plans[i] = rec
+	if err := s.save(); err != nil {
+		s.state.Plans[i] = before
+		return before, fmt.Errorf("could not persist plan")
+	}
+	return rec, nil
+}
+
+// GateWaiting reports whether a step is a gate that is currently polling. The
+// plan reads as waiting while this holds.
+func GateWaiting(rec ExternalActionRec) bool {
+	if rec.PlanID == "" {
+		return false
+	}
+	p, ok := lookupActionProvider(rec.Provider, rec.Action)
+	if !ok {
+		return false
+	}
+	if _, isGate := p.(GateProvider); !isGate {
+		return false
+	}
+	return rec.Status == p.InProgressStatus()
 }
 
 // PlanSetBlocked pauses a Run all that is waiting on a reason.

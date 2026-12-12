@@ -14,7 +14,7 @@ import (
 func TestPlanStepReferenceAndSubmit(t *testing.T) {
 	st := planStore(t)
 	caller := WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
-	plan, created, err := st.ProposePlan(caller, "p1")
+	plan, created, err := st.ProposePlan(caller, "p1", "")
 	if err != nil || !created {
 		t.Fatalf("created=%v err=%v", created, err)
 	}
