@@ -90,6 +90,7 @@ func main() {
 		ctrlAddr       = flag.String("ctrl-listen", envOr("PISO_CTRL_LISTEN", ":8081"), "control plane (UI+API) listen addr")
 		workerAddr     = flag.String("worker-listen", envOr("PISO_WORKER_LISTEN", ":8083"), "worker API listen addr (vpc only)")
 		publicAddr     = flag.String("public-listen", envOr("PISO_PUBLIC_LISTEN", ":8443"), "TLS mux for remote workers (CONNECT + worker API)")
+		webTLSAddr     = flag.String("web-tls-listen", envOr("PISO_WEB_TLS_LISTEN", ":8444"), "TLS web (dashboard + ingress) listen addr")
 		ingressAddr    = flag.String("ingress-listen", envOr("PISO_INGRESS_LISTEN", ":8082"), "ingress reverse proxy listen addr")
 		dnsAddr        = flag.String("dns-listen", envOr("PISO_DNS_LISTEN", ":53"), "application DNS resolver listen addr (piso_dns / internal networks only)")
 		maxLog         = flag.Int("max-log", 5000, "max in-memory log records")
@@ -148,6 +149,11 @@ func main() {
 	go serve("worker-api", *workerAddr, srv.WorkerHandler())
 	go serve("ingress", *ingressAddr, srv.IngressHandler())
 	go serve("egress-proxy", *proxyAddr, h)
+	// The dashboard and ingress over TLS, so a browser gets a secure context.
+	// NIP-07 signers refuse to inject on an insecure origin, and a secure
+	// context also allows the __Host- session cookie. The plain control
+	// listener stays for the CLI and health checks.
+	go servePublicTLS("web-tls", *webTLSAddr, "piso.local", ca, srv.WebHandler())
 	// Application DNS: egress sidecars point their Compose `dns:` at the
 	// gateway (see compose/examples/transparent-egress.yaml), because the
 	// sidecar namespace allows no other upstream. An allowed name maps to a

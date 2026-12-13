@@ -112,9 +112,9 @@ func TestSessionCookieLifecycle(t *testing.T) {
 
 	issue := func() *http.Cookie {
 		w := httptest.NewRecorder()
-		s.issueSession(w, rec.ID, store.CredentialPasskey)
+		s.issueSession(w, httptest.NewRequest(http.MethodGet, "https://dash.example/", nil), rec.ID, store.CredentialPasskey)
 		for _, c := range w.Result().Cookies() {
-			if c.Name == sessionCookie {
+			if isCookieNamed(c, sessionCookieBase) {
 				return c
 			}
 		}
@@ -149,7 +149,7 @@ func TestSessionCookieLifecycle(t *testing.T) {
 		forged := base64.RawURLEncoding.EncodeToString(other) + "." + sig
 		_ = body
 		r := httptest.NewRequest(http.MethodGet, "/", nil)
-		r.AddCookie(&http.Cookie{Name: sessionCookie, Value: forged})
+		r.AddCookie(&http.Cookie{Name: sessionCookieBase, Value: forged})
 		if _, ok := s.readSession(r); ok {
 			t.Fatal("tampered payload must not authenticate")
 		}
@@ -163,7 +163,7 @@ func TestSessionCookieLifecycle(t *testing.T) {
 			bad = sig[:len(sig)-2] + "AA"
 		}
 		r := httptest.NewRequest(http.MethodGet, "/", nil)
-		r.AddCookie(&http.Cookie{Name: sessionCookie, Value: body + "." + bad})
+		r.AddCookie(&http.Cookie{Name: sessionCookieBase, Value: body + "." + bad})
 		if _, ok := s.readSession(r); ok {
 			t.Fatal("tampered signature must not authenticate")
 		}
@@ -178,7 +178,7 @@ func TestSessionCookieLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		r := httptest.NewRequest(http.MethodGet, "/", nil)
-		r.AddCookie(&http.Cookie{Name: sessionCookie, Value: value})
+		r.AddCookie(&http.Cookie{Name: sessionCookieBase, Value: value})
 		if _, ok := s.readSession(r); ok {
 			t.Fatal("expired session must not authenticate")
 		}
@@ -199,10 +199,10 @@ func TestSessionCookieLifecycle(t *testing.T) {
 	t.Run("credential removed", func(t *testing.T) {
 		rec2 := addTestCred(t, s, "second")
 		w := httptest.NewRecorder()
-		s.issueSession(w, rec2.ID, store.CredentialPasskey)
+		s.issueSession(w, httptest.NewRequest(http.MethodGet, "https://dash.example/", nil), rec2.ID, store.CredentialPasskey)
 		var c *http.Cookie
 		for _, got := range w.Result().Cookies() {
-			if got.Name == sessionCookie {
+			if isCookieNamed(got, sessionCookieBase) {
 				c = got
 			}
 		}
@@ -233,7 +233,7 @@ func TestSessionKeyIsPerGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
-	r.AddCookie(&http.Cookie{Name: sessionCookie, Value: value})
+	r.AddCookie(&http.Cookie{Name: sessionCookieBase, Value: value})
 	if _, ok := b.readSession(r); ok {
 		t.Fatal("another gateway's session must not be accepted")
 	}
@@ -299,13 +299,13 @@ func TestDashboardAuthGate(t *testing.T) {
 		return w
 	}
 
-	t.Run("local gateway is unaffected", func(t *testing.T) {
+	t.Run("local gateway is gated", func(t *testing.T) {
 		s := testAuthServer(t)
 		t.Setenv("PISO_DASHBOARD_AUTH", "")
 		t.Setenv("PISO_DASHBOARD_HOST", "")
 		w := render(s, "/api/v1/workers", "127.0.0.1:8080", "127.0.0.1:5555")
-		if w.Code != http.StatusOK {
-			t.Fatalf("loopback request must not need a login, got %d: %s", w.Code, w.Body)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("loopback request must need a login, got %d: %s", w.Code, w.Body)
 		}
 	})
 
@@ -330,19 +330,18 @@ func TestDashboardAuthGate(t *testing.T) {
 		}
 	})
 
-	t.Run("host-side publish is not gated", func(t *testing.T) {
-		// The host reaches its own published port through the bridge, so the
-		// source address is the bridge gateway — inside the trusted subnet. That
-		// address is the host, not the front proxy: asking it for a password
-		// nobody set is the bug this covers.
+	t.Run("host-side publish is gated too", func(t *testing.T) {
+		// The host reaches its own published port through the bridge. The
+		// dashboard is gated everywhere now, so the host signs in like anyone
+		// else; the CLI keeps working through hostauth, not through this gate.
 		bridge, cidr := hostBridgeForTest(t)
 		s := testAuthServer(t)
 		t.Setenv("PISO_TRUSTED_PEER_CIDRS", cidr)
 		t.Setenv("PISO_DASHBOARD_AUTH", "")
 		t.Setenv("PISO_DASHBOARD_HOST", "")
 		w := render(s, "/api/v1/workers", "piso.local", bridge)
-		if w.Code != http.StatusOK {
-			t.Fatalf("host publish from %s must not need a login, got %d (%s): %s",
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("host publish from %s must need a login, got %d (%s): %s",
 				bridge, w.Code, w.Header().Get("X-Piso-Auth"), w.Body)
 		}
 	})
@@ -738,7 +737,7 @@ func TestNostrEnrollThenLogin(t *testing.T) {
 	}
 	var gotSession bool
 	for _, c := range w.Result().Cookies() {
-		if c.Name == sessionCookie && c.Value != "" {
+		if isCookieNamed(c, sessionCookieBase) && c.Value != "" {
 			gotSession = true
 		}
 	}
@@ -825,9 +824,9 @@ func TestSessionSigningKeyNeedsIdentity(t *testing.T) {
 		t.Fatal("a gateway with no identity must not produce a session key")
 	}
 	w := httptest.NewRecorder()
-	s.issueSession(w, "nobody", store.CredentialPasskey)
+	s.issueSession(w, httptest.NewRequest(http.MethodGet, "https://dash.example/", nil), "nobody", store.CredentialPasskey)
 	for _, c := range w.Result().Cookies() {
-		if c.Name == sessionCookie && c.Value != "" {
+		if isCookieNamed(c, sessionCookieBase) && c.Value != "" {
 			t.Fatal("no cookie may be issued without a key")
 		}
 	}
@@ -887,10 +886,10 @@ func TestPasskeyAndNostrCoexist(t *testing.T) {
 	// Either credential opens a session of its own kind.
 	for _, c := range []struct{ rec store.CredentialRec }{{pass}, {nostr}} {
 		w := httptest.NewRecorder()
-		s.issueSession(w, c.rec.ID, c.rec.Kind)
+		s.issueSession(w, httptest.NewRequest(http.MethodGet, "https://dash.example/", nil), c.rec.ID, c.rec.Kind)
 		var cookie *http.Cookie
 		for _, got := range w.Result().Cookies() {
-			if got.Name == sessionCookie {
+			if isCookieNamed(got, sessionCookieBase) {
 				cookie = got
 			}
 		}
@@ -1301,12 +1300,18 @@ func npubFor(pubHex string) (string, error) {
 func cookieFrom(t *testing.T, w *httptest.ResponseRecorder, name string) *http.Cookie {
 	t.Helper()
 	for _, c := range w.Result().Cookies() {
-		if c.Name == name {
+		if isCookieNamed(c, name) {
 			return c
 		}
 	}
 	t.Fatalf("no %s cookie in the response", name)
 	return nil
+}
+
+// isCookieNamed matches a cookie by its base name, with or without the __Host-
+// prefix the HTTPS path adds.
+func isCookieNamed(c *http.Cookie, base string) bool {
+	return c.Name == base || c.Name == "__Host-"+base
 }
 
 // A credential change is authorised by a session *and* a fresh step-up. The
@@ -1325,10 +1330,10 @@ func TestStepUpGate(t *testing.T) {
 	}
 	mint := func(cred string) *http.Cookie {
 		w := httptest.NewRecorder()
-		if err := s.setStepUp(w, cred); err != nil {
+		if err := s.setStepUp(w, httptest.NewRequest(http.MethodPost, "https://dash.example/", nil), cred); err != nil {
 			t.Fatal(err)
 		}
-		return cookieFrom(t, w, stepUpCookie)
+		return cookieFrom(t, w, stepUpCookieBase)
 	}
 
 	if _, ok := s.takeStepUp(httptest.NewRecorder(), request(), sess); ok {
@@ -1386,10 +1391,10 @@ func TestPasskeyAddRequiresStepUp(t *testing.T) {
 		t.Fatalf("adding a passkey without a step-up must be refused, got %d: %s", w.Code, w.Body)
 	}
 	w := httptest.NewRecorder()
-	if err := s.setStepUp(w, pass.ID); err != nil {
+	if err := s.setStepUp(w, httptest.NewRequest(http.MethodPost, "https://dash.example/", nil), pass.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got := call(cookieFrom(t, w, stepUpCookie)); got.Code != http.StatusOK {
+	if got := call(cookieFrom(t, w, stepUpCookieBase)); got.Code != http.StatusOK {
 		t.Fatalf("a fresh step-up must allow the ceremony, got %d: %s", got.Code, got.Body)
 	}
 }
@@ -1430,7 +1435,9 @@ func TestAuthCredentialsNeedsSessionOrHost(t *testing.T) {
 // TestAuthCredentialsNeedsSessionOrHost, which speaks as the public host).
 func TestAuthCredentialsUngatedLocalIsPolicyState(t *testing.T) {
 	s := testAuthServer(t)
-	t.Setenv("PISO_DASHBOARD_AUTH", "")
+	// The operator escape hatch: PISO_DASHBOARD_AUTH=off restores the old
+	// ungated local dashboard. The default is gated (see TestDashboardAuthGate).
+	t.Setenv("PISO_DASHBOARD_AUTH", "off")
 	t.Setenv("PISO_DASHBOARD_HOST", "")
 	t.Setenv("GATEWAY_DOMAIN", "")
 	t.Setenv("PISO_TRUSTED_PEER_CIDRS", "")
@@ -1463,10 +1470,10 @@ func TestAuthCredentialsUngatedLocalIsPolicyState(t *testing.T) {
 func TestCeremonyCookieIsHostScoped(t *testing.T) {
 	s := testAuthServer(t)
 	w := httptest.NewRecorder()
-	if err := s.setCeremony(w, ceremony{Purpose: "x"}); err != nil {
+	if err := s.setCeremony(w, httptest.NewRequest(http.MethodPost, "https://dash.example/", nil), ceremony{Purpose: "x"}); err != nil {
 		t.Fatal(err)
 	}
-	c := cookieFrom(t, w, ceremonyCookie)
+	c := cookieFrom(t, w, ceremonyCookieBase)
 	if c.Path != "/" {
 		t.Fatalf("a __Host- cookie must use Path=/, got %q", c.Path)
 	}
@@ -1479,7 +1486,9 @@ func TestCeremonyCookieIsHostScoped(t *testing.T) {
 // no step-up, and an unsigned one is refused.
 func TestHostSignedCredentialMutations(t *testing.T) {
 	s := testAuthServer(t)
-	t.Setenv("PISO_DASHBOARD_AUTH", "off")
+	// Force the gate on: the CLI must still work through hostauth, and an
+	// unsigned mutation must be refused.
+	t.Setenv("PISO_DASHBOARD_AUTH", "on")
 	t.Setenv("PISO_DASHBOARD_HOST", "")
 	id := s.testIdentity(t)
 	rec := addTestCred(t, s, "phone")

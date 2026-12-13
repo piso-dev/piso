@@ -164,7 +164,7 @@ func (s *Server) handleNostrVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.Store.TouchCredential(rec.ID, time.Now())
-	s.issueSession(w, rec.ID, store.CredentialNostr)
+	s.issueSession(w, r, rec.ID, store.CredentialNostr)
 	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "kind": store.CredentialNostr})
 }
 
@@ -275,7 +275,7 @@ func (s *Server) handleStepUpNostrFinish(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	_ = s.Store.TouchCredential(rec.ID, time.Now())
-	if err := s.setStepUp(w, sess.Cred); err != nil {
+	if err := s.setStepUp(w, r, sess.Cred); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -310,7 +310,7 @@ func (s *Server) addNostrFromEvent(w http.ResponseWriter, r *http.Request, body 
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	s.issueSession(w, rec.ID, store.CredentialNostr)
+	s.issueSession(w, r, rec.ID, store.CredentialNostr)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"registered": true,
 		"id":         rec.ID,

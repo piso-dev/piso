@@ -3326,7 +3326,7 @@
           ["domains", "Domains", "⌗"],
         ],
       };
-      async function api(path, method = "GET", body, timeout = 12000) {
+      async function api(path, method = "GET", body, timeout = 12000, retried = false) {
         const r = await fetch("/api/v1/" + path, {
           method,
           headers:
@@ -3334,12 +3334,18 @@
           body: body === undefined ? undefined : JSON.stringify(body),
           signal: AbortSignal.timeout(timeout),
         });
+        if (r.status === 401) {
+          // The session expired or was revoked. Reload; an unauthenticated
+          // navigation is served the login page.
+          location.reload();
+          throw new Error("session expired");
+        }
         if (!r.ok) {
           let text = await r.text();
-          let body = {};
+          let errBody = {};
           try {
-            body = JSON.parse(text);
-            text = body.error || text;
+            errBody = JSON.parse(text);
+            text = errBody.error || text;
           } catch {}
           const error = new Error(text || "Request failed (" + r.status + ")");
           error.status = r.status;
@@ -3347,8 +3353,14 @@
           // readable field (a needs-login confirm), and "no coordinator yet"
           // is promoted to an access state the views explain with a banner
           // rather than a refresh failure.
-          error.body = body;
-          error.gated = body.code === "technocore_unpaired";
+          error.body = errBody;
+          error.gated = errBody.code === "technocore_unpaired";
+          // A policy mutation needs a fresh step-up. Do it and retry once,
+          // instead of making every caller remember to ask first.
+          if (r.status === 403 && errBody.stepup === "required" && method !== "GET" && !retried) {
+            await ensureStepUp();
+            return api(path, method, body, timeout, true);
+          }
           throw error;
         }
         return r.status === 204 ? null : r.json();
@@ -6906,10 +6918,30 @@ function gitShowCapabilities(id) {
           clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
         });
       }
+      // nostrSigner waits briefly for a NIP-07 provider and checks for the
+      // method it needs. Another extension can define window.nostr without
+      // signEvent; that used to surface as "nostr.signEvent is not a function".
+      async function nostrSigner() {
+        for (let i = 0; i < 20; i++) {
+          let s = window.nostr;
+          // Some bridges publish a promise that resolves to the real provider.
+          if (s && typeof s.then === 'function') {
+            try { s = await s; } catch (e) { s = null; }
+          }
+          if (s && typeof s.signEvent === 'function') return s;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        const s = window.nostr;
+        if (!s) throw new Error('This browser has no nostr signer (install a NIP-07 extension such as Alby or nos2x).');
+        const names = (o) => { try { return Object.getOwnPropertyNames(o).join(', ') || '(none)'; } catch (e) { return '(unreadable)'; } };
+        let proto = '(none)';
+        try { proto = names(Object.getPrototypeOf(s) || {}); } catch (e) {}
+        throw new Error('window.nostr has no signEvent method. type=' + typeof s + ' thenable=' + (typeof s.then === 'function') + ' own=[' + names(s) + '] proto=[' + proto + '].');
+      }
       async function stepUpNostr() {
-        if (!window.nostr) throw new Error('This browser has no nostr signer (install a NIP-07 extension).');
+        const nostr = await nostrSigner();
         const ch = await api('auth/stepup/nostr/begin', 'POST', {});
-        const signed = await window.nostr.signEvent({
+        const signed = await nostr.signEvent({
           kind: ch.kind, created_at: Math.floor(Date.now() / 1000), content: '',
           tags: [['challenge', ch.challenge], ['domain', ch.domain]],
         });
@@ -6921,13 +6953,15 @@ function gitShowCapabilities(id) {
         const sec = data.security || {};
         const kinds = new Set((sec.credentials || []).map((c) => c.kind));
         const sessionKind = sec.session && sec.session.kind;
-        const order = sessionKind === 'nostr' ? ['nostr', 'passkey'] : ['passkey', 'nostr'];
+        // Local login is nostr-only: a passkey is bound to one origin and
+        // unreliable on piso.local or an IP.
+        const order = (sec.local || sessionKind === 'nostr') ? ['nostr', 'passkey'] : ['passkey', 'nostr'];
         for (const kind of order) {
           if (!kinds.has(kind)) continue;
           if (kind === 'passkey') return stepUpPasskey();
-          if (window.nostr) return stepUpNostr();
+          if (window.nostr && typeof window.nostr.signEvent === 'function') return stepUpNostr();
         }
-        if (kinds.has('nostr')) throw new Error('This browser has no nostr signer (install a NIP-07 extension).');
+        if (kinds.has('nostr')) throw new Error('This browser has no nostr signer (install a NIP-07 extension such as Alby or nos2x).');
         throw new Error('No credential is registered to verify with.');
       }
       async function addPasskey() {
@@ -6959,11 +6993,11 @@ function gitShowCapabilities(id) {
         notify('Passkey added.');
       }
       async function addNostrKey() {
-        if (!window.nostr) throw new Error('This browser has no nostr signer (install a NIP-07 extension).');
+        const nostr = await nostrSigner();
         await ensureStepUp();
         notify('Waiting for your signer…');
         const ch = await publicAuthJSON('/auth/nostr/challenge?purpose=enroll');
-        const signed = await window.nostr.signEvent({
+        const signed = await nostr.signEvent({
           kind: ch.kind, created_at: Math.floor(Date.now() / 1000), content: '',
           tags: [['challenge', ch.challenge], ['domain', ch.domain]],
         });
@@ -7015,7 +7049,9 @@ function gitShowCapabilities(id) {
             <div class="git-record-tools"><div class="actions">${button('Remove', 'credential-remove', c.id, 'quiet danger')}</div></div>
           </section>`;
         }).join('');
-        const actions = `<div class="actions security-actions">${button('Add a passkey', 'passkey-add', '', 'primary')}${button('Add a nostr key', 'nostr-add')}${button('Sign out everywhere', 'logout-all', '', 'quiet danger')}</div>`;
+        const actions = sec.local
+          ? `<div class="actions security-actions">${button('Add a nostr key', 'nostr-add', '', 'primary')}${button('Sign out everywhere', 'logout-all', '', 'quiet danger')}</div>`
+          : `<div class="actions security-actions">${button('Add a passkey', 'passkey-add', '', 'primary')}${button('Add a nostr key', 'nostr-add')}${button('Sign out everywhere', 'logout-all', '', 'quiet danger')}</div>`;
         const note = sec.required
           ? '<p class="muted">Adding or removing a credential asks you to sign in again with one you already have. A stolen session cannot add its own.</p>'
           : '<p class="notice" role="status">This gateway does not require a dashboard login, so there is no session to manage credentials with. Passkeys need a public HTTPS hostname — run <code>piso gateway auth enroll --host …</code> on the gateway host.</p>';
@@ -11323,6 +11359,31 @@ function gitBindInputs() {
           return;
         }
         if (!st || !st.required || !st.authenticated) return;
+
+        // Auto-logout after inactivity. /auth/touch extends the session only on
+        // real user activity; background polling does not, so an idle tab is
+        // signed out and reloaded onto the login page.
+        const idleMs = (Number(st.idleSeconds) || 3600) * 1000;
+        let idleTimer = null;
+        const signOut = async () => {
+          try { await fetch('/auth/logout', { method: 'POST', credentials: 'same-origin' }); } catch (e) {}
+          location.reload();
+        };
+        const resetIdle = () => {
+          clearTimeout(idleTimer);
+          idleTimer = setTimeout(signOut, idleMs);
+        };
+        let lastTouch = 0;
+        const onActivity = () => {
+          resetIdle();
+          const now = Date.now();
+          if (now - lastTouch < 60000) return;
+          lastTouch = now;
+          fetch('/auth/touch', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
+        };
+        ['pointerdown', 'keydown', 'scroll', 'touchstart', 'visibilitychange'].forEach((ev) =>
+          document.addEventListener(ev, onActivity, { passive: true }));
+        resetIdle();
 
         const wrap = document.createElement('div');
         wrap.className = 'profile-menu';

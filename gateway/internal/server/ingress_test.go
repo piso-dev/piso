@@ -18,6 +18,10 @@ import (
 
 func testServer(t *testing.T) *Server {
 	t.Helper()
+	// Most dashboard tests exercise features that now sit behind the login
+	// gate. Disable the gate here; the auth tests set PISO_DASHBOARD_AUTH
+	// explicitly to test it.
+	t.Setenv("PISO_DASHBOARD_AUTH", "off")
 	dir := t.TempDir()
 	st, err := store.New(filepath.Join(dir, "state.json"), filepath.Join(dir, "log.jsonl"), filepath.Join(dir, "patterns.json"), filepath.Join(dir, "activities.db"), 20)
 	if err != nil {

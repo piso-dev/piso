@@ -10,6 +10,9 @@ import (
 func (s *Server) secretAccessRoutes(mux *http.ServeMux) {
 	s.secretSharingRoutes(mux)
 	mux.HandleFunc("PATCH /api/v1/secrets/{id}/scope", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireHostOrStepUp(w, r) {
+			return
+		}
 		var in struct {
 			Mode             string   `json:"mode"`
 			Workers          []string `json:"workers"`

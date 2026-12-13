@@ -124,7 +124,7 @@ Usage:
                            manage the global hosts-sync service (auto-starts on
                            piso up; run restart manually after a sudo make install)
   piso logs [--follow]   tail the gateway request log (SSE when --follow)
-  piso dashboard         open the gateway web UI (http://piso.local)
+  piso dashboard         open the gateway web UI (https://piso.local)
   piso ask watch <worker-slug> [--all] [--once] [--yes] [--interval 2s]
                          sit on pending host asks for that worker: show the
                          script, run it on the host after confirming, then
@@ -184,12 +184,16 @@ Usage:
                          upstream Marmot, so it is built once, explicitly, and
                          reused from then on.
 
-Host ports default to 8080 (proxy) and 80 (single web port: dashboard at
-http://piso.local AND every route at http://<label>.piso.local, dispatched by
-Host — no port in any URL). 8082 remains as the legacy ingress alias.
+Host ports default to 8080 (proxy), 80 (plain control API for the CLI) and 443
+(TLS web: dashboard at https://piso.local AND every route at
+https://<label>.piso.local, dispatched by Host — no port in any URL). Browsers
+need the gateway CA trusted for the TLS listener; piso up/update prints the
+command. 8082 remains as the legacy ingress alias.
 On Windows the control port defaults to 8081 (port 80 is often reserved).
 If a port is taken, piso up exits with the flag to override
-(--proxy-port, --ctrl-port, --ingress-port). Env: PISO_*_PORT.
+(--proxy-port, --ctrl-port, --ingress-port, --web-tls-port). Env: PISO_*_PORT.
+On a standalone gateway the web-TLS port is auto-picked off a front proxy's 443
+and a warning names the pin; an explicit 443 is never overridden.
 make install (Unix) or scripts/install.ps1 (Windows) runs piso setup --rebuild
 so an existing install is replaced in place (binaries, share tree, gateway
 image, and state.json schema).
@@ -231,10 +235,11 @@ func cmdUp(args []string) error {
 	if err := dockernet.AssertLinuxEngine(); err != nil {
 		return err
 	}
-	ports, err := pisoconfig.ResolveHostPorts(opts.Ports)
+	ports, adj, err := pisoconfig.ResolveHostPortsReport(opts.Ports)
 	if err != nil {
 		return err
 	}
+	printPortAdjustment(adj)
 	if err := pisoconfig.EnsurePisoLocal(); err != nil {
 		fmt.Fprintf(os.Stderr, "piso: warning: %v\n", err)
 		fmt.Fprintf(os.Stderr, "piso: dashboard loopback: %s\n", pisoconfig.ControlAPIURL())
@@ -393,6 +398,7 @@ func parseUpArgs(args []string) (upOpts, error) {
 	fs.IntVar(&opts.Ports.Proxy, "proxy-port", 0, "host port for the egress proxy")
 	fs.IntVar(&opts.Ports.Control, "ctrl-port", 0, "host port for the dashboard / control API")
 	fs.IntVar(&opts.Ports.Ingress, "ingress-port", 0, "host port for name.piso.local ingress")
+	fs.IntVar(&opts.Ports.WebTLS, "web-tls-port", 0, "host port for the TLS dashboard/ingress listener (default 443)")
 	fs.BoolVar(&opts.ResetWorkerKey, "reset-worker-key", false, "delete the worker channel key before recreate")
 	fs.StringVar(&opts.AppEnvFile, "app-env-file", "", "sidecar env file to inspect, relative to the project root (default: discover nested env files)")
 	if err := fs.Parse(args); err != nil {
@@ -417,7 +423,7 @@ func registerWorkerWithGateway(proj pisoconfig.Project) error {
 		Name: proj.WorkerName(), Slug: proj.Slug, Dir: proj.Dir, IPs: ips,
 	})
 	gw := pisoconfig.GatewayURL()
-	resp, err := http.Post(gw+"/api/v1/workers", "application/json", bytes.NewReader(body))
+	resp, err := controlClient.Post(gw+"/api/v1/workers", "application/json", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -656,7 +662,7 @@ func importPiKeys(keys []piprofile.ProviderKey) ([]piKeyImportResult, error) {
 		return nil, err
 	}
 	gw := pisoconfig.ControlAPIURL()
-	resp, err := http.Post(gw+"/api/v1/imports/pi-keys", "application/json", bytes.NewReader(raw))
+	resp, err := controlClient.Post(gw+"/api/v1/imports/pi-keys", "application/json", bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
 	}
@@ -928,7 +934,7 @@ func cmdSecrets(args []string) error {
 			AllowedHosts: []string{host},
 			Workers:      []string{"monitor"},
 		})
-		resp, err := http.Post(gw+"/api/v1/secrets", "application/json", bytes.NewReader(body))
+		resp, err := controlClient.Post(gw+"/api/v1/secrets", "application/json", bytes.NewReader(body))
 		if err != nil {
 			return err
 		}
@@ -975,7 +981,7 @@ func cmdSecrets(args []string) error {
 			AllowedHosts: hosts,
 			Workers:      workers,
 		})
-		resp, err := http.Post(gw+"/api/v1/secrets", "application/json", bytes.NewReader(body))
+		resp, err := controlClient.Post(gw+"/api/v1/secrets", "application/json", bytes.NewReader(body))
 		if err != nil {
 			return err
 		}
@@ -998,7 +1004,7 @@ func cmdSecrets(args []string) error {
 			return fmt.Errorf("usage: piso secrets rm <id>")
 		}
 		req, _ := http.NewRequest("DELETE", gw+"/api/v1/secrets/"+args[1], nil)
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := controlClient.Do(req)
 		if err != nil {
 			return err
 		}
@@ -1044,7 +1050,7 @@ func cmdExpose(args []string) error {
 	}
 	body, _ := json.Marshal(pisoconfig.RouteIn{Name: name, Worker: worker, Port: port})
 	gw := pisoconfig.GatewayURL()
-	resp, err := http.Post(gw+"/api/v1/routes", "application/json", bytes.NewReader(body))
+	resp, err := controlClient.Post(gw+"/api/v1/routes", "application/json", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -1151,7 +1157,7 @@ func cmdLogs(args []string) error {
 	}
 	// SSE stream
 	req, _ := http.NewRequest("GET", gw+"/api/v1/requests/stream", nil)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := controlClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -1224,8 +1230,10 @@ func cmdSetup(args []string) error {
 
 	// Persist defaults if ports.json is missing so compose interpolation
 	// matches the next gateway recreate.
-	if _, err := pisoconfig.ResolveHostPorts(pisoconfig.HostPorts{}); err != nil {
+	if _, adj, err := pisoconfig.ResolveHostPortsReport(pisoconfig.HostPorts{}); err != nil {
 		return err
+	} else {
+		printPortAdjustment(adj)
 	}
 
 	if err := pisoconfig.EnsurePisoLocal(); err != nil {
@@ -1298,7 +1306,13 @@ func rebuildGateway() error {
 	if err := dockernet.AssertLinuxEngine(); err != nil {
 		return err
 	}
-	ports := pisoconfig.LoadHostPorts()
+	// ResolveHostPorts (not LoadHostPorts) so a standalone gateway's web-TLS
+	// publish is moved off a front proxy's 443 and persisted before compose.
+	ports, adj, err := pisoconfig.ResolveHostPortsReport(pisoconfig.HostPorts{})
+	if err != nil {
+		return err
+	}
+	printPortAdjustment(adj)
 	if !healthy(pisoconfig.ControlAPIURL()) {
 		if err := pisoconfig.CheckHostPortsFree(ports); err != nil {
 			return err
@@ -1346,15 +1360,32 @@ func rebuildGateway() error {
 	return nil
 }
 
-func printTrustCAHint() {
-	if runtime.GOOS != "windows" {
+// printPortAdjustment tells the operator the gateway's TLS listener moved off a
+// front proxy's 443, and how to pin the chosen port.
+func printPortAdjustment(adj *pisoconfig.PortAdjustment) {
+	if adj == nil {
 		return
 	}
+	fmt.Fprintf(os.Stderr, "piso: warning: %s\n", adj.Reason)
+	fmt.Fprintf(os.Stderr, "piso: using web-TLS port %d; pin it with PISO_WEB_TLS_PORT=%d (or `piso up --web-tls-port %d`).\n", adj.To, adj.To, adj.To)
+}
+
+func printTrustCAHint() {
 	dir, err := pisoconfig.DataDir()
 	if err != nil {
 		return
 	}
-	fmt.Printf("piso: trust the MITM CA in Windows (needed for https://*.piso.local):\n  certutil -addstore -user Root %s\n", filepath.Join(dir, "ca.crt"))
+	ca := filepath.Join(dir, "ca.crt")
+	fmt.Println("piso: trust the gateway CA to use https://piso.local and https://*.piso.local:")
+	switch runtime.GOOS {
+	case "windows":
+		fmt.Printf("  certutil -addstore -user Root %s\n", ca)
+	case "darwin":
+		fmt.Printf("  sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain %s\n", ca)
+	default:
+		fmt.Printf("  sudo cp %s /usr/local/share/ca-certificates/piso-gateway.crt && sudo update-ca-certificates\n", ca)
+		fmt.Println("  (Firefox keeps its own store: Settings → Privacy & Security → Certificates → View Certificates → Authorities → Import)")
+	}
 }
 
 // updateDecision is the cmdUpdate gate: for a given pinned/current pi version,
@@ -2087,6 +2118,7 @@ func dockerComposeEnv() (map[string]string, error) {
 		"PISO_PROXY_PORT":   fmt.Sprintf("%d", p.Proxy),
 		"PISO_CTRL_PORT":    fmt.Sprintf("%d", p.Control),
 		"PISO_INGRESS_PORT": fmt.Sprintf("%d", p.Ingress),
+		"PISO_WEB_TLS_PORT": fmt.Sprintf("%d", p.WebTLS),
 		"PISO_WEB_PORT":     webPort,
 		"PISO_PUBLIC_BIND":  publicBind,
 		"PISO_PUBLIC_PORT":  publicPort,
@@ -2155,7 +2187,7 @@ func healthStatus(gw string) (bool, string) {
 }
 
 func getJSON(url string, v any) error {
-	resp, err := http.Get(url)
+	resp, err := controlClient.Get(url)
 	if err != nil {
 		return err
 	}

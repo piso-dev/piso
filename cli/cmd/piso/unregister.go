@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 )
 
 func unregisterWorkerWithGateway(gateway, name string) error {
@@ -14,7 +13,7 @@ func unregisterWorkerWithGateway(gateway, name string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	resp, err := controlClient.Do(req)
 	if err != nil {
 		return err
 	}

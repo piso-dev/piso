@@ -257,6 +257,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 		writeJSON(w, 200, out)
 	})
 	mux.HandleFunc("POST /api/v1/secrets", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireHostOrStepUp(w, r) {
+			return
+		}
 		var in struct {
 			Name         string   `json:"name"`
 			Placeholder  string   `json:"placeholder"`
@@ -356,6 +359,14 @@ func (s *Server) routes(mux *http.ServeMux) {
 			writeJSON(w, 404, map[string]string{"error": "not found"})
 			return
 		}
+		// A change to where the credential may go, or who may use it, is the
+		// scope grant an SSRF would abuse. Require a fresh step-up (or the host
+		// signature) for it; a name or envKey edit keeps the session gate.
+		if secretScopeChanging(existing, in.AllowedHosts, in.Workers, in.GatewayOnly) {
+			if !s.requireHostOrStepUp(w, r) {
+				return
+			}
+		}
 		if in.ExpectedRevision != "" && in.ExpectedRevision != store.SecretScopeRevision(existing) {
 			writeJSON(w, 409, map[string]string{"error": "secret changed; refresh and retry"})
 			return
@@ -418,6 +429,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 		writeJSON(w, 200, map[string]any{"secret": storeRecToSummary(rec), "retried": retried, "warnings": secretHostWarnings(rec.AllowedHosts)})
 	})
 	mux.HandleFunc("DELETE /api/v1/secrets/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireHostOrStepUp(w, r) {
+			return
+		}
 		id := r.PathValue("id")
 		rec, ok := s.Store.SecretByID(id)
 		if !ok {
@@ -472,6 +486,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 		writeJSON(w, 200, s.Store.Domains())
 	})
 	mux.HandleFunc("POST /api/v1/domains", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireHostOrStepUp(w, r) {
+			return
+		}
 		var in store.DomainRec
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			writeJSON(w, 400, map[string]string{"error": "bad json"})
@@ -488,6 +505,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 		writeJSON(w, 200, in)
 	})
 	mux.HandleFunc("DELETE /api/v1/domains/{host}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireHostOrStepUp(w, r) {
+			return
+		}
 		if err := s.Store.DeleteDomain(r.PathValue("host")); err != nil {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
@@ -500,6 +520,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 		writeJSON(w, 200, s.Store.Exceptions())
 	})
 	mux.HandleFunc("POST /api/v1/exceptions", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireHostOrStepUp(w, r) {
+			return
+		}
 		var in store.ExceptionRec
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			writeJSON(w, 400, map[string]string{"error": "bad json"})
@@ -519,6 +542,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 		writeJSON(w, 201, in)
 	})
 	mux.HandleFunc("DELETE /api/v1/exceptions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireHostOrStepUp(w, r) {
+			return
+		}
 		if err := s.Store.DeleteException(r.PathValue("id")); err != nil {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
@@ -532,6 +558,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 		writeJSON(w, 200, s.Patterns.Entries())
 	})
 	mux.HandleFunc("POST /api/v1/patterns", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireHostOrStepUp(w, r) {
+			return
+		}
 		var in patterns.Entry
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			writeJSON(w, 400, map[string]string{"error": "bad json"})
@@ -556,6 +585,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 		writeJSON(w, 201, in)
 	})
 	mux.HandleFunc("DELETE /api/v1/patterns/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireHostOrStepUp(w, r) {
+			return
+		}
 		if err := s.Store.DeletePattern(r.PathValue("id")); err != nil {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
