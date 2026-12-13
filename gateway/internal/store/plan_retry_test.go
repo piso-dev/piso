@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -59,5 +60,40 @@ func TestUnknownOutcomeIsNeverRetried(t *testing.T) {
 	st.state.ExternalActions = append(st.state.ExternalActions, step)
 	if _, err := st.ApproveExternalAction(context.Background(), retryClient(), step.ID, step.Revision); err == nil {
 		t.Fatal("an unknown outcome must not be retried")
+	}
+}
+
+// The provider gets a resolved target, but the record keeps the authored
+// $input: reference. A resolved secret must never be written back: the plan
+// page reads the stored target, so persisting it would show the plaintext and
+// hide the inline input.
+func TestResolvedPlanTargetIsNotPersisted(t *testing.T) {
+	st := planStore(t)
+	now := time.Now().UTC()
+	step := ExternalActionRec{
+		ID: "step-env", RequestID: "req-env", Worker: "piso-worker-demo", Slug: "demo",
+		ConnectionID: "conn", Provider: ProviderCoolify, Action: ActionSetEnvMany,
+		PlanID: "plan-env", Status: ActionStatusProposed, Revision: 1,
+		Target:    json.RawMessage(`{"applications":["app-1"],"envs":[{"key":"SECRET","value":"$input:SECRET"}]}`),
+		CreatedAt: now, UpdatedAt: now,
+	}
+	st.state.ExternalActions = append(st.state.ExternalActions, step)
+	st.SetPlanInputs("plan-env", map[string]string{"step-env.SECRET": "hunter2"})
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return jsonHTTP(201, `[]`), nil
+	})}
+	got, err := st.ApproveExternalAction(context.Background(), client, step.ID, step.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(got.Target), "hunter2") {
+		t.Fatalf("the resolved secret was written back: %s", got.Target)
+	}
+	stored, _ := st.ExternalAction(step.ID)
+	if strings.Contains(string(stored.Target), "hunter2") {
+		t.Fatalf("the stored target leaked the secret: %s", stored.Target)
+	}
+	if !strings.Contains(string(stored.Target), "$input:SECRET") {
+		t.Fatalf("the authored reference was not preserved: %s", stored.Target)
 	}
 }

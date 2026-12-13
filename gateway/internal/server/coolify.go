@@ -671,6 +671,7 @@ func resolveServerRef(ctx context.Context, s *Server, cfg coolify.Config, token,
 // required secret with no value fails the resource rather than deploying it
 // with a missing variable.
 func (s *Server) applyPlanEnv(ctx context.Context, cfg coolify.Config, token string, rec store.DeploymentPlanRec, appUUID string, values map[string]string) error {
+	vars := make([]coolify.EnvVar, 0, len(rec.Plan.EnvVars))
 	for _, v := range rec.Plan.EnvVars {
 		value, ok := values[v.Name]
 		if !ok {
@@ -682,11 +683,12 @@ func (s *Server) applyPlanEnv(ctx context.Context, cfg coolify.Config, token str
 		if value == "" {
 			continue
 		}
-		if err := coolify.SetEnv(ctx, s.httpClient(), cfg, token, appUUID, v.Name, value, false); err != nil {
-			return err
-		}
+		vars = append(vars, coolify.EnvVar{Key: v.Name, Value: value})
 	}
-	return nil
+	if len(vars) == 0 {
+		return nil
+	}
+	return coolify.SetEnvs(ctx, s.httpClient(), cfg, token, appUUID, vars, false)
 }
 
 // recordPlanFailure stores a failed resource state and returns the updated

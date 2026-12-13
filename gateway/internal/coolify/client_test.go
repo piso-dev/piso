@@ -2,6 +2,7 @@ package coolify
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -274,5 +275,47 @@ func TestSafeSegmentRejectsTraversal(t *testing.T) {
 	}
 	if seg, err := safeSegment(" app-1 "); err != nil || seg != "app-1" {
 		t.Fatalf("valid uuid rejected: %q %v", seg, err)
+	}
+}
+
+// A per-key PATCH is update-only and 404s on a new key, so the write must use
+// the bulk upsert endpoint with a data array.
+func TestSetEnvsUpsertsThroughTheBulkEndpoint(t *testing.T) {
+	var method, path string
+	var body []byte
+	client := transport(func(r *http.Request) (*http.Response, error) {
+		method, path = r.Method, r.URL.Path
+		body, _ = io.ReadAll(r.Body)
+		return jsonResponse(201, `[]`), nil
+	})
+	vars := []EnvVar{{Key: "DATABASE_URL", Value: "postgres://db/app"}, {Key: "REF", Value: "x"}}
+	if err := SetEnvs(context.Background(), client, testConfig(t), "tok", "app-1", vars, false); err != nil {
+		t.Fatal(err)
+	}
+	if method != http.MethodPatch || path != "/api/v1/applications/app-1/envs/bulk" {
+		t.Fatalf("unexpected request %s %s", method, path)
+	}
+	var payload struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("invalid body: %v (%s)", err, body)
+	}
+	if len(payload.Data) != 2 || payload.Data[0]["key"] != "DATABASE_URL" || payload.Data[1]["value"] != "x" {
+		t.Fatalf("unexpected bulk payload: %s", body)
+	}
+}
+
+func TestSetEnvUsesTheBulkUpsert(t *testing.T) {
+	var path string
+	client := transport(func(r *http.Request) (*http.Response, error) {
+		path = r.URL.Path
+		return jsonResponse(201, `[]`), nil
+	})
+	if err := SetEnv(context.Background(), client, testConfig(t), "tok", "app-1", "K", "v", true); err != nil {
+		t.Fatal(err)
+	}
+	if path != "/api/v1/applications/app-1/envs/bulk" {
+		t.Fatalf("unexpected path %s", path)
 	}
 }

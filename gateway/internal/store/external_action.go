@@ -460,17 +460,19 @@ func (s *Store) ExecuteExternalAction(ctx context.Context, client *http.Client, 
 	if rec.Status == provider.SuccessStatus() {
 		return rec, nil
 	}
-	rec = s.resolvePlanAction(rec)
-	if err := provider.Revalidate(secret, rec, human); err != nil {
+	if err := provider.Revalidate(secret, s.resolvePlanAction(rec), human); err != nil {
 		return rec, err
 	}
 	rec, err = s.markInProgress(id, revision, human)
 	if err != nil {
 		return rec, err
 	}
-	rec = s.resolvePlanAction(rec)
-	result, execErr := provider.Execute(ctx, client, secret, rec, func(secretID string) (string, bool) {
-		return s.ResolveSecretValue(secretID, rec.Slug)
+	// The provider gets the resolved target; the stored record keeps the
+	// authored $input:/$secret: references, so a resolved secret is never
+	// written back and never returns from a read.
+	exec := s.resolvePlanAction(rec)
+	result, execErr := provider.Execute(ctx, client, secret, exec, func(secretID string) (string, bool) {
+		return s.ResolveSecretValue(secretID, exec.Slug)
 	})
 	return s.persistOutcome(id, rec, result, execErr)
 }
@@ -487,12 +489,11 @@ func (s *Store) SubmitExternalAction(ctx context.Context, client *http.Client, i
 	if err != nil {
 		return rec, err
 	}
-	rec = s.resolvePlanAction(rec)
 	async, ok := provider.(AsyncActionProvider)
 	if !ok {
 		return rec, fmt.Errorf("action is not submitted asynchronously")
 	}
-	if err := provider.Revalidate(secret, rec, false); err != nil {
+	if err := provider.Revalidate(secret, s.resolvePlanAction(rec), false); err != nil {
 		return rec, err
 	}
 	// One in-flight operation per connection: a second deployment on the same
@@ -504,7 +505,8 @@ func (s *Store) SubmitExternalAction(ctx context.Context, client *http.Client, i
 	if err != nil {
 		return rec, err
 	}
-	handle, err := async.Submit(ctx, client, secret, rec)
+	// The provider gets the resolved target; the record keeps the references.
+	handle, err := async.Submit(ctx, client, secret, s.resolvePlanAction(rec))
 	if err != nil {
 		return s.persistOutcome(id, rec, nil, err)
 	}

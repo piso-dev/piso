@@ -82,17 +82,17 @@ func (coolifyEnvManyProvider) Execute(ctx context.Context, client *http.Client, 
 	if err != nil {
 		return nil, err
 	}
+	vars := make([]coolify.EnvVar, 0, len(t.Envs))
 	keys := make([]string, 0, len(t.Envs))
 	for _, e := range t.Envs {
+		vars = append(vars, coolify.EnvVar{Key: e.Key, Value: e.Value})
 		keys = append(keys, e.Key)
 	}
-	// SetEnv is a PATCH upsert, so a retry after a partial failure re-applies
-	// what already landed and writes what did not.
+	// SetEnvs is an idempotent upsert, so a retry after a partial failure
+	// re-applies the applications that already landed and writes the rest.
 	for _, app := range t.Applications {
-		for _, e := range t.Envs {
-			if err := coolify.SetEnv(ctx, client, cfg, secret.Value, app, e.Key, e.Value, t.IsPreview); err != nil {
-				return nil, err
-			}
+		if err := coolify.SetEnvs(ctx, client, cfg, secret.Value, app, vars, t.IsPreview); err != nil {
+			return nil, err
 		}
 	}
 	return json.Marshal(map[string]any{"applications": t.Applications, "keys": keys})

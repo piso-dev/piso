@@ -760,19 +760,41 @@ func ListEnvs(ctx context.Context, client *http.Client, cfg Config, token, uuid 
 	return out, nil
 }
 
-// SetEnv upserts one variable by key. PATCH is the documented create-or-update
-// call; POST only creates.
-func SetEnv(ctx context.Context, client *http.Client, cfg Config, token, uuid, key, value string, isPreview bool) error {
+// EnvVar is one environment variable to write. Values are never returned.
+type EnvVar struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+// SetEnvs upserts several variables on one application in one call. A single
+// PATCH /applications/{uuid}/envs only updates an existing key and answers 404
+// "Environment variable not found." when the key is absent, so it cannot
+// create. The bulk endpoint is the documented upsert: it creates a missing key
+// and updates the one that exists, and it is idempotent, so a retry re-applies
+// the same set.
+func SetEnvs(ctx context.Context, client *http.Client, cfg Config, token, uuid string, vars []EnvVar, isPreview bool) error {
 	seg, err := safeSegment(uuid)
 	if err != nil {
 		return err
 	}
-	body, err := json.Marshal(map[string]any{"key": key, "value": value, "is_preview": isPreview})
+	if len(vars) == 0 {
+		return nil
+	}
+	data := make([]map[string]any, 0, len(vars))
+	for _, v := range vars {
+		data = append(data, map[string]any{"key": v.Key, "value": v.Value, "is_preview": isPreview})
+	}
+	body, err := json.Marshal(map[string]any{"data": data})
 	if err != nil {
 		return fmt.Errorf("invalid environment value")
 	}
-	_, err = request(ctx, client, cfg, token, http.MethodPatch, "/applications/"+seg+"/envs", nil, body)
+	_, err = request(ctx, client, cfg, token, http.MethodPatch, "/applications/"+seg+"/envs/bulk", nil, body)
 	return err
+}
+
+// SetEnv upserts one variable by key.
+func SetEnv(ctx context.Context, client *http.Client, cfg Config, token, uuid, key, value string, isPreview bool) error {
+	return SetEnvs(ctx, client, cfg, token, uuid, []EnvVar{{Key: key, Value: value}}, isPreview)
 }
 
 // DeleteEnv removes one variable by its UUID.

@@ -333,7 +333,7 @@ func TestCoolifyDeploymentPlanExecutorRunsStages(t *testing.T) {
 			return reply(`[{"uuid":"srv-app","name":"application-1"}]`)
 		case "POST /api/v1/applications/public":
 			return reply(`{"uuid":"app-1","name":"api","config_hash":"h","fqdn":"https://api.example.com","build_pack":"dockercompose"}`)
-		case "PATCH /api/v1/applications/app-1/envs":
+		case "PATCH /api/v1/applications/app-1/envs/bulk":
 			return reply(`{}`)
 		case "POST /api/v1/deploy":
 			return reply(`{"deployments":[{"deployment_uuid":"dep-1","resource_uuid":"app-1","message":"queued"}]}`)
