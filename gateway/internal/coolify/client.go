@@ -593,17 +593,58 @@ func DeploymentTerminal(status string) (done, failed bool) {
 // body. A body that is not JSON, or carries no message, is not returned.
 func upstreamMessage(raw []byte) string {
 	var envelope struct {
-		Message string `json:"message"`
+		Message string                     `json:"message"`
+		Errors  map[string]json.RawMessage `json:"errors"`
 	}
-	if json.Unmarshal(raw, &envelope) == nil {
-		if m := strings.TrimSpace(envelope.Message); m != "" {
-			if len(m) > 200 {
-				m = m[:200]
+	if json.Unmarshal(raw, &envelope) != nil {
+		return "request was rejected"
+	}
+	parts := []string{}
+	if m := strings.TrimSpace(envelope.Message); m != "" {
+		parts = append(parts, m)
+	}
+	// Coolify answers a validation failure with message "Validation failed."
+	// and the actionable text under errors. "Validation failed." alone is not
+	// enough to fix the request, so fold the field errors in. Keys are sorted
+	// so the same rejection reads the same way every time.
+	keys := make([]string, 0, len(envelope.Errors))
+	for k := range envelope.Errors {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		for _, detail := range errorStrings(envelope.Errors[k]) {
+			if detail != "" {
+				parts = append(parts, k+": "+detail)
 			}
-			return m
 		}
 	}
-	return "request was rejected"
+	out := strings.Join(parts, "; ")
+	if out == "" {
+		return "request was rejected"
+	}
+	if len(out) > 400 {
+		out = out[:400]
+	}
+	return out
+}
+
+// errorStrings flattens one errors value, which Coolify sends as either a
+// single string or a list of strings.
+func errorStrings(raw json.RawMessage) []string {
+	var one string
+	if json.Unmarshal(raw, &one) == nil {
+		return []string{strings.TrimSpace(one)}
+	}
+	var many []string
+	if json.Unmarshal(raw, &many) == nil {
+		out := make([]string, 0, len(many))
+		for _, s := range many {
+			out = append(out, strings.TrimSpace(s))
+		}
+		return out
+	}
+	return nil
 }
 
 var (
@@ -847,13 +888,19 @@ func CreateProject(ctx context.Context, client *http.Client, cfg Config, token, 
 // compose document. It is the mutation the card runs when it deploys a plan
 // resource. Auto-deploy, previews and instant deploy are forced off.
 type ComposeApplicationRequest struct {
-	ProjectUUID                 string `json:"project_uuid"`
-	ServerUUID                  string `json:"server_uuid"`
-	EnvironmentName             string `json:"environment_name,omitempty"`
-	EnvironmentUUID             string `json:"environment_uuid,omitempty"`
-	DestinationUUID             string `json:"destination_uuid,omitempty"`
-	Name                        string `json:"name,omitempty"`
-	DockerComposeRaw            string `json:"docker_compose_raw"`
+	ProjectUUID      string `json:"project_uuid"`
+	ServerUUID       string `json:"server_uuid"`
+	EnvironmentName  string `json:"environment_name,omitempty"`
+	EnvironmentUUID  string `json:"environment_uuid,omitempty"`
+	DestinationUUID  string `json:"destination_uuid,omitempty"`
+	Name             string `json:"name,omitempty"`
+	DockerComposeRaw string `json:"docker_compose_raw"`
+	// Coolify's public create requires a repository and branch even when
+	// docker_compose_raw is supplied. The repository is metadata: the raw
+	// document is what loads. An empty value is filled below.
+	GitRepository               string `json:"git_repository,omitempty"`
+	GitBranch                   string `json:"git_branch,omitempty"`
+	BuildPack                   string `json:"build_pack,omitempty"`
 	InstantDeploy               bool   `json:"instant_deploy"`
 	IsAutoDeployEnabled         bool   `json:"is_auto_deploy_enabled"`
 	IsPreviewDeploymentsEnabled bool   `json:"is_preview_deployments_enabled"`
@@ -861,17 +908,51 @@ type ComposeApplicationRequest struct {
 
 // CreateComposeApplication creates a docker-compose application from a raw
 // document. Nothing is built or started until the card deploys it.
+//
+// It uses the general create endpoint with build_pack=dockercompose. The
+// dedicated POST /applications/dockercompose route was removed from Coolify and
+// now answers 404.
 func CreateComposeApplication(ctx context.Context, client *http.Client, cfg Config, token string, req ComposeApplicationRequest) (Application, error) {
 	req.InstantDeploy = false
 	req.IsAutoDeployEnabled = false
 	req.IsPreviewDeploymentsEnabled = false
+	req.BuildPack = "dockercompose"
+	// Coolify requires an environment and creates a "production" one with every
+	// project, so default to it when the caller names none.
+	if strings.TrimSpace(req.EnvironmentName) == "" && strings.TrimSpace(req.EnvironmentUUID) == "" {
+		req.EnvironmentName = "production"
+	}
+	// The public create rejects a missing repository or branch, and it accepts
+	// only a URL or an SSH URL (a bare owner/name is refused). A caller with a
+	// real repository passes it; the rest get a placeholder URL, because the
+	// supplied raw compose is what loads and auto-deploy is off.
+	if strings.TrimSpace(req.GitRepository) == "" {
+		req.GitRepository = "https://github.com/coollabsio/coolify.git"
+	}
+	if strings.TrimSpace(req.GitBranch) == "" {
+		req.GitBranch = "main"
+	}
 	body, err := json.Marshal(req)
 	if err != nil {
 		return Application{}, fmt.Errorf("invalid compose application request")
 	}
 	var wire applicationWire
-	if err := callBody(ctx, client, cfg, token, http.MethodPost, "/applications/dockercompose", nil, body, &wire); err != nil {
+	if err := callBody(ctx, client, cfg, token, http.MethodPost, "/applications/public", nil, body, &wire); err != nil {
 		return Application{}, err
 	}
-	return wire.view(), nil
+	// The create endpoint returns only uuid and domains. The name falls back to
+	// the one the caller supplied, and the application is re-read so the caller
+	// gets the live revision a deployment must pin; the create response's own
+	// revision is computed from absent fields.
+	if live, lerr := GetApplication(ctx, client, cfg, token, wire.UUID); lerr == nil {
+		if live.Name == "" {
+			live.Name = strings.TrimSpace(req.Name)
+		}
+		return live, nil
+	}
+	app := wire.view()
+	if app.Name == "" {
+		app.Name = strings.TrimSpace(req.Name)
+	}
+	return app, nil
 }

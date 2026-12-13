@@ -17,8 +17,9 @@ import (
 // event has no chat to answer into, so it needs to name the session that must
 // continue instead.
 //
-// This file is the capability only. Nothing enqueues on behalf of the plan
-// runner yet; a caller uses Server.Nudge.
+// A caller uses Server.Nudge. The plan runner is one: a step that fails
+// terminally nudges the plan's session, both from the background runner and
+// from a manual step run.
 
 const (
 	// nudgeWaitMax bounds one long-poll. It matches the mailbox window: a worker

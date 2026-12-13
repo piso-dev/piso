@@ -331,7 +331,7 @@ func TestCoolifyDeploymentPlanExecutorRunsStages(t *testing.T) {
 			return reply(`{"uuid":"proj-1","name":"acme-shop"}`)
 		case "GET /api/v1/servers":
 			return reply(`[{"uuid":"srv-app","name":"application-1"}]`)
-		case "POST /api/v1/applications/dockercompose":
+		case "POST /api/v1/applications/public":
 			return reply(`{"uuid":"app-1","name":"api","config_hash":"h","fqdn":"https://api.example.com","build_pack":"dockercompose"}`)
 		case "PATCH /api/v1/applications/app-1/envs":
 			return reply(`{}`)
@@ -414,8 +414,10 @@ func TestCoolifyDeploymentPlanDeployRequiresAValueForARequiredSecret(t *testing.
 		switch key {
 		case "GET /api/v1/servers":
 			return reply(`[{"uuid":"srv-app","name":"application-1"}]`)
-		case "POST /api/v1/applications/dockercompose":
+		case "POST /api/v1/applications/public":
 			return reply(`{"uuid":"app-1","name":"api","config_hash":"h"}`)
+		case "GET /api/v1/applications/app-1":
+			return reply(`{"uuid":"app-1","name":"api","config_hash":"h","build_pack":"dockercompose"}`)
 		}
 		t.Fatalf("unexpected call: %s", key)
 		return nil, nil

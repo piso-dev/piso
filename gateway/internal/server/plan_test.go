@@ -1,7 +1,10 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -39,5 +42,93 @@ func TestPlanViewCarriesLiteralTarget(t *testing.T) {
 	}
 	if !strings.Contains(body, "postgres://user:pw@db/app") {
 		t.Fatalf("the literal env value is missing: %s", body)
+	}
+}
+
+// A failed step offers a Retry button to a human even when the failure was not
+// automatically retryable, and retrying it in a Run-all plan resumes the plan.
+func TestFailedPlanStepShowsRetryAndResumesRunAll(t *testing.T) {
+	s := testServer(t)
+	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
+	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	plan, _, err := s.Store.ProposePlan(caller, "req-retry", "", "Retry a step")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, _, _, err = s.Store.PlanAddStep(caller, plan.ID, plan.Version,
+		store.ProviderCoolify, store.ActionRestart, connection.ID, "Restart api",
+		json.RawMessage(`{"applicationUuid":"app-1"}`), "retry test", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps := s.Store.ExternalActionsForPlan(plan.ID)
+	if len(steps) != 1 {
+		t.Fatalf("steps = %d", len(steps))
+	}
+	step := steps[0]
+	if _, err := s.Store.PlanSetRunning(plan.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Fail the step non-retryably: a plain 500 has no automatic retry.
+	s.HTTP = &http.Client{Transport: coolifyTestTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 500, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"message":"boom"}`))}, nil
+	})}
+	if _, err := s.Store.ApproveExternalAction(context.Background(), s.httpClient(), step.ID, step.Revision); err != nil {
+		t.Fatalf("fail setup: %v", err)
+	}
+	// The runner would mark the plan failed when it cannot auto-retry; do it here.
+	if _, err := s.Store.PlanSetStatus(plan.ID, store.PlanStatusFailed, "failed"); err != nil {
+		t.Fatal(err)
+	}
+
+	view := doJSON(t, s.ControlHandler(), "GET", "/api/v1/plans/"+plan.ID, nil)
+	if view.Code != 200 || !strings.Contains(view.Body.String(), `"canRun":true`) {
+		t.Fatalf("a failed step must offer a retry: %d %s", view.Code, view.Body.String())
+	}
+
+	// The cause is fixed; retry against a working client.
+	s.HTTP = &http.Client{Transport: coolifyTestTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+	})}
+	w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/plans/"+plan.ID+"/step/"+step.ID+"/run", map[string]any{})
+	if w.Code != 200 {
+		t.Fatalf("retry: %d %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"status":"running"`) {
+		t.Fatalf("a Run-all plan must resume after a successful retry: %s", w.Body.String())
+	}
+}
+
+// A terminal failure on a manual step run wakes the authoring session, the
+// same as the background runner does for a Run-all plan.
+func TestManualStepFailureNudgesThePlanSession(t *testing.T) {
+	s := testServer(t)
+	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
+	registerNudgeWorker(t, s, "piso-worker-demo")
+	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	plan, _, err := s.Store.ProposePlan(caller, "req-nudge", "tg-7", "Nudge on failure")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, _, _, err = s.Store.PlanAddStep(caller, plan.ID, plan.Version,
+		store.ProviderCoolify, store.ActionRestart, connection.ID, "Restart api",
+		json.RawMessage(`{"applicationUuid":"app-1"}`), "nudge test", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := s.Store.ExternalActionsForPlan(plan.ID)[0]
+	s.HTTP = &http.Client{Transport: coolifyTestTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 500, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"message":"boom"}`))}, nil
+	})}
+	w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/plans/"+plan.ID+"/step/"+step.ID+"/run", map[string]any{})
+	if w.Code != 200 {
+		t.Fatalf("run: %d %s", w.Code, w.Body.String())
+	}
+	nudges := s.Store.Nudges("piso-worker-demo")
+	if len(nudges) != 1 {
+		t.Fatalf("a terminal manual failure must nudge the author: %+v", nudges)
+	}
+	if !strings.Contains(nudges[0].Text, "failed at step") || !strings.Contains(nudges[0].Text, "boom") {
+		t.Fatalf("nudge text = %q", nudges[0].Text)
 	}
 }

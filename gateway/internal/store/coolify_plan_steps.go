@@ -82,6 +82,15 @@ type coolifyComposeCreateTarget struct {
 	DestinationUUID  string `json:"destinationUuid,omitempty"`
 	Name             string `json:"name,omitempty"`
 	DockerComposeRaw string `json:"dockerComposeRaw"`
+	// Coolify requires a repository and branch on the public create even when
+	// dockerComposeRaw is supplied, and it accepts only a URL or SSH URL, not a
+	// bare owner/name. Empty values get a placeholder in the client. The
+	// underscored spellings are accepted too: a worker that copies Coolify's
+	// field names must not be silently ignored.
+	GitRepository      string `json:"gitRepository,omitempty"`
+	GitBranch          string `json:"gitBranch,omitempty"`
+	GitRepositorySnake string `json:"git_repository,omitempty"`
+	GitBranchSnake     string `json:"git_branch,omitempty"`
 }
 
 type coolifyComposeCreateProvider struct{}
@@ -108,6 +117,17 @@ func (coolifyComposeCreateProvider) Validate(target json.RawMessage) error {
 
 func (coolifyComposeCreateProvider) Revalidate(secret SecretRec, rec ExternalActionRec, human bool) error {
 	return coolifyConnectionReady(secret, rec, human)
+}
+
+// firstNonEmpty returns the first non-blank value, so a target may use either
+// field spelling.
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 func (coolifyComposeCreateProvider) Execute(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, _ func(string) (string, bool)) (json.RawMessage, error) {
@@ -141,6 +161,8 @@ func (coolifyComposeCreateProvider) Execute(ctx context.Context, client *http.Cl
 		DestinationUUID:  t.DestinationUUID,
 		Name:             t.Name,
 		DockerComposeRaw: t.DockerComposeRaw,
+		GitRepository:    firstNonEmpty(t.GitRepository, t.GitRepositorySnake),
+		GitBranch:        firstNonEmpty(t.GitBranch, t.GitBranchSnake),
 	})
 	if err != nil {
 		return nil, err

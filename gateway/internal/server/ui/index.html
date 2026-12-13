@@ -5037,7 +5037,7 @@
           const target = planStepTargetMarkup(s, refs, inlineInputs);
           const inputs = (s.inputs || []).filter(inp => !inlineInputs.has(inp.name)).map(inp => planInputControl(s.id, inp)).join("");
           const result = s.result ? `<p class="card-note">Result: <code>${esc(typeof s.result === "string" ? s.result : JSON.stringify(s.result))}</code></p>` : "";
-          const run = s.canRun ? button("Run", "plan-run-step", s.id, "primary") : "";
+          const run = s.canRun ? button(s.state === "failed" ? "Retry" : "Run", "plan-run-step", s.id, "primary") : "";
           return `<div class="plan-step" data-step="${esc(s.id)}">
             <div class="plan-step-head"><span class="plan-step-no">${i + 1}</span><span class="plan-step-name"><code>${esc(s.provider)}/${esc(s.action)}</code>${s.title ? ` · ${esc(s.title)}` : ""}</span>${badge(planStatusLabels[s.state] || s.state, planStepTone(s.state))}</div>
             ${s.reason ? `<p class="card-note">${esc(s.reason)}</p>` : ""}

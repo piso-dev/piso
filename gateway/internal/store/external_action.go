@@ -403,7 +403,9 @@ func (s *Store) ApproveExternalAction(ctx context.Context, client *http.Client, 
 	if rec.Revision != revision {
 		return rec, fmt.Errorf("request revision changed; reopen the card")
 	}
-	if !(rec.Status == ActionStatusProposed || rec.Status == ActionStatusFailed && rec.Retryable) {
+	retryable := rec.Retryable || rec.PlanID != ""
+	if !(rec.Status == ActionStatusProposed ||
+		(rec.Status == ActionStatusFailed && retryable)) {
 		return rec, fmt.Errorf("request cannot be approved in its current state")
 	}
 	rec.Approved = true
@@ -673,7 +675,14 @@ func (s *Store) prepareExecution(id string, revision int, human bool) (ExternalA
 	if rec.Status == provider.SuccessStatus() {
 		return rec, provider, SecretRec{}, nil
 	}
-	allowed := (human && (rec.Status == ActionStatusProposed || rec.Status == ActionStatusFailed && rec.Retryable)) ||
+	// A human may retry any failed plan step after fixing the cause: Retryable is
+	// the automatic-retry heuristic and does not bind the human. A standalone
+	// proposal still gates on Retryable, because a definite refusal (a taken
+	// name, a moved price) must be re-proposed, not replayed. An unknown outcome
+	// is excluded either way: a possible side effect must never be replayed.
+	retryable := rec.Retryable || rec.PlanID != ""
+	allowed := (human && (rec.Status == ActionStatusProposed ||
+		(rec.Status == ActionStatusFailed && retryable))) ||
 		rec.Status == ActionStatusApproved ||
 		(!human && rec.Automatic && rec.Status == ActionStatusReady)
 	if !allowed {

@@ -162,6 +162,22 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 	}
 }
 
+func TestUpstreamMessageIncludesValidationDetail(t *testing.T) {
+	raw := []byte(`{"message":"Validation failed.","errors":{"docker_compose_raw":["The docker_compose_raw field must be a string."],"name":"Invalid name."}}`)
+	got := upstreamMessage(raw)
+	for _, want := range []string{"Validation failed.", "docker_compose_raw: The docker_compose_raw field must be a string.", "name: Invalid name."} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("message missing %q: %s", want, got)
+		}
+	}
+	if got := upstreamMessage([]byte(`{"message":"Not found."}`)); got != "Not found." {
+		t.Fatalf("plain message = %q", got)
+	}
+	if got := upstreamMessage([]byte(`<html>oops</html>`)); got != "request was rejected" {
+		t.Fatalf("non-json = %q", got)
+	}
+}
+
 func TestErrorsDoNotLeakTokenOrBody(t *testing.T) {
 	client := transport(func(r *http.Request) (*http.Response, error) {
 		return jsonResponse(401, `{"message":"Unauthenticated","token":"tok-secret-value"}`), nil

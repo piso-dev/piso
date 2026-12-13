@@ -214,7 +214,7 @@ func (h *Handler) toolPlanGet(caller store.WorkerRec, args json.RawMessage) (any
 	}
 	return map[string]any{
 		"id": rec.ID, "title": rec.Title, "status": rec.Status, "version": rec.Version,
-		"lastAction": rec.LastAction, "steps": h.planStepsJSON(rec),
+		"session": rec.Session, "lastAction": rec.LastAction, "steps": h.planStepsJSON(rec),
 	}, nil
 }
 

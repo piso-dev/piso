@@ -60,8 +60,11 @@ func (s *Server) planView(plan store.PlanRec) planView {
 	for _, st := range steps {
 		state := store.StepState(st)
 		ready, reason := s.Store.PlanStepReadiness(st)
+		// A failed step is runnable again: a human may retry it after fixing the
+		// cause. Retryable only governs automatic retries. An unknown outcome is
+		// deliberately not runnable, because it might already have applied.
 		canRun := ready && (st.Status == store.ActionStatusProposed ||
-			(st.Status == store.ActionStatusFailed && st.Retryable))
+			st.Status == store.ActionStatusFailed)
 		view.Steps = append(view.Steps, planStepView{
 			ID: st.ID, Provider: st.Provider, Action: st.Action, Title: st.StepTitle,
 			Order: st.PlanOrder, State: state, Reason: reason, Error: st.Error,
@@ -171,7 +174,8 @@ func (s *Server) handlePlanRunAll(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePlanRunStep(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	stepID := r.PathValue("stepID")
-	if _, ok := s.Store.Plan(id); !ok {
+	plan, found := s.Store.Plan(id)
+	if !found {
 		writeJSON(w, 404, map[string]string{"error": "plan not found"})
 		return
 	}
@@ -180,15 +184,15 @@ func (s *Server) handlePlanRunStep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var step store.ExternalActionRec
-	found := false
+	stepFound := false
 	for _, st := range s.Store.ExternalActionsForPlan(id) {
 		if st.ID == stepID {
 			step = st
-			found = true
+			stepFound = true
 			break
 		}
 	}
-	if !found {
+	if !stepFound {
 		writeJSON(w, 404, map[string]string{"error": "step not found"})
 		return
 	}
@@ -202,11 +206,29 @@ func (s *Server) handlePlanRunStep(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 409, map[string]string{"error": reason})
 		return
 	}
-	if _, err := s.Store.ApproveExternalAction(r.Context(), s.httpClient(), step.ID, step.Revision); err != nil {
+	approved, err := s.Store.ApproveExternalAction(r.Context(), s.httpClient(), step.ID, step.Revision)
+	if err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
+	// Retrying a step in a Run-all plan resumes it so the remaining steps
+	// continue. A step-by-step plan is left where it is. A retry that fails
+	// again (an inline provider that returns to failed) does not resume.
 	updated, _ := s.Store.Plan(id)
+	if approved.Status != store.ActionStatusFailed && plan.RunAll && updated.Status == store.PlanStatusFailed {
+		if resumed, err := s.Store.PlanSetResumed(id); err == nil {
+			updated = resumed
+		}
+	}
+	// A terminal failure on a manual run wakes the authoring session, the same
+	// as the background runner does for a Run-all plan. The key is the step
+	// revision, so a later runner nudge for the same outcome is deduped.
+	switch {
+	case approved.Status == store.ActionStatusUnknown:
+		s.nudgePlanFailure(plan, approved, "the outcome is unknown: "+approved.Error)
+	case approved.Status == store.ActionStatusFailed && !approved.Retryable:
+		s.nudgePlanFailure(plan, approved, approved.Error)
+	}
 	writeJSON(w, 200, s.planView(updated))
 }
 
@@ -254,9 +276,14 @@ func (s *Server) nudgePlanFailure(plan store.PlanRec, step store.ExternalActionR
 		label = step.ID
 	}
 	text := fmt.Sprintf("Plan %s failed at step %q: %s", plan.ID, label, strings.TrimSpace(reason))
-	if _, err := s.Nudge(NudgeRequest{Worker: plan.Worker, Session: plan.Session, Kind: "prompt", Text: text, Key: "plan-fail-" + plan.ID + "-" + strconv.Itoa(step.Revision)}); err != nil {
-		log.Printf("plan %s: failure nudge: %v", plan.ID, err)
+	id, err := s.Nudge(NudgeRequest{Worker: plan.Worker, Session: plan.Session, Kind: "prompt", Text: text, Key: "plan-fail-" + plan.ID + "-" + strconv.Itoa(step.Revision)})
+	if err != nil {
+		log.Printf("plan %s: failure nudge refused for %s/%s: %v", plan.ID, plan.Worker, plan.Session, err)
+		return
 	}
+	// Logged on success too: the queue is the only place to see a nudge on a
+	// local worker, where no supervisor poller is running to deliver it.
+	log.Printf("plan %s: failure nudge queued for %s/%s: %s", plan.ID, plan.Worker, plan.Session, id)
 }
 
 // runPlanPass walks every running plan and advances its first unfinished step.
