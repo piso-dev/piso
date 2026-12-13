@@ -214,3 +214,104 @@ func TestGitActionsSecretsRequiresConnectionGrant(t *testing.T) {
 		t.Fatalf("a granted connection was refused: %v", err)
 	}
 }
+
+// An edit keeps the step id and position, so a later $step: reference still
+// resolves, and it bumps the revision so an earlier approval cannot run.
+func TestPlanEditStepKeepsIdentityAndBumpsRevision(t *testing.T) {
+	st := planStore(t)
+	caller := WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	plan, _, err := st.ProposePlan(caller, "edit-1", "", "Deploy acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, step, _, err := st.PlanAddStep(caller, plan.ID, plan.Version,
+		ProviderCoolify, ActionCreateProject, "conn", "Create project",
+		json.RawMessage(`{"name":"acme"}`), "test step", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	title := "Create the acme project"
+	inputs := []PlanStepInput{{Name: "TOKEN", Kind: "secret", Required: true}}
+	updated, edited, conflict, err := st.PlanEditStep(caller, plan.ID, plan.Version, step.ID, PlanStepPatch{
+		Title: &title, Target: json.RawMessage(`{"name":"acme-2"}`), Inputs: &inputs,
+	})
+	if err != nil || conflict {
+		t.Fatalf("edit conflict=%v err=%v", conflict, err)
+	}
+	if edited.ID != step.ID || edited.PlanOrder != step.PlanOrder || edited.PlanID != plan.ID {
+		t.Fatalf("identity changed: %+v", edited)
+	}
+	if edited.StepTitle != title || edited.Revision != step.Revision+1 || edited.Approved {
+		t.Fatalf("edit not applied: %+v", edited)
+	}
+	if len(edited.StepInputs) != 1 || edited.StepInputs[0].Name != "TOKEN" {
+		t.Fatalf("inputs not replaced: %+v", edited.StepInputs)
+	}
+	var target map[string]any
+	if err := json.Unmarshal(edited.Target, &target); err != nil || target["name"] != "acme-2" {
+		t.Fatalf("target not replaced: %s", edited.Target)
+	}
+	if updated.Version != plan.Version+1 || updated.LastAction.Action != "step_edit" {
+		t.Fatalf("plan not advanced: %+v", updated.LastAction)
+	}
+}
+
+func TestPlanEditStepRefusesForeignFinishedAndStale(t *testing.T) {
+	st := planStore(t)
+	caller := WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	plan, _, err := st.ProposePlan(caller, "edit-2", "", "Deploy acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, step, _, err := st.PlanAddStep(caller, plan.ID, plan.Version,
+		ProviderCoolify, ActionCreateProject, "conn", "Create project",
+		json.RawMessage(`{"name":"acme"}`), "test step", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A foreign worker sees nothing.
+	other := WorkerRec{Name: "piso-worker-other", Slug: "other"}
+	if _, _, _, err := st.PlanEditStep(other, plan.ID, plan.Version, step.ID, PlanStepPatch{Target: json.RawMessage(`{"name":"x"}`)}); err == nil {
+		t.Fatal("a foreign worker edited a plan")
+	}
+	// A stale version is a conflict, not an edit.
+	if _, _, conflict, err := st.PlanEditStep(caller, plan.ID, plan.Version-1, step.ID, PlanStepPatch{Target: json.RawMessage(`{"name":"x"}`)}); err != nil || !conflict {
+		t.Fatalf("stale edit conflict=%v err=%v", conflict, err)
+	}
+	// A step that has run is not editable.
+	st.mu.Lock()
+	if j := st.actionIndexLocked(step.ID); j >= 0 {
+		st.state.ExternalActions[j].Status = "project_created"
+	}
+	st.mu.Unlock()
+	if _, _, _, err := st.PlanEditStep(caller, plan.ID, plan.Version, step.ID, PlanStepPatch{Target: json.RawMessage(`{"name":"x"}`)}); err == nil {
+		t.Fatal("a finished step was edited")
+	}
+}
+
+func TestPlanWithdrawDeletesPlanAndIsVersionFenced(t *testing.T) {
+	st := planStore(t)
+	caller := WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	plan, _, err := st.ProposePlan(caller, "withdraw-1", "", "Deploy acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, step, _, err := st.PlanAddStep(caller, plan.ID, plan.Version,
+		ProviderCoolify, ActionCreateProject, "conn", "Create project",
+		json.RawMessage(`{"name":"acme"}`), "test step", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, conflict, err := st.PlanWithdraw(caller, plan.ID, plan.Version-1); err != nil || !conflict {
+		t.Fatalf("stale withdraw conflict=%v err=%v", conflict, err)
+	}
+	if _, conflict, err := st.PlanWithdraw(caller, plan.ID, plan.Version); err != nil || conflict {
+		t.Fatalf("withdraw conflict=%v err=%v", conflict, err)
+	}
+	if _, ok := st.Plan(plan.ID); ok {
+		t.Fatal("plan still present after withdraw")
+	}
+	if _, ok := st.ExternalAction(step.ID); ok {
+		t.Fatal("step still present after withdraw")
+	}
+}

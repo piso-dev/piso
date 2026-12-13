@@ -200,6 +200,98 @@ func (s *Store) attachPlanStep(planID string, order int, stepID, title string, i
 	return s.save()
 }
 
+// PlanStepPatch is a partial update to a draft step. A nil field is left
+// unchanged. Provider, action, connection, outputs and position are not
+// editable: a change to any of those is a remove and add. Keeping the step id
+// and its output contract stable is what keeps every $step: reference valid.
+type PlanStepPatch struct {
+	Title     *string
+	Target    json.RawMessage
+	Rationale *string
+	Inputs    *[]PlanStepInput
+}
+
+// PlanEditStep patches a draft step in place. It keeps the step id and its plan
+// position, so a later step's $step: reference still resolves. A step that has
+// already run, or one that is in flight, is refused. A changed payload bumps
+// the action revision and clears an earlier approval, so a stale human
+// approval can never execute the new payload.
+func (s *Store) PlanEditStep(caller WorkerRec, id string, expectedVersion int, stepID string, patch PlanStepPatch) (PlanRec, ExternalActionRec, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := s.planRecIndexLocked(id)
+	if i < 0 {
+		return PlanRec{}, ExternalActionRec{}, false, fmt.Errorf("plan not found")
+	}
+	beforePlan := s.state.Plans[i]
+	rec := beforePlan
+	if rec.Worker != caller.Name {
+		return PlanRec{}, ExternalActionRec{}, false, fmt.Errorf("plan not found")
+	}
+	if rec.Status != PlanStatusDraft {
+		return rec, ExternalActionRec{}, false, fmt.Errorf("a %s plan can no longer be edited", rec.Status)
+	}
+	if rec.Version != expectedVersion {
+		return rec, ExternalActionRec{}, true, nil
+	}
+	j := s.actionIndexLocked(stepID)
+	if j < 0 || s.state.ExternalActions[j].PlanID != id {
+		return rec, ExternalActionRec{}, false, fmt.Errorf("step not found")
+	}
+	beforeStep := s.state.ExternalActions[j]
+	step := beforeStep
+	switch step.Status {
+	case ActionStatusProposed, ActionStatusReady, ActionStatusFailed:
+	default:
+		return rec, step, false, fmt.Errorf("a step that has started can no longer be edited")
+	}
+	// A new target is validated the same way a new step is: the provider
+	// Validate, then the raw-reference check, before anything is stored.
+	if len(patch.Target) > 0 {
+		provider, ok := lookupActionProvider(step.Provider, step.Action)
+		if !ok {
+			return rec, step, false, fmt.Errorf("unknown external action")
+		}
+		if err := provider.Validate(patch.Target); err != nil {
+			return rec, step, false, err
+		}
+		if rv, ok := provider.(RawTargetValidator); ok {
+			if err := rv.ValidateRawTarget(patch.Target); err != nil {
+				return rec, step, false, err
+			}
+		}
+		step.Target = append(json.RawMessage(nil), patch.Target...)
+	}
+	if patch.Title != nil {
+		step.StepTitle = strings.TrimSpace(*patch.Title)
+	}
+	if patch.Rationale != nil {
+		step.Rationale = strings.TrimSpace(*patch.Rationale)
+	}
+	if patch.Inputs != nil {
+		step.StepInputs = *patch.Inputs
+	}
+	step.Revision++
+	step.Approved = false
+	step.Status = ActionStatusProposed
+	step.Result = nil
+	step.Error = ""
+	step.Retryable = false
+	step.UpdatedAt = time.Now().UTC()
+	s.state.ExternalActions[j] = step
+
+	rec.Version++
+	rec.LastAction = PlanAction{By: "worker", Action: "step_edit", At: time.Now().UTC()}
+	rec.UpdatedAt = rec.LastAction.At
+	s.state.Plans[i] = rec
+	if err := s.save(); err != nil {
+		s.state.ExternalActions[j] = beforeStep
+		s.state.Plans[i] = beforePlan
+		return beforePlan, beforeStep, false, fmt.Errorf("could not persist plan")
+	}
+	return rec, step, false, nil
+}
+
 // PlanRemoveStep removes a draft step and deletes its action.
 func (s *Store) PlanRemoveStep(caller WorkerRec, id string, expectedVersion int, stepID string) (PlanRec, bool, error) {
 	s.mu.Lock()
@@ -408,6 +500,40 @@ func (s *Store) PlanReject(id string) (PlanRec, error) {
 		return rec, fmt.Errorf("could not persist plan")
 	}
 	return rec, nil
+}
+
+// PlanWithdraw deletes a draft plan and its steps on the owning worker's
+// request. It is refused while any step has an unknown outcome, because the
+// only record of a possible side effect must not vanish. Version-fenced.
+func (s *Store) PlanWithdraw(caller WorkerRec, id string, expectedVersion int) (PlanRec, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := s.planRecIndexLocked(id)
+	if i < 0 {
+		return PlanRec{}, false, fmt.Errorf("plan not found")
+	}
+	rec := s.state.Plans[i]
+	if rec.Worker != caller.Name {
+		return PlanRec{}, false, fmt.Errorf("plan not found")
+	}
+	if rec.Version != expectedVersion {
+		return rec, true, nil
+	}
+	for _, step := range s.state.ExternalActions {
+		if step.PlanID == id && step.Status == ActionStatusUnknown {
+			return rec, false, fmt.Errorf("a step has an unknown outcome; resolve it before withdrawing")
+		}
+	}
+	beforePlans := append([]PlanRec(nil), s.state.Plans...)
+	beforeActions := append([]ExternalActionRec(nil), s.state.ExternalActions...)
+	s.state.Plans = append(s.state.Plans[:i], s.state.Plans[i+1:]...)
+	s.state.ExternalActions = filterExternalActions(s.state.ExternalActions, func(a ExternalActionRec) bool { return a.PlanID != id })
+	if err := s.save(); err != nil {
+		s.state.Plans = beforePlans
+		s.state.ExternalActions = beforeActions
+		return rec, false, fmt.Errorf("could not persist plan")
+	}
+	return rec, false, nil
 }
 
 func (s *Store) applyPlanRec(id string, fn func(*PlanRec) error, action string) (PlanRec, error) {

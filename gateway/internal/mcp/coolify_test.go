@@ -61,8 +61,9 @@ func TestCoolifyToolSurfaceIsPlanOnly(t *testing.T) {
 		}
 	}
 	for _, name := range []string{
-		"deployment_plan_create", "deployment_plan_step_add",
+		"deployment_plan_create", "deployment_plan_step_add", "deployment_plan_step_edit",
 		"deployment_plan_step_remove", "deployment_plan_set_title", "deployment_plan_submit",
+		"deployment_plan_withdraw",
 	} {
 		tool, ok := h.tools[name]
 		if !ok {
@@ -220,5 +221,52 @@ func TestCoolifyInternetDisabled(t *testing.T) {
 	h := New(coolifyStore(t, []string{"demo"}, true), nil, t.TempDir())
 	if _, err := h.tools["coolify_servers_list"].Call(store.WorkerRec{Name: "piso-worker-demo", Slug: "demo", InternetDisabled: true}, json.RawMessage(`{}`)); err == nil {
 		t.Fatal("internet-disabled worker was allowed")
+	}
+}
+
+// The edit tool patches a step in place and the withdraw tool deletes the
+// plan. Both are thin wrappers over the store; this checks the wire shape.
+func TestPlanStepEditAndWithdrawTools(t *testing.T) {
+	h := New(coolifyStore(t, []string{"demo"}, true), nil, t.TempDir())
+	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	plan, _, err := h.Store.ProposePlan(caller, "mcp-edit", "", "Deploy acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, step, _, err := h.Store.PlanAddStep(caller, plan.ID, plan.Version,
+		store.ProviderCoolify, store.ActionCreateProject, "conn", "Create project",
+		json.RawMessage(`{"name":"acme"}`), "test step", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	args, _ := json.Marshal(map[string]any{
+		"id": plan.ID, "expectedVersion": plan.Version, "stepId": step.ID,
+		"target": map[string]any{"name": "acme-2"},
+	})
+	result, rpcErr := h.tools["deployment_plan_step_edit"].Call(caller, args)
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	edited := result.(map[string]any)
+	if edited["ok"] != true || edited["stepId"] != step.ID {
+		t.Fatalf("edit result: %+v", edited)
+	}
+
+	version, ok := edited["version"].(int)
+	if !ok {
+		t.Fatalf("edit version type: %T", edited["version"])
+	}
+	args, _ = json.Marshal(map[string]any{"id": plan.ID, "expectedVersion": version})
+	result, rpcErr = h.tools["deployment_plan_withdraw"].Call(caller, args)
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	withdrawn := result.(map[string]any)
+	if withdrawn["withdrawn"] != true {
+		t.Fatalf("withdraw result: %+v", withdrawn)
+	}
+	if _, ok := h.Store.Plan(plan.ID); ok {
+		t.Fatal("plan still present after withdraw")
 	}
 }
