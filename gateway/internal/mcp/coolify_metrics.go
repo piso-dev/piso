@@ -22,7 +22,12 @@ import (
 // not the "prometheus.scrape.all" the exporter documents, and a wrong job
 // filter returns zero series -- which is indistinguishable from an exporter
 // that is not scraped. This was confirmed against the live store.
-const hostMetricsSelector = `host_interface_ip_info{interface="wg0",family="ipv4",coolify_server=~".+"} or host_docker_published_port{coolify_server=~".+"} or host_listening_port{coolify_server=~".+",proto="tcp"} or host_free_port_range{proto="tcp",coolify_server=~".+"}`
+//
+// Two series carry the host addresses. The private one is a fact about the host
+// (the wireguard interface). The public one is a sidecar's external lookup, and
+// it has no interface label because the address is on no local interface; when
+// the lookup fails the series is dropped rather than written empty.
+const hostMetricsSelector = `host_interface_ip_info{interface="wg0",family="ipv4",coolify_server=~".+"} or host_public_ip_info{family="ipv4",coolify_server=~".+"} or host_docker_published_port{coolify_server=~".+"} or host_listening_port{coolify_server=~".+",proto="tcp"} or host_free_port_range{proto="tcp",coolify_server=~".+"}`
 
 // hostMetricsAllocatableMax bounds the allocatable band. The exporter also
 // reports the ephemeral range above 60000 as free; those ports are not for
@@ -36,6 +41,9 @@ const hostMetricsAllocatableMax = 60000
 // resource from the Coolify application mappings.
 type hostMetrics struct {
 	WireguardIP string
+	// PublicIP is the host's public IPv4, read from host_public_ip_info (an
+	// external lookup) rather than from a local interface. It is the DNS target.
+	PublicIP string
 	// Range is the band the free blocks span, for example "1024-32767". It is
 	// empty when the exporter reported no allocatable block.
 	Range      string
@@ -52,14 +60,15 @@ type hostPortBlock struct {
 // sorted and rendered.
 type hostMetricsAccumulator struct {
 	wireguardIP string
+	publicIP    string
 	free        []hostPortBlock
 	used        map[int]bool
 }
 
-// fetchHostMetrics reads the wireguard IP, the free port blocks, and the used
-// host ports of the given servers, keyed by Coolify server UUID. It reads every
-// family once for all the servers in one instant query and returns a map that
-// holds only the servers that appeared in the metrics.
+// fetchHostMetrics reads the public and wireguard IPs, the free port blocks,
+// and the used host ports of the given servers, keyed by Coolify server UUID.
+// It reads every series family once for all the servers in one instant query
+// and returns a map that holds only the servers that appeared in the metrics.
 func fetchHostMetrics(ctx context.Context, s *observability.Session, servers []coolify.Server) (map[string]hostMetrics, error) {
 	wanted := make(map[string]bool, len(servers))
 	for _, srv := range servers {
@@ -98,8 +107,22 @@ func parseHostMetrics(result observability.MetricResult, wanted map[string]bool)
 		}
 		switch series.Labels["__name__"] {
 		case "host_interface_ip_info":
-			if a := get(id); a.wireguardIP == "" {
+			// The private wireguard address, the address a compose writes.
+			if a := get(id); a.wireguardIP == "" && series.Labels["interface"] == "wg0" {
 				a.wireguardIP = strings.TrimSpace(series.Labels["addr"])
+			}
+		case "host_public_ip_info":
+			// The public address, reported by an external lookup. It has no
+			// interface label: the address is on no local interface. The sidecar
+			// drops the series when the lookup fails, so an absent series is the
+			// failure signal; a private address is still rejected, because a
+			// misconfigured lookup endpoint must never become a DNS target.
+			addr := strings.TrimSpace(series.Labels["addr"])
+			if coolify.IsPublicIPv4(addr) {
+				a := get(id)
+				if a.publicIP == "" || addr < a.publicIP {
+					a.publicIP = addr
+				}
 			}
 		case "host_free_port_range":
 			lo, hi, ok := parseHostPortRange(series.Labels["start"], series.Labels["end"])
@@ -148,7 +171,7 @@ func (a *hostMetricsAccumulator) view() hostMetrics {
 		}
 		blocks = append(blocks, b)
 	}
-	m := hostMetrics{WireguardIP: a.wireguardIP, FreeRanges: []string{}, UsedPorts: []coolifyUsedPort{}}
+	m := hostMetrics{WireguardIP: a.wireguardIP, PublicIP: a.publicIP, FreeRanges: []string{}, UsedPorts: []coolifyUsedPort{}}
 	bandLo, bandHi := 0, 0
 	for _, b := range blocks {
 		m.FreeRanges = append(m.FreeRanges, formatHostPortRange(b.lo, b.hi))

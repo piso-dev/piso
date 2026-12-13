@@ -34,6 +34,12 @@ func ipSeries(server, addr string) observability.MetricSeries {
 	return metricSeries("host_interface_ip_info", map[string]string{"coolify_server": server, "interface": "wg0", "family": "ipv4", "addr": addr})
 }
 
+// publicIPSeries is the external-lookup metric. It has no interface label: the
+// address is on no local interface.
+func publicIPSeries(server, addr string) observability.MetricSeries {
+	return metricSeries("host_public_ip_info", map[string]string{"coolify_server": server, "family": "ipv4", "addr": addr})
+}
+
 const (
 	mainServer = "a0pxsf7vne1fhjc73jhk3tw5"
 	appServer  = "g1aktzovbug0tpho0pnukat5"
@@ -45,6 +51,14 @@ func liveFixture() observability.MetricResult {
 		ipSeries(mainServer, "10.10.0.1"),
 		ipSeries(appServer, "10.10.0.3"),
 		ipSeries(dbServer, "10.10.0.2"),
+
+		// The public address comes from the sidecar's external lookup, a distinct
+		// metric with no interface label.
+		publicIPSeries(mainServer, "203.0.113.1"),
+		publicIPSeries(appServer, "203.0.113.3"),
+		publicIPSeries(dbServer, "203.0.113.2"),
+		// A misconfigured lookup that returns a private address must be rejected.
+		publicIPSeries(mainServer, "10.0.0.9"),
 
 		// main: allocatable blocks and the ephemeral block, plus listeners and
 		// docker publishers. 22, 53 and 51820 fall outside the band.
@@ -130,6 +144,9 @@ func TestParseHostMetricsLiveShape(t *testing.T) {
 	if main.WireguardIP != "10.10.0.1" {
 		t.Errorf("main ip: got %q", main.WireguardIP)
 	}
+	if main.PublicIP != "203.0.113.1" {
+		t.Errorf("main public ip: got %q", main.PublicIP)
+	}
 	wantMainFree := []string{"1024-3099", "3101-6000", "6003-7999", "8001-8427", "8429-22221", "22223-32767"}
 	assertStrings(t, "main free", main.FreeRanges, wantMainFree)
 	assertHostPorts(t, "main used", main.UsedPorts, []int{3100, 6001, 6002, 8000, 8428, 22222})
@@ -141,11 +158,17 @@ func TestParseHostMetricsLiveShape(t *testing.T) {
 	if app.WireguardIP != "10.10.0.3" {
 		t.Errorf("application-1 ip: got %q", app.WireguardIP)
 	}
+	if app.PublicIP != "203.0.113.3" {
+		t.Errorf("application-1 public ip: got %q", app.PublicIP)
+	}
 	assertHostPorts(t, "application-1 used", app.UsedPorts, []int{2222, 3080, 4000, 8073, 8074, 8231, 18300, 18301, 18302})
 
 	db := got[dbServer]
 	if db.WireguardIP != "10.10.0.2" {
 		t.Errorf("database-1 ip: got %q", db.WireguardIP)
+	}
+	if db.PublicIP != "203.0.113.2" {
+		t.Errorf("database-1 public ip: got %q", db.PublicIP)
 	}
 	assertStrings(t, "database-1 free", db.FreeRanges, []string{"1024-2018", "2020-32767"})
 	assertHostPorts(t, "database-1 used", db.UsedPorts, []int{2019})
@@ -155,6 +178,27 @@ func TestParseHostMetricsLiveShape(t *testing.T) {
 
 	for id, m := range got {
 		assertPortConsistency(t, id, m)
+	}
+}
+
+// TestParseHostMetricsPublicIPFromLookup proves the public IP is taken from
+// host_public_ip_info, not from a local interface, that a private address is
+// rejected, and that the lowest address wins when a lookup reports more than
+// one.
+func TestParseHostMetricsPublicIPFromLookup(t *testing.T) {
+	result := observability.MetricResult{Series: []observability.MetricSeries{
+		ipSeries(mainServer, "10.10.0.1"),
+		publicIPSeries(mainServer, "203.0.113.9"),
+		publicIPSeries(mainServer, "203.0.113.7"),
+		publicIPSeries(mainServer, "10.0.0.9"),
+	}}
+	got := parseHostMetrics(result, map[string]bool{mainServer: true})
+	m := got[mainServer]
+	if m.WireguardIP != "10.10.0.1" {
+		t.Errorf("wireguard ip: got %q", m.WireguardIP)
+	}
+	if m.PublicIP != "203.0.113.7" {
+		t.Errorf("public ip: got %q", m.PublicIP)
 	}
 }
 

@@ -50,7 +50,9 @@ func overlayCoolify(t *testing.T, apps string) *http.Client {
 	t.Helper()
 	var seen []string
 	return coolifyTransport(t, map[string]string{
-		"/api/v1/servers":      `[{"uuid":"srv-app","name":"application-1","ip":"10.0.0.3","settings":{"public_ipv4":"203.0.113.7"}}]`,
+		// Coolify's settings report a different address than the host metrics,
+		// so a test can prove only the metrics one is used.
+		"/api/v1/servers":      `[{"uuid":"srv-app","name":"application-1","ip":"10.0.0.3","settings":{"public_ipv4":"198.51.100.9"}}]`,
 		"/api/v1/projects":     `[{"uuid":"proj-1","name":"acme"}]`,
 		"/api/v1/applications": apps,
 	}, &seen)
@@ -93,6 +95,7 @@ func TestCoolifyServersListOverlaysHostMetrics(t *testing.T) {
 		query = r.URL.Query().Get("query")
 		return obsReply(vectorReply(
 			map[string]string{"__name__": "host_interface_ip_info", "coolify_server": "srv-app", "interface": "wg0", "family": "ipv4", "addr": "10.10.0.3"},
+			map[string]string{"__name__": "host_public_ip_info", "coolify_server": "srv-app", "family": "ipv4", "addr": "203.0.113.7"},
 			map[string]string{"__name__": "host_free_port_range", "coolify_server": "srv-app", "proto": "tcp", "start": "9000", "end": "9079"},
 			map[string]string{"__name__": "host_free_port_range", "coolify_server": "srv-app", "proto": "tcp", "start": "9081", "end": "9100"},
 			map[string]string{"__name__": "host_docker_published_port", "coolify_server": "srv-app", "proto": "tcp", "port": "9080"},
@@ -125,9 +128,10 @@ func TestCoolifyServersListOverlaysHostMetrics(t *testing.T) {
 	if strings.Contains(query, "job=") {
 		t.Fatalf("selector must not filter on job, which is integrations/unix: %q", query)
 	}
-	// The Coolify-reported public IP and the internal wireguard IP are both
-	// returned, and they are distinct addresses.
-	if srv.PublicIP != "203.0.113.7" || srv.PublicIPSource != "coolify" {
+	// The host-metrics public IP and the internal wireguard IP are both
+	// returned, and they are distinct addresses. Coolify's settings.public_ipv4
+	// is ignored.
+	if srv.PublicIP != "203.0.113.7" || srv.PublicIPSource != "metrics" {
 		t.Fatalf("public ip = %q source %q", srv.PublicIP, srv.PublicIPSource)
 	}
 	if srv.CoolifyIP != "10.0.0.3" {
@@ -162,7 +166,7 @@ func TestCoolifyServersListFallsBackWhenMetricsFail(t *testing.T) {
 		t.Fatalf("metrics status = %+v", listing.Metrics)
 	}
 	srv := listing.Connections[0].Servers[0]
-	if srv.WireguardIP != "" || srv.PortsSource != "coolify" {
+	if srv.WireguardIP != "" || srv.PublicIP != "" || srv.PortsSource != "coolify" {
 		t.Fatalf("fallback not applied: %+v", srv)
 	}
 	if srv.Ports.Range != "8000-8002" || len(srv.Ports.Free) != 1 || srv.Ports.Free[0] != "8001-8002" {
@@ -191,6 +195,9 @@ func TestCoolifyServersListReportsAbsentSeries(t *testing.T) {
 	srv := listing.Connections[0].Servers[0]
 	if srv.WireguardIP != "" || srv.WireguardIPSource != "absent" {
 		t.Fatalf("absent IP not marked: %+v", srv)
+	}
+	if srv.PublicIP != "" || srv.PublicIPSource != "absent" {
+		t.Fatalf("absent public IP not marked: %+v", srv)
 	}
 	if srv.PortsSource != "coolify" {
 		t.Fatalf("ports should fall back for a server with no series: %q", srv.PortsSource)

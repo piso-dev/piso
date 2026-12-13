@@ -27,7 +27,7 @@ func (h *Handler) registerCoolify() {
 
 	h.Register(Tool{
 		Name:        "coolify_servers_list",
-		Description: "Summarise every reachable Coolify server: id, name, the wireguard IP read from host metrics, reachability, roles and capabilities, the host ports in use and free, and the running applications on each. Also lists the projects, so a plan can name an existing one. Read-only.",
+		Description: "Summarise every reachable Coolify server: id, name, the public and wireguard IPs read from host metrics, reachability, roles and capabilities, the host ports in use and free, and the running applications on each. Also lists the projects, so a plan can name an existing one. Read-only.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
 		Call:        h.toolCoolifyServersList,
 	})
@@ -214,9 +214,12 @@ type coolifyServerView struct {
 	Name              string `json:"name"`
 	WireguardIP       string `json:"wireguardIp,omitempty"`
 	WireguardIPSource string `json:"wireguardIpSource,omitempty"`
-	// PublicIP is the Coolify-reported public IPv4 (settings.public_ipv4), the
-	// DNS target. CoolifyIP is the address Coolify connects over, which may be
+	// PublicIP is the public IPv4 read from host metrics, the DNS target. It
+	// comes from host_public_ip_info, an external lookup, a different series from
+	// WireguardIP. CoolifyIP is the address Coolify connects over, which may be
 	// internal. WireguardIP above is the internal address a compose writes.
+	// Neither Coolify's settings.public_ipv4 nor its server ip is used: the live
+	// host is the only source.
 	PublicIP       string `json:"publicIp,omitempty"`
 	PublicIPv6     string `json:"publicIpv6,omitempty"`
 	PublicIPSource string `json:"publicIpSource,omitempty"`
@@ -356,32 +359,13 @@ func (h *Handler) toolCoolifyServersList(caller store.WorkerRec, args json.RawMe
 		for _, srv := range servers {
 			apps := byServer[srv.UUID]
 			sort.Slice(apps, func(i, j int) bool { return apps[i].Name < apps[j].Name })
-			// The server carries two addresses for two purposes: the public IP is
-			// the Coolify-reported address (the target for a DNS record), and the
-			// wireguard IP read from host metrics is the internal address a worker
-			// writes into a compose.
+			// The public and wireguard addresses are both read from host metrics:
+			// the public one is the DNS target, the wireguard one is the internal
+			// address a worker writes into a compose.
 			view := coolifyServerView{
 				ID: srv.UUID, Name: srv.Name, Reachable: srv.UnreachableCount == 0,
 				CoolifyIP: srv.IP, PublicIPv6: srv.PublicIPv6,
 				WildcardDomain: srv.WildcardDomain, IsCloudflareTunnel: srv.IsCloudflareTunnel,
-			}
-			switch {
-			case srv.PublicIPv4 != "":
-				view.PublicIP = srv.PublicIPv4
-				view.PublicIPSource = "coolify"
-			case coolify.IsPublicIPv4(srv.IP):
-				// Coolify's own rule: a null public_ipv4 falls back to the server
-				// ip, but only when that ip is a public address.
-				view.PublicIP = strings.TrimSpace(srv.IP)
-				view.PublicIPSource = "serverIp"
-			default:
-				view.PublicIPSource = "absent"
-			}
-			if view.PublicIP == "" {
-				if host := coolify.ServerHost(srv.IP); host != "" {
-					view.PublicHost = host
-					view.PublicHostSource = "serverHost"
-				}
 			}
 			if topo, ok := cfg.ServerTopology(srv.UUID); ok {
 				view.Roles = topo.Roles
@@ -398,11 +382,23 @@ func (h *Handler) toolCoolifyServersList(caller store.WorkerRec, args json.RawMe
 				} else {
 					view.WireguardIPSource = "absent"
 				}
+				// The public IP is read from host metrics, from a different series
+				// than the wireguard IP: host_public_ip_info, an external lookup.
+				// An absent series means the lookup failed. Coolify's
+				// settings.public_ipv4 and its server ip are deliberately not used,
+				// so a stale setting cannot become a DNS target.
+				if m.PublicIP != "" {
+					view.PublicIP = m.PublicIP
+					view.PublicIPSource = "metrics"
+				} else {
+					view.PublicIPSource = "absent"
+				}
 			} else {
 				if metricsRead {
 					// The query succeeded but the exporter reported nothing for
-					// this server: its IP is absent, not empty.
+					// this server: its addresses are absent, not empty.
 					view.WireguardIPSource = "absent"
+					view.PublicIPSource = "absent"
 				}
 				if topo, ok := cfg.ServerTopology(srv.UUID); ok {
 					// The operator-declared range is the fallback when no host metrics
@@ -434,6 +430,14 @@ func (h *Handler) toolCoolifyServersList(caller store.WorkerRec, args json.RawMe
 						}
 						view.Ports.Free = coolify.FreePortRanges(lo, hi, used)
 					}
+				}
+			}
+			// A server the metrics report no public IP for may still be reached by
+			// a stable public name, which is a CNAME target.
+			if view.PublicIP == "" {
+				if host := coolify.ServerHost(srv.IP); host != "" {
+					view.PublicHost = host
+					view.PublicHostSource = "serverHost"
 				}
 			}
 			view.Applications = apps

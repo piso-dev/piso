@@ -149,8 +149,10 @@ func TestCoolifyServersListSummarisesTopologyAndPorts(t *testing.T) {
 	if strings.Contains(string(encoded), "real-token") {
 		t.Fatal("token leaked into the server summary")
 	}
-	if srv.PublicIP != "203.0.113.9" || srv.PublicIPSource != "coolify" {
-		t.Fatalf("public ip missing: %+v", srv)
+	// Coolify's settings.public_ipv4 is not a source: the public IP comes only
+	// from host metrics, and this connection has no metrics session.
+	if srv.PublicIP != "" || srv.PublicIPSource != "" {
+		t.Fatalf("public ip must come only from host metrics: %+v", srv)
 	}
 	if srv.CoolifyIP != "10.0.0.3" {
 		t.Fatalf("coolify ip wrong: %+v", srv)
@@ -160,10 +162,11 @@ func TestCoolifyServersListSummarisesTopologyAndPorts(t *testing.T) {
 	}
 }
 
-// A private-network server may expose its public address only through its
-// server ip (a public IP) or its ip being a stable public name. The summary
-// falls back to both, and rejects internal or private values.
-func TestCoolifyServersListFallsBackToServerAddress(t *testing.T) {
+// A private-network server may still be reached by a stable public name. The
+// summary derives publicHost from the server ip when the host metrics report no
+// public IP; the server ip itself is never used as a public IP, because the
+// public IP comes only from host metrics.
+func TestCoolifyServersListDerivesPublicHostFromServerName(t *testing.T) {
 	st := coolifyStore(t, []string{"demo"}, true)
 	var seen []string
 	h := New(st, nil, t.TempDir())
@@ -184,10 +187,10 @@ func TestCoolifyServersListFallsBackToServerAddress(t *testing.T) {
 	if s := byName["primary"]; s.PublicHost != "server.example.com" || s.PublicHostSource != "serverHost" || s.PublicIP != "" {
 		t.Fatalf("primary = %+v", s)
 	}
-	if s := byName["app"]; s.PublicIP != "203.0.113.9" || s.PublicIPSource != "serverIp" || s.PublicHost != "" {
+	if s := byName["app"]; s.PublicIP != "" || s.PublicIPSource != "" || s.PublicHost != "" {
 		t.Fatalf("app = %+v", s)
 	}
-	if s := byName["db"]; s.PublicIP != "" || s.PublicIPSource != "absent" || s.PublicHost != "" {
+	if s := byName["db"]; s.PublicIP != "" || s.PublicIPSource != "" || s.PublicHost != "" {
 		t.Fatalf("db = %+v", s)
 	}
 	if s := byName["local"]; s.PublicIP != "" || s.PublicHost != "" {
