@@ -50,6 +50,7 @@ const (
 	ActionCreateProject       = "create_project"
 	ActionCreateComposeApp    = "create_compose_app"
 	ActionSetEnvMany          = "set_env_many"
+	ActionSetDomains          = "set_domains"
 	ActionCreateDB            = "create_db"
 	ActionDeleteDB            = "delete_db"
 	ActionSetHosts            = "dns_set_hosts"
