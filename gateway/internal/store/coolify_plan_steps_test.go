@@ -68,7 +68,9 @@ func TestCoolifyProjectCreateCreatesWhenAbsent(t *testing.T) {
 			return jsonHTTP(200, `[{"uuid":"p1","name":"other"}]`), nil
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/projects":
 			created = true
-			return jsonHTTP(201, `{"uuid":"p2","name":"acme"}`), nil
+			// Coolify returns only the uuid; the name must fall back to the one
+			// the caller supplied.
+			return jsonHTTP(201, `{"uuid":"p2"}`), nil
 		}
 		return jsonHTTP(404, `{}`), nil
 	})}
@@ -83,6 +85,9 @@ func TestCoolifyProjectCreateCreatesWhenAbsent(t *testing.T) {
 	}
 	if got["uuid"] != "p2" || got["reused"] != nil {
 		t.Fatalf("created project wrong: %v", got)
+	}
+	if got["name"] != "acme" {
+		t.Fatalf("created project name must fall back to the requested name: %v", got)
 	}
 }
 

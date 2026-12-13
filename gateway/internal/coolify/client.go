@@ -824,6 +824,9 @@ func CreateProject(ctx context.Context, client *http.Client, cfg Config, token, 
 	if err != nil {
 		return Project{}, fmt.Errorf("invalid project request")
 	}
+	// The create endpoint returns only the uuid, so the response cannot supply
+	// the name. The name the caller supplied is what Coolify stored; fall back
+	// to it rather than reporting an empty name.
 	var wire struct {
 		UUID string `json:"uuid"`
 		Name string `json:"name"`
@@ -831,7 +834,11 @@ func CreateProject(ctx context.Context, client *http.Client, cfg Config, token, 
 	if err := callBody(ctx, client, cfg, token, http.MethodPost, "/projects", nil, body, &wire); err != nil {
 		return Project{}, err
 	}
-	return Project{UUID: wire.UUID, Name: wire.Name}, nil
+	out := Project{UUID: wire.UUID, Name: strings.TrimSpace(wire.Name)}
+	if out.Name == "" {
+		out.Name = name
+	}
+	return out, nil
 }
 
 // ---- compose applications --------------------------------------------------
