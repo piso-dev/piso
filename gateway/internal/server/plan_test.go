@@ -45,6 +45,36 @@ func TestPlanViewCarriesLiteralTarget(t *testing.T) {
 	}
 }
 
+// A resolved secret literal is masked on the plan page, while an ordinary env
+// literal is shown. Only the value beside a declared secret input is hidden.
+func TestPlanViewMasksSecretsAndShowsPlainValues(t *testing.T) {
+	s := testServer(t)
+	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
+	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	plan, _, err := s.Store.ProposePlan(caller, "req-secret", "", "Show secrets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := json.RawMessage(`{"applications":["app-1"],"envs":[{"key":"POSTGRES_DB","value":"technocore"},{"key":"POSTGRES_PASSWORD","value":"resolved-secret"}]}`)
+	plan, _, _, err = s.Store.PlanAddStep(caller, plan.ID, plan.Version,
+		store.ProviderCoolify, store.ActionSetEnvMany, connection.ID, "Set env", target, "test",
+		[]store.PlanStepInput{{Name: "POSTGRES_PASSWORD", Kind: "secret", Required: true}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := doJSON(t, s.ControlHandler(), "GET", "/api/v1/plans/"+plan.ID, nil)
+	if w.Code != 200 {
+		t.Fatalf("get: %d %s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if strings.Contains(body, "resolved-secret") {
+		t.Fatalf("a declared secret leaked from the plan view: %s", body)
+	}
+	if !strings.Contains(body, "technocore") {
+		t.Fatalf("a plain env value was masked: %s", body)
+	}
+}
+
 // A failed step offers a Retry button to a human even when the failure was not
 // automatically retryable, and retrying it in a Run-all plan resumes the plan.
 func TestFailedPlanStepShowsRetryAndResumesRunAll(t *testing.T) {
@@ -130,5 +160,29 @@ func TestManualStepFailureNudgesThePlanSession(t *testing.T) {
 	}
 	if !strings.Contains(nudges[0].Text, "failed at step") || !strings.Contains(nudges[0].Text, "boom") {
 		t.Fatalf("nudge text = %q", nudges[0].Text)
+	}
+}
+
+// A succeeded step will not run again, so its declared input must not gate a
+// later Run all. The dashboard drops the field for a finished step, so the
+// value is no longer supplied with the request.
+func TestMissingPlanInputsSkipsSucceededSteps(t *testing.T) {
+	done := store.ExternalActionRec{
+		ID: "s1", Provider: store.ProviderCoolify, Action: store.ActionRestart,
+		Status: "restarted",
+		StepInputs: []store.PlanStepInput{
+			{Name: "OLD_SECRET", Kind: "secret", Required: true},
+		},
+	}
+	pending := store.ExternalActionRec{
+		ID: "s2", Provider: store.ProviderCoolify, Action: store.ActionRestart,
+		Status: store.ActionStatusProposed,
+		StepInputs: []store.PlanStepInput{
+			{Name: "OLD_SECRET", Kind: "secret", Required: true},
+		},
+	}
+	in := planRunInput{Values: map[string]string{"s2.OLD_SECRET": "x"}, Options: map[string]bool{}}
+	if missing := missingPlanInputs([]store.ExternalActionRec{done, pending}, in, ""); len(missing) != 0 {
+		t.Fatalf("a succeeded step must not gate the run: %v", missing)
 	}
 }

@@ -325,6 +325,11 @@ func (s *Store) ProposeExternalAction(caller WorkerRec, kind, action, requestID,
 			return ExternalActionRec{}, false, err
 		}
 	}
+	// A redaction marker is a display placeholder, never a payload. Refuse it
+	// so a read-modify-write cannot store the masked value.
+	if TargetHasRedactionSentinel(target) {
+		return ExternalActionRec{}, false, fmt.Errorf("the target contains the redaction marker %q; read the current target again and send the real value", redactionSentinel)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, r := range s.state.ExternalActions {
@@ -676,6 +681,10 @@ func (s *Store) prepareExecution(id string, revision int, human bool) (ExternalA
 	}
 	if rec.Status == provider.SuccessStatus() {
 		return rec, provider, SecretRec{}, nil
+	}
+	// A masked value that reached the record must not be sent to a provider.
+	if TargetHasRedactionSentinel(rec.Target) {
+		return rec, provider, SecretRec{}, fmt.Errorf("the target contains the redaction marker %q; a masked value was written back, so the step must be re-authored", redactionSentinel)
 	}
 	// A human may retry any failed plan step after fixing the cause: Retryable is
 	// the automatic-retry heuristic and does not bind the human. A standalone

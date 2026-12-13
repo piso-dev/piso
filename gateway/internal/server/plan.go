@@ -70,7 +70,7 @@ func (s *Server) planView(plan store.PlanRec) planView {
 			Order: st.PlanOrder, State: state, Reason: reason, Error: st.Error,
 			Retryable: st.Retryable, CanRun: canRun,
 			Inputs: st.StepInputs, Outputs: st.StepOutputs,
-			Target: st.Target, Result: store.RedactStepResult(st.Result),
+			Target: store.RedactStepTarget(st.Target, store.StepSecretNames(st)), Result: store.RedactStepResult(st.Result),
 		})
 	}
 	return view
@@ -126,6 +126,11 @@ func missingPlanInputs(steps []store.ExternalActionRec, in planRunInput, only st
 	missing := []string{}
 	for _, st := range steps {
 		if only != "" && st.ID != only {
+			continue
+		}
+		// A step that already succeeded will not run again. Its declared
+		// inputs are already satisfied and must not gate the run.
+		if store.StepSucceeded(st) {
 			continue
 		}
 		for _, inp := range st.StepInputs {

@@ -2070,6 +2070,12 @@
       .plan-inline-input::placeholder {
         color: var(--muted);
       }
+      /* A supplied input on a finished step: the value was not stored, so it
+         reads as a masked, non-editable token. */
+      .plan-provided {
+        color: var(--muted);
+        letter-spacing: .12em;
+      }
       /* The values a step produces, listed at the bottom of its panel. */
       .plan-outputs {
         display: grid;
@@ -4825,13 +4831,13 @@
       // A $step:<id>.<field> value becomes a chip that jumps to the step that
       // produces the value. A $input:<name> value becomes the input itself, so
       // the value is entered where it is used. Any other string is escaped text.
-      function planRefText(value, refs, stepId, inputs, inlineInputs) {
+      function planRefText(value, refs, stepId, inputs, inlineInputs, readOnly) {
         const text = String(value);
         const input = /^\$input:(.+)$/.exec(text);
         if (input) {
           const name = input[1].trim();
           if (inlineInputs) inlineInputs.add(name);
-          return planInlineInput(stepId, name, inputs);
+          return planInlineInput(stepId, name, inputs, readOnly);
         }
         const m = /^\$step:([^.]+)\.(.+)$/.exec(text);
         if (!m) return esc(text);
@@ -4842,26 +4848,33 @@
       }
       // An input that stands in for its own $input: reference. It keeps the
       // cell's metrics and shows the caret and green tint of a supplied value.
-      function planInlineInput(stepId, name, inputs) {
+      function planInlineInput(stepId, name, inputs, readOnly) {
         const inp = inputs && inputs.get(name);
         const key = stepId + "." + name;
+        const label = (inp && (inp.label || inp.name)) || name;
+        // A finished step is read-only. Its input was supplied at run time, the
+        // value is not stored, and the step will not run again. A secret stays
+        // hidden; a plain input can only report that it was provided.
+        if (readOnly) {
+          const secret = inp && inp.kind === "secret";
+          return `<span class="plan-provided" title="${esc(label)}">${secret ? "••••••" : "provided"}</span>`;
+        }
         const type = inp && inp.kind === "secret" ? "password" : "text";
         const required = inp && inp.required ? 1 : 0;
-        const label = (inp && (inp.label || inp.name)) || name;
         const help = inp && inp.help ? ` title="${esc(inp.help)}"` : "";
-        return `<input class="plan-inline-input" type="${type}" data-plan-val="${esc(key)}" data-plan-required="${required}" autocomplete="off" placeholder="${esc(label)}"${help}>`;
+        return `<input class="plan-inline-input" type="${type}" data-plan-val="${esc(key)}" data-plan-name="${esc(name)}" data-plan-required="${required}" autocomplete="off" placeholder="${esc(label)}"${help}>`;
       }
       // Applications is a one-column list; envs are key/value rows.
-      function planStringListTable(items, refs, stepId, inputs, inlineInputs, heading) {
-        const rows = items.map((v) => `<tr><td>${planRefText(v, refs, stepId, inputs, inlineInputs)}</td></tr>`).join("");
+      function planStringListTable(items, refs, stepId, inputs, inlineInputs, heading, readOnly) {
+        const rows = items.map((v) => `<tr><td>${planRefText(v, refs, stepId, inputs, inlineInputs, readOnly)}</td></tr>`).join("");
         return `<div class="plan-table-wrap"><table class="plan-records"><thead><tr><th>${esc(heading)}</th></tr></thead><tbody>${rows}</tbody></table></div>`;
       }
-      function planKeyValueTable(items, refs, stepId, inputs, inlineInputs) {
+      function planKeyValueTable(items, refs, stepId, inputs, inlineInputs, readOnly) {
         const rows = items.map((r) => {
           const obj = r && typeof r === "object" ? r : {};
           const key = obj.key ?? obj.name ?? "";
           const value = obj.value ?? "";
-          return `<tr><td>${esc(String(key))}</td><td>${planRefText(value, refs, stepId, inputs, inlineInputs)}</td></tr>`;
+          return `<tr><td>${esc(String(key))}</td><td>${planRefText(value, refs, stepId, inputs, inlineInputs, readOnly)}</td></tr>`;
         }).join("");
         return `<div class="plan-table-wrap"><table class="plan-records"><thead><tr><th>Key</th><th>Value</th></tr></thead><tbody>${rows}</tbody></table></div>`;
       }
@@ -4891,13 +4904,13 @@
           : (open ? `<div class="plan-bar-body">${body}</div>` : ""));
         return planRow(stepId, key, content);
       }
-      function planTargetRow(stepId, key, value, refs, inputs, inlineInputs) {
+      function planTargetRow(stepId, key, value, refs, inputs, inlineInputs, readOnly) {
         if (value === null || value === undefined || value === "") return "";
         const label = planTargetLabels[key] || humanizeKey(key);
         if (Array.isArray(value)) {
           if (key === "changes") return planCollapsibleRow(stepId, key, label, planChangesTable(value));
-          if (key === "applications") return planRow(stepId, key, planStringListTable(value, refs, stepId, inputs, inlineInputs, "Application"));
-          if (key === "envs") return planCollapsibleRow(stepId, key, label, planKeyValueTable(value, refs, stepId, inputs, inlineInputs));
+          if (key === "applications") return planRow(stepId, key, planStringListTable(value, refs, stepId, inputs, inlineInputs, "Application", readOnly));
+          if (key === "envs") return planCollapsibleRow(stepId, key, label, planKeyValueTable(value, refs, stepId, inputs, inlineInputs, readOnly));
           if (value.length && value.every((v) => v && typeof v === "object" && ("address" in v || "type" in v)))
             return planCollapsibleRow(stepId, key, label, planRecordTable(value));
           return planCollapsibleRow(stepId, key, label, `<pre>${esc(JSON.stringify(value, null, 2))}</pre>`);
@@ -4907,13 +4920,13 @@
         const text = String(value);
         if (text.includes("\n") || /compose/i.test(key))
           return planCollapsibleRow(stepId, key, label, `<pre class="plan-yaml">${yamlHighlight(text)}</pre>`);
-        return planRow(stepId, key, planRefText(text, refs, stepId, inputs, inlineInputs));
+        return planRow(stepId, key, planRefText(text, refs, stepId, inputs, inlineInputs, readOnly));
       }
-      function planStepTargetMarkup(s, refs, inlineInputs) {
+      function planStepTargetMarkup(s, refs, inlineInputs, readOnly) {
         const target = s.target;
         if (!target || typeof target !== "object" || Array.isArray(target)) return "";
         const inputs = new Map((s.inputs || []).map((inp) => [inp.name, inp]));
-        const rows = Object.entries(target).map(([k, v]) => planTargetRow(s.id, k, v, refs, inputs, inlineInputs)).join("");
+        const rows = Object.entries(target).map(([k, v]) => planTargetRow(s.id, k, v, refs, inputs, inlineInputs, readOnly)).join("");
         if (!rows) return "";
         return `<div class="plan-kv-list">${rows}</div>`;
       }
@@ -4969,7 +4982,7 @@
         if (inp.kind === "option")
           return `<label class="plan-opt"><input type="checkbox" data-plan-opt="${esc(key)}" data-plan-required="${inp.required ? 1 : 0}"> ${esc(inp.label || inp.name)}</label>`;
         const type = inp.kind === "secret" ? "password" : "text";
-        return `<label class="plan-field"><span>${esc(inp.label || inp.name)}${inp.required ? " *" : ""}</span><input type="${type}" data-plan-val="${esc(key)}" data-plan-required="${inp.required ? 1 : 0}" autocomplete="off" placeholder="${inp.required ? "required" : "optional"}">${inp.help ? `<small>${esc(inp.help)}</small>` : ""}</label>`;
+        return `<label class="plan-field"><span>${esc(inp.label || inp.name)}${inp.required ? " *" : ""}</span><input type="${type}" data-plan-val="${esc(key)}" data-plan-name="${esc(inp.name)}" data-plan-required="${inp.required ? 1 : 0}" autocomplete="off" placeholder="${inp.required ? "required" : "optional"}">${inp.help ? `<small>${esc(inp.help)}</small>` : ""}</label>`;
       }
       // The server refuses Run all until every required input and option is
       // supplied. The page mirrors that gate so the button is disabled and the
@@ -4977,6 +4990,9 @@
       function planInputState(plan, scope) {
         const byStep = {}, all = [];
         for (const s of plan.steps || []) {
+          // A finished step will not run again, so its declared inputs are
+          // already satisfied and must not gate the run.
+          if (s.state === "done") continue;
           const missing = [];
           for (const inp of s.inputs || []) {
             if (!inp.required) continue;
@@ -5019,6 +5035,21 @@
         document.querySelectorAll(`[data-plan-val="${CSS.escape(key)}"]`).forEach((other) => {
           if (other !== el && other.value !== el.value) other.value = el.value;
         });
+        // The same declared input name can appear on several steps. Fill a
+        // sibling that is still empty, so one entry covers them all, but never
+        // overwrite a value the human set on that step.
+        const name = el.dataset ? el.dataset.planName : "";
+        if (!name || !el.value) return;
+        let filled = false;
+        document.querySelectorAll(`[data-plan-name="${CSS.escape(name)}"]`).forEach((other) => {
+          if (other !== el && other.dataset.planVal !== key && !other.value) {
+            other.value = el.value;
+            filled = true;
+          }
+        });
+        // A programmatic value does not fire an input event, so refresh the run
+        // gate here when a sibling was filled.
+        if (filled) planGateChanged(e);
       }
       document.addEventListener("input", planGateChanged);
       document.addEventListener("input", planMirrorInput);
@@ -5032,10 +5063,12 @@
         const refs = new Map(steps.map((s, i) => [s.id, {n: i + 1}]));
         const stepMarkup = steps.map((s, i) => {
           // An input shown inline in the target is not repeated as a labelled
-          // field below it.
+          // field below it. A finished step is read-only, so it carries no
+          // editable field at all.
+          const readOnly = s.state === "done";
           const inlineInputs = new Set();
-          const target = planStepTargetMarkup(s, refs, inlineInputs);
-          const inputs = (s.inputs || []).filter(inp => !inlineInputs.has(inp.name)).map(inp => planInputControl(s.id, inp)).join("");
+          const target = planStepTargetMarkup(s, refs, inlineInputs, readOnly);
+          const inputs = readOnly ? "" : (s.inputs || []).filter(inp => !inlineInputs.has(inp.name)).map(inp => planInputControl(s.id, inp)).join("");
           const result = s.result ? `<p class="card-note">Result: <code>${esc(typeof s.result === "string" ? s.result : JSON.stringify(s.result))}</code></p>` : "";
           const run = s.canRun ? button(s.state === "failed" ? "Retry" : "Run", "plan-run-step", s.id, "primary") : "";
           return `<div class="plan-step" data-step="${esc(s.id)}">

@@ -260,6 +260,9 @@ func (s *Store) PlanEditStep(caller WorkerRec, id string, expectedVersion int, s
 				return rec, step, false, err
 			}
 		}
+		if TargetHasRedactionSentinel(patch.Target) {
+			return rec, step, false, fmt.Errorf("the target contains the redaction marker %q; read the current target again and send the real value", redactionSentinel)
+		}
 		step.Target = append(json.RawMessage(nil), patch.Target...)
 	}
 	if patch.Title != nil {
@@ -628,6 +631,11 @@ func stepLabel(rec ExternalActionRec) string {
 
 // PlanStepReadiness reports whether a step may run now, and why not.
 func (s *Store) PlanStepReadiness(rec ExternalActionRec) (bool, string) {
+	// A masked value that reached the record must be re-authored before the
+	// step can run.
+	if TargetHasRedactionSentinel(rec.Target) {
+		return false, fmt.Sprintf("the target contains the redaction marker %q; a masked value was written back, so the step must be re-authored", redactionSentinel)
+	}
 	steps := s.ExternalActionsForPlan(rec.PlanID)
 	for _, st := range steps {
 		if st.PlanOrder >= rec.PlanOrder {
@@ -783,18 +791,41 @@ func secretOutputValue(result json.RawMessage, name string) string {
 	return doc.SecretOutputs[name]
 }
 
-// secretTargetKeys are object keys whose plaintext string value is masked
-// before a step target is returned by a read. A value that is a $reference is
-// kept: it names where the value comes from, not the value itself. The stored
-// target is unchanged, so execution still sends the authored payload.
-var secretTargetKeys = map[string]bool{
-	"value": true, "secret": true, "password": true, "token": true,
+// secretFieldKeys are object keys that name a secret value directly, so a
+// plaintext value under one of them is masked on a read. The generic "value"
+// key is deliberately absent: set_env_many writes every env value under
+// "value", and only the ones the step declares as secret may be hidden.
+var secretFieldKeys = map[string]bool{
+	"secret": true, "password": true, "token": true,
 	"apikey": true, "api_key": true, "accesskey": true, "secretkey": true,
 }
 
-// RedactStepTarget masks plaintext values under sensitive keys in a step
-// target before it is returned by a read. It is display-only.
-func RedactStepTarget(target json.RawMessage) json.RawMessage {
+// StepSecretNames lists the names a step declares as secret: a secret input,
+// or a secret output. A plaintext target value is masked only when it belongs
+// to one of these names. A plain literal such as POSTGRES_DB is not secret, so
+// it is shown as authored.
+func StepSecretNames(rec ExternalActionRec) map[string]bool {
+	names := map[string]bool{}
+	for _, in := range rec.StepInputs {
+		if in.Kind == "secret" {
+			names[in.Name] = true
+		}
+	}
+	for _, out := range rec.StepOutputs {
+		if out.Secret {
+			names[out.Name] = true
+		}
+	}
+	return names
+}
+
+// RedactStepTarget masks plaintext secret values in a step target before it is
+// returned by a read. A value is secret when its field name is unambiguously a
+// secret field, or when it sits beside a key/name the step declared as a secret
+// input. A value that is a $reference is kept: it names where the value comes
+// from, not the value itself. The stored target is unchanged, so execution
+// still sends the authored payload.
+func RedactStepTarget(target json.RawMessage, secretNames map[string]bool) json.RawMessage {
 	if len(target) == 0 {
 		return target
 	}
@@ -802,27 +833,76 @@ func RedactStepTarget(target json.RawMessage) json.RawMessage {
 	if json.Unmarshal(target, &doc) != nil {
 		return target
 	}
-	out, err := json.Marshal(redactTargetValue(doc))
+	out, err := json.Marshal(redactTargetValue(doc, secretNames))
 	if err != nil {
 		return target
 	}
 	return out
 }
 
-func redactTargetValue(v any) any {
+// redactionSentinel is the placeholder a read substitutes for a secret value.
+// It must never be stored or sent to a provider: a target that contains it came
+// from a read-modify-write that wrote the masked value back.
+const redactionSentinel = "••••••"
+
+// TargetHasRedactionSentinel reports whether a target contains the redaction
+// placeholder as a string value.
+func TargetHasRedactionSentinel(target json.RawMessage) bool {
+	var doc any
+	if len(target) == 0 || json.Unmarshal(target, &doc) != nil {
+		return false
+	}
+	return containsRedactionSentinel(doc)
+}
+
+func containsRedactionSentinel(v any) bool {
+	switch x := v.(type) {
+	case string:
+		return x == redactionSentinel
+	case map[string]any:
+		for _, e := range x {
+			if containsRedactionSentinel(e) {
+				return true
+			}
+		}
+	case []any:
+		for _, e := range x {
+			if containsRedactionSentinel(e) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func redactTargetValue(v any, secretNames map[string]bool) any {
 	switch x := v.(type) {
 	case map[string]any:
-		for k := range x {
-			if s, ok := x[k].(string); ok && secretTargetKeys[strings.ToLower(k)] && s != "" && !strings.HasPrefix(s, "$") {
-				x[k] = "••••••"
-				continue
+		// The sibling key/name labels the value of this object, for example
+		// {key: POSTGRES_PASSWORD, value: ...} or {name: TOKEN, value: ...}.
+		label := ""
+		if s, ok := x["key"].(string); ok {
+			label = strings.TrimSpace(s)
+		}
+		if label == "" {
+			if s, ok := x["name"].(string); ok {
+				label = strings.TrimSpace(s)
 			}
-			x[k] = redactTargetValue(x[k])
+		}
+		for k := range x {
+			s, ok := x[k].(string)
+			if ok && s != "" && !strings.HasPrefix(s, "$") {
+				if secretFieldKeys[strings.ToLower(k)] || (k == "value" && label != "" && secretNames[label]) {
+					x[k] = redactionSentinel
+					continue
+				}
+			}
+			x[k] = redactTargetValue(x[k], secretNames)
 		}
 		return x
 	case []any:
 		for i := range x {
-			x[i] = redactTargetValue(x[i])
+			x[i] = redactTargetValue(x[i], secretNames)
 		}
 		return x
 	default:

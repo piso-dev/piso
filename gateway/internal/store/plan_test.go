@@ -106,17 +106,97 @@ func TestR2CredentialsValidate(t *testing.T) {
 	}
 }
 
-func TestRedactStepTargetMasksPlaintextAndKeepsCompose(t *testing.T) {
-	raw := json.RawMessage(`{"name":"app","dockerComposeRaw":"services:\n  db:\n    image: postgres","envs":[{"key":"DB_URL","value":"postgres://user:pw@db/app"},{"key":"REF","value":"$secret:s1.accessKeyId"}]}`)
-	red := RedactStepTarget(raw)
-	if strings.Contains(string(red), "postgres://user:pw@db/app") {
-		t.Fatal("a plaintext value leaked from a target")
+func TestRedactStepTargetMasksSecretsAndKeepsPlainValues(t *testing.T) {
+	raw := json.RawMessage(`{"name":"app","dockerComposeRaw":"services:\n  db:\n    image: postgres","envs":[{"key":"DB_URL","value":"postgres://user:pw@db/app"},{"key":"DB_PASSWORD","value":"hunter2"},{"key":"REF","value":"$secret:s1.accessKeyId"}]}`)
+	red := RedactStepTarget(raw, map[string]bool{"DB_PASSWORD": true})
+	if strings.Contains(string(red), "hunter2") {
+		t.Fatal("a declared secret leaked from a target")
+	}
+	if !strings.Contains(string(red), "postgres://user:pw@db/app") {
+		t.Fatal("a non-secret value was masked")
 	}
 	if !strings.Contains(string(red), "image: postgres") {
 		t.Fatal("the compose document was dropped")
 	}
 	if !strings.Contains(string(red), "$secret:s1.accessKeyId") {
 		t.Fatal("a reference was masked")
+	}
+}
+
+func TestStepSecretNamesOnlySecretInputsAndOutputs(t *testing.T) {
+	rec := ExternalActionRec{
+		StepInputs: []PlanStepInput{
+			{Name: "POSTGRES_PASSWORD", Kind: "secret"},
+			{Name: "POSTGRES_DB", Kind: "text"},
+		},
+		StepOutputs: []PlanStepOutput{{Name: "accessKeyId", Secret: true}},
+	}
+	names := StepSecretNames(rec)
+	if !names["POSTGRES_PASSWORD"] || !names["accessKeyId"] {
+		t.Fatalf("secret names missing: %v", names)
+	}
+	if names["POSTGRES_DB"] {
+		t.Fatalf("a plain input was marked secret: %v", names)
+	}
+}
+
+// The exact set_env_many shape: one declared secret input, three plain env
+// values. Only the secret may hide; the plain literals must show.
+func TestRedactStepTargetKeepsPlainEnvValues(t *testing.T) {
+	rec := ExternalActionRec{
+		StepInputs: []PlanStepInput{{Name: "POSTGRES_PASSWORD", Kind: "secret", Required: true}},
+		Target: json.RawMessage(`{"applications":["app-1"],"envs":[` +
+			`{"key":"POSTGRES_DB","value":"technocore"},` +
+			`{"key":"POSTGRES_USER","value":"technocore"},` +
+			`{"key":"POSTGRES_PASSWORD","value":"resolved-secret"},` +
+			`{"key":"DB_BIND_IP","value":"10.0.0.5"}]}`),
+	}
+	red := RedactStepTarget(rec.Target, StepSecretNames(rec))
+	if strings.Contains(string(red), "resolved-secret") {
+		t.Fatal("the declared secret leaked")
+	}
+	for _, want := range []string{"technocore", "10.0.0.5"} {
+		if !strings.Contains(string(red), want) {
+			t.Fatalf("a plain env value was masked: %s", red)
+		}
+	}
+}
+
+// A read-modify-write that sends the masked target back must be refused, and a
+// stored masked target must not be sent to a provider.
+func TestRedactionMarkerIsRefusedAsATarget(t *testing.T) {
+	if !TargetHasRedactionSentinel(json.RawMessage(`{"envs":[{"key":"X","value":"••••••"}]}`)) {
+		t.Fatal("helper missed the redaction marker")
+	}
+	if TargetHasRedactionSentinel(json.RawMessage(`{"envs":[{"key":"X","value":"plain"}]}`)) {
+		t.Fatal("helper flagged a plain value")
+	}
+	st := planStore(t)
+	caller := WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	plan, _, err := st.ProposePlan(caller, "req-masked", "", "Masked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err = st.PlanAddStep(caller, plan.ID, plan.Version,
+		ProviderCoolify, ActionSetEnvMany, "conn", "Set env",
+		json.RawMessage(`{"applications":["app-1"],"envs":[{"key":"POSTGRES_DB","value":"••••••"}]}`),
+		"masked", []PlanStepInput{{Name: "POSTGRES_PASSWORD", Kind: "secret"}}, nil)
+	if err == nil {
+		t.Fatal("a target with the redaction marker was accepted")
+	}
+	// A record that already holds the marker is not runnable, so the plan page
+	// can say why instead of sending the masked value to a provider.
+	masked := ExternalActionRec{
+		ID: "masked", RequestID: "req-masked-step", Worker: "piso-worker-demo", Slug: "demo",
+		ConnectionID: "conn", Provider: ProviderCoolify, Action: ActionSetEnvMany,
+		PlanID: "plan-masked", Status: ActionStatusProposed, Revision: 1,
+		Target: json.RawMessage(`{"applications":["app-1"],"envs":[{"key":"POSTGRES_DB","value":"••••••"}]}`),
+	}
+	st.mu.Lock()
+	st.state.ExternalActions = append(st.state.ExternalActions, masked)
+	st.mu.Unlock()
+	if ready, reason := st.PlanStepReadiness(masked); ready || !strings.Contains(reason, "redaction marker") {
+		t.Fatalf("a masked step read as ready: ready=%v reason=%q", ready, reason)
 	}
 }
 

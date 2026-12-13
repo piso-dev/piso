@@ -213,6 +213,89 @@ test('an env table inlines its input and a step reference becomes a chip', async
   assert.match(outputs.textContent, /uuid/);
 });
 
+test('a finished step draws no editable input', async t => {
+  const plan = {
+    id: 'plan_1', title: 'Read-only step', worker: 'w', slug: 'piso',
+    status: 'running', version: 2, allDone: false,
+    steps: [
+      {
+        id: 'a1', order: 0, provider: 'coolify', action: 'set_env_many',
+        title: 'Database environment', state: 'done', canRun: false,
+        inputs: [{ name: 'POSTGRES_PASSWORD', kind: 'secret', required: true }],
+        target: {
+          applications: ['app-1'],
+          envs: [
+            { key: 'POSTGRES_DB', value: 'technocore' },
+            { key: 'POSTGRES_PASSWORD', value: '$input:POSTGRES_PASSWORD' },
+          ],
+        },
+      },
+    ],
+  };
+  const h = await harness(t, { plans: [plan] });
+  const step = () => h.doc.querySelector('.plan-step[data-step="a1"]');
+  assert.equal(step().querySelectorAll('input').length, 0, 'a finished step still shows an editable input');
+  assert.equal(step().querySelectorAll('.plan-field').length, 0, 'a finished step still shows a labelled input');
+  // The row holds no input, so it starts collapsed; open it to read the marker.
+  rowByKey(step(), 'Envs').querySelector('.plan-bar').click();
+  await tick();
+  assert.match(rowByKey(step(), 'Envs').textContent, /••••••/, 'the supplied value is not marked as provided');
+});
+
+test('a shared input name fills the empty field on another step', async t => {
+  const envStep = (id, order) => ({
+    id, order, provider: 'coolify', action: 'set_env_many', title: 'Set env ' + id,
+    state: 'pending', canRun: false,
+    inputs: [{ name: 'POSTGRES_PASSWORD', kind: 'secret', required: true }],
+    target: { applications: ['app-' + id], envs: [{ key: 'POSTGRES_PASSWORD', value: '$input:POSTGRES_PASSWORD' }] },
+  });
+  const plan = {
+    id: 'plan_1', title: 'Shared secret', worker: 'w', slug: 'piso',
+    status: 'submitted', version: 1, allDone: false,
+    steps: [envStep('a1', 0), envStep('a2', 1)],
+  };
+  const h = await harness(t, { plans: [plan] });
+  const fields = () => [...h.doc.querySelectorAll('input.plan-inline-input[data-plan-name="POSTGRES_PASSWORD"]')];
+  assert.equal(fields().length, 2, 'the input should be inlined on both steps');
+  const first = fields()[0];
+  first.value = 's3cret';
+  first.dispatchEvent(new h.w.Event('input', { bubbles: true }));
+  await tick();
+  assert.equal(fields()[1].value, 's3cret', 'the empty field on the other step was not filled');
+});
+
+test('a succeeded step input does not gate the remaining run', async t => {
+  const plan = {
+    id: 'plan_1', title: 'Gate', worker: 'w', slug: 'piso',
+    status: 'submitted', version: 3, allDone: false,
+    steps: [
+      {
+        id: 'a1', order: 0, provider: 'coolify', action: 'set_env_many', title: 'Done',
+        state: 'done', canRun: false,
+        inputs: [{ name: 'OLD_SECRET', kind: 'secret', required: true }],
+        target: { applications: ['app-1'], envs: [{ key: 'OLD_SECRET', value: '$input:OLD_SECRET' }] },
+      },
+      {
+        id: 'a2', order: 1, provider: 'coolify', action: 'set_env_many', title: 'Pending',
+        state: 'pending', canRun: true,
+        inputs: [{ name: 'NEW_SECRET', kind: 'secret', required: true }],
+        target: { applications: ['app-2'], envs: [{ key: 'NEW_SECRET', value: '$input:NEW_SECRET' }] },
+      },
+    ],
+  };
+  const h = await harness(t, { plans: [plan] });
+  const field = h.doc.querySelector('input.plan-inline-input[data-plan-name="NEW_SECRET"]');
+  assert.ok(field, 'the pending input is missing');
+  field.value = 'x';
+  field.dispatchEvent(new h.w.Event('input', { bubbles: true }));
+  await tick();
+  const runAll = h.doc.querySelector('button[data-action="plan-run-all"]');
+  assert.ok(runAll, 'Run all is missing');
+  assert.equal(runAll.disabled, false, 'a succeeded step still gated the run');
+  const note = h.doc.querySelector('[data-plan-gate-note]');
+  assert.doesNotMatch(note.textContent, /OLD_SECRET/, 'the finished step input was named as missing');
+});
+
 test('Run all sits at the top and both Run and Reject confirm first', async t => {
   const h = await harness(t);
   const actions = h.doc.querySelector('#content .card-actions');
