@@ -51,6 +51,19 @@ func TestApplyCoolifyDomainOpsRefusesUnknownServiceAndDeadRemove(t *testing.T) {
 	}
 }
 
+// When the API did not return docker_compose_raw, the service list is unknown.
+// A plan that routes a service created earlier in the same run must still work,
+// so a service not already in the map is taken on trust.
+func TestApplyCoolifyDomainOpsAllowsNewServiceWhenComposeUnknown(t *testing.T) {
+	out, _, err := applyCoolifyDomainOps(nil, nil, []coolifyDomainOp{{Op: "set", Service: "ui", Domain: "https://example.com:3000"}})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if out["ui"].Domain != "https://example.com:3000" {
+		t.Fatalf("ui = %+v", out["ui"])
+	}
+}
+
 func TestApplyCoolifyDomainOpsRemoveLastDropsTheService(t *testing.T) {
 	live := map[string]coolify.ComposeDomain{"ui": {Domain: "https://www.example.com:3000"}}
 	out, _, err := applyCoolifyDomainOps(live, []string{"ui"}, []coolifyDomainOp{{Op: "remove", Service: "ui", Domain: "https://www.example.com:3000"}})
@@ -181,6 +194,61 @@ func TestCoolifySetDomainsValidate(t *testing.T) {
 	badURL := json.RawMessage(`{"applicationUuid":"srv-app","ops":[{"op":"set","service":"ui","domain":"not-a-url"}]}`)
 	if err := (coolifySetDomainsProvider{}).Validate(badURL); err == nil {
 		t.Fatal("a non-URL domain was accepted")
+	}
+}
+
+// A plan routes a service it is about to create, so the application is named by
+// a $step: reference. The connector must keep the ops and expand at execute
+// rather than read a literal reference at authoring.
+func TestCoolifySetDomainsDefersAReferenceTarget(t *testing.T) {
+	st := planStore(t)
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Fatalf("a reference target must not be read at authoring: %s %s", r.Method, r.URL.Path)
+		return nil, nil
+	})}
+	target := json.RawMessage(`{"applicationUuid":"$step:compose.uuid","ops":[{"op":"set","service":"ui","domain":"https://example.com:3000"}]}`)
+	out, err := st.ExpandPlanStepTarget(context.Background(), client, ProviderCoolify, ActionSetDomains, "conn", target)
+	if err != nil {
+		t.Fatalf("expand: %v", err)
+	}
+	var got coolifySetDomainsTarget
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ApplicationUUID != "$step:compose.uuid" || len(got.Ops) != 1 || got.BaseRevision != "" {
+		t.Fatalf("a reference target must be left as ops: %s", out)
+	}
+	if err := (coolifySetDomainsProvider{}).Validate(out); err != nil {
+		t.Fatalf("deferred target refused: %v", err)
+	}
+}
+
+// The deferred ops form is expanded at execution, once the reference has
+// resolved to a real application.
+func TestCoolifySetDomainsExecuteAppliesDeferredOps(t *testing.T) {
+	var patched []byte
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/applications/srv-app":
+			return jsonHTTP(200, domainsAppReply), nil
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/applications/srv-app":
+			patched, _ = io.ReadAll(r.Body)
+			return jsonHTTP(200, `{"message":"ok"}`), nil
+		}
+		t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		return nil, nil
+	})}
+	cfg, err := (coolify.Config{BaseURL: "https://coolify.example.com"}).Normalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := SecretRec{Kind: coolify.Kind, Coolify: &cfg, Value: "tok"}
+	rec := ExternalActionRec{Target: json.RawMessage(`{"applicationUuid":"srv-app","ops":[{"op":"add","service":"ui","domain":"https://example.com:3000"}]}`)}
+	if _, err := (coolifySetDomainsProvider{}).Execute(context.Background(), client, secret, rec, nil); err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if !strings.Contains(string(patched), "https://www.example.com:3000,https://example.com:3000") || !strings.Contains(string(patched), "https://api.example.com:3000") {
+		t.Fatalf("deferred ops were not merged into the full map: %s", patched)
 	}
 }
 

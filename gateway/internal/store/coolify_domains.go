@@ -134,12 +134,20 @@ func (p coolifySetDomainsProvider) Execute(ctx context.Context, client *http.Cli
 
 // ExpandTarget turns a delta into the full service map at authoring time, so
 // the pinned target and its base revision come from one read.
+//
+// A plan that routes a service it is about to create cannot be expanded yet:
+// the application is named by a $step: reference that resolves only at execute.
+// Reading now would look up the literal reference. The target is left as ops
+// and Execute does the read-and-apply once the reference has resolved.
 func (p coolifySetDomainsProvider) ExpandTarget(ctx context.Context, client *http.Client, secret SecretRec, target json.RawMessage) (json.RawMessage, error) {
 	t, err := decodeCoolifyDomainsTarget(target)
 	if err != nil {
 		return nil, err
 	}
 	if len(t.Ops) == 0 {
+		return target, nil
+	}
+	if isPlanReference(t.ApplicationUUID) {
 		return target, nil
 	}
 	if secret.Kind != coolify.Kind || secret.Coolify == nil {
@@ -284,8 +292,10 @@ func joinDomains(urls []string) string {
 
 // applyCoolifyDomainOps returns the map that results from applying ops to live,
 // plus the per-service diff for the card. services are the compose service
-// names from the raw document; it may be empty when the API did not return the
-// document, in which case a service must already have a map entry.
+// names from the raw document. An empty list means the API did not return the
+// document: a service not already in the map is then taken on trust, because a
+// plan commonly routes a service it created earlier in the same run. When the
+// list is known, an unknown service is refused rather than silently dropped.
 func applyCoolifyDomainOps(live map[string]coolify.ComposeDomain, services []string, ops []coolifyDomainOp) (map[string]coolify.ComposeDomain, []coolifyDomainDiff, error) {
 	if err := validateCoolifyDomainOps(ops); err != nil {
 		return nil, nil, err
@@ -302,9 +312,18 @@ func applyCoolifyDomainOps(live map[string]coolify.ComposeDomain, services []str
 		known[name] = true
 	}
 	for _, op := range ops {
-		if !known[op.Service] {
-			return nil, nil, fmt.Errorf("service %s is not in this compose application", op.Service)
+		if known[op.Service] {
+			continue
 		}
+		if len(services) == 0 {
+			// The API did not return the compose document, so the service list is
+			// unknown. A plan that routes a service created earlier in the same
+			// run lands here: trust the op rather than refuse a service that
+			// exists. When the list is known, an unknown name is refused, because
+			// Coolify would silently drop the entry.
+			continue
+		}
+		return nil, nil, fmt.Errorf("service %s is not in this compose application", op.Service)
 	}
 
 	// remove: drop one URL; a remove that matches nothing is a mistake.
