@@ -117,15 +117,6 @@ func New(st *store.Store, pat *patterns.Compiled, dataDir string) *Handler {
 	h.registerIdentity()
 	h.registerGit()
 	h.registerCoolify()
-	// Cut over from the Coolify-only plan tools to the generic deployment plan.
-	for _, name := range []string{
-		"coolify_deployment_plans_list", "coolify_deployment_plan_get",
-		"coolify_deployment_plan_validate", "coolify_deployment_plan_create",
-		"coolify_deployment_plan_env_set", "coolify_deployment_plan_resource_add",
-		"coolify_deployment_plan_resource_remove", "coolify_deployment_plan_submit",
-	} {
-		h.Unregister(name)
-	}
 	h.registerPlan()
 	h.registerObservability()
 	h.registerNamecheap()

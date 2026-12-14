@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -75,25 +76,31 @@ func (coolifyProjectCreateProvider) Execute(ctx context.Context, client *http.Cl
 }
 
 type coolifyComposeCreateTarget struct {
-	ProjectUUID      string `json:"projectUuid"`
-	ServerUUID       string `json:"serverUuid"`
-	EnvironmentName  string `json:"environmentName,omitempty"`
-	EnvironmentUUID  string `json:"environmentUuid,omitempty"`
-	DestinationUUID  string `json:"destinationUuid,omitempty"`
-	Name             string `json:"name,omitempty"`
-	DockerComposeRaw string `json:"dockerComposeRaw"`
-	// Coolify requires a repository and branch on the public create even when
-	// dockerComposeRaw is supplied, and it accepts only a URL or SSH URL, not a
-	// bare owner/name. Empty values get a placeholder in the client. The
-	// underscored spellings are accepted too: a worker that copies Coolify's
-	// field names must not be silently ignored.
-	GitRepository      string `json:"gitRepository,omitempty"`
-	GitBranch          string `json:"gitBranch,omitempty"`
-	GitRepositorySnake string `json:"git_repository,omitempty"`
-	GitBranchSnake     string `json:"git_branch,omitempty"`
+	ProjectUUID     string `json:"projectUuid"`
+	ServerUUID      string `json:"serverUuid"`
+	EnvironmentName string `json:"environmentName,omitempty"`
+	EnvironmentUUID string `json:"environmentUuid,omitempty"`
+	DestinationUUID string `json:"destinationUuid,omitempty"`
+	Name            string `json:"name,omitempty"`
+	// GitConnectionID is the git connection the credential is resolved from. It
+	// comes from user_repositories; the token is never in the target.
+	GitConnectionID       string `json:"gitConnectionId"`
+	GitRepository         string `json:"gitRepository"`
+	GitBranch             string `json:"gitBranch"`
+	DockerComposeLocation string `json:"dockerComposeLocation,omitempty"`
+	// The underscored spellings are accepted too, so a worker that copies
+	// Coolify's field names is not silently ignored.
+	GitConnectionIDSnake       string `json:"git_connection_id,omitempty"`
+	GitRepositorySnake         string `json:"git_repository,omitempty"`
+	GitBranchSnake             string `json:"git_branch,omitempty"`
+	DockerComposeLocationSnake string `json:"docker_compose_location,omitempty"`
 }
 
 type coolifyComposeCreateProvider struct{}
+
+// The executor routes this provider through ExecuteWithGitCredential, so it
+// must satisfy GitCredentialActionProvider.
+var _ GitCredentialActionProvider = coolifyComposeCreateProvider{}
 
 func (coolifyComposeCreateProvider) Kind() string               { return ProviderCoolify }
 func (coolifyComposeCreateProvider) Action() string             { return ActionCreateComposeApp }
@@ -109,8 +116,18 @@ func (coolifyComposeCreateProvider) Validate(target json.RawMessage) error {
 	if err := json.Unmarshal(target, &t); err != nil {
 		return fmt.Errorf("invalid compose target")
 	}
-	if strings.TrimSpace(t.ProjectUUID) == "" || strings.TrimSpace(t.ServerUUID) == "" || strings.TrimSpace(t.DockerComposeRaw) == "" {
-		return fmt.Errorf("projectUuid, serverUuid and dockerComposeRaw are required")
+	if strings.TrimSpace(t.ProjectUUID) == "" || strings.TrimSpace(t.ServerUUID) == "" {
+		return fmt.Errorf("projectUuid and serverUuid are required")
+	}
+	if strings.TrimSpace(firstNonEmpty(t.GitConnectionID, t.GitConnectionIDSnake)) == "" {
+		return fmt.Errorf("gitConnectionId is required")
+	}
+	if strings.TrimSpace(firstNonEmpty(t.GitRepository, t.GitRepositorySnake)) == "" ||
+		strings.TrimSpace(firstNonEmpty(t.GitBranch, t.GitBranchSnake)) == "" {
+		return fmt.Errorf("gitRepository and gitBranch are required")
+	}
+	if loc := firstNonEmpty(t.DockerComposeLocation, t.DockerComposeLocationSnake); strings.Contains(loc, "..") {
+		return fmt.Errorf("dockerComposeLocation must not contain ..")
 	}
 	return nil
 }
@@ -131,6 +148,13 @@ func firstNonEmpty(values ...string) string {
 }
 
 func (coolifyComposeCreateProvider) Execute(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, _ func(string) (string, bool)) (json.RawMessage, error) {
+	// The git-backed path needs a resolved credential, so the executor routes
+	// this provider through ExecuteWithGitCredential. Reaching Execute means the
+	// optional interface was lost.
+	return nil, fmt.Errorf("git compose create requires a resolved git credential")
+}
+
+func (coolifyComposeCreateProvider) ExecuteWithGitCredential(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, _ func(string) (string, bool), resolveGit func(connectionID, repoURL string) (string, bool)) (json.RawMessage, error) {
 	var t coolifyComposeCreateTarget
 	if err := json.Unmarshal(rec.Target, &t); err != nil {
 		return nil, fmt.Errorf("invalid compose target")
@@ -139,35 +163,82 @@ func (coolifyComposeCreateProvider) Execute(ctx context.Context, client *http.Cl
 	if err != nil {
 		return nil, err
 	}
-	// Reconcile by name within the project before creating. Reusing an
-	// existing application makes a re-run idempotent; a changed compose body
-	// would need an update call, which this slice does not yet have.
+	repo := firstNonEmpty(t.GitRepository, t.GitRepositorySnake)
+	branch := firstNonEmpty(t.GitBranch, t.GitBranchSnake)
+	connectionID := firstNonEmpty(t.GitConnectionID, t.GitConnectionIDSnake)
+	location := firstNonEmpty(t.DockerComposeLocation, t.DockerComposeLocationSnake)
+	token, ok := resolveGit(connectionID, repo)
+	if !ok {
+		// The connection is missing, out of scope, or does not cover this host.
+		// A later run may succeed, so the step is retryable.
+		return nil, &ActionError{Retryable: true, Err: fmt.Errorf("the git connection for %s is unavailable", repo)}
+	}
+	// Reconcile by name within the project. A reused application gets the
+	// current credential written back, because Coolify keeps an encrypted copy
+	// that drifts when the connection's token is rotated.
 	if name := strings.TrimSpace(t.Name); name != "" {
 		apps, lerr := coolify.ListApplications(ctx, client, cfg, secret.Value)
 		if lerr != nil {
 			return nil, lerr
 		}
 		for _, app := range apps {
-			if app.Name == name && (t.ProjectUUID == "" || app.ProjectUUID == t.ProjectUUID) {
-				return json.Marshal(app)
+			if app.Name != name || (t.ProjectUUID != "" && app.ProjectUUID != t.ProjectUUID) {
+				continue
 			}
+			got, gerr := coolify.GetApplicationGitConfig(ctx, client, cfg, secret.Value, app.UUID)
+			if gerr != nil {
+				return nil, gerr
+			}
+			if got.BuildPack != "dockercompose" || !sameRepoBasename(got.GitRepository, repo) {
+				// A same-named application for another build pack or repository is
+				// not the one this step owns. A human must resolve it.
+				return nil, &ActionError{Retryable: false, Err: fmt.Errorf("application %s already exists as %s (%s), not the requested compose app", app.Name, got.BuildPack, got.GitRepository)}
+			}
+			if err := coolify.SetGitHTTPSCredential(ctx, client, cfg, secret.Value, app.UUID, coolify.GitHTTPSUsername, token); err != nil {
+				if errors.Is(err, coolify.ErrGitCredentialNotStored) {
+					return nil, &ActionError{Retryable: true, Err: err}
+				}
+				return nil, err
+			}
+			return json.Marshal(app)
 		}
 	}
-	app, err := coolify.CreateComposeApplication(ctx, client, cfg, secret.Value, coolify.ComposeApplicationRequest{
-		ProjectUUID:      t.ProjectUUID,
-		ServerUUID:       t.ServerUUID,
-		EnvironmentName:  t.EnvironmentName,
-		EnvironmentUUID:  t.EnvironmentUUID,
-		DestinationUUID:  t.DestinationUUID,
-		Name:             t.Name,
-		DockerComposeRaw: t.DockerComposeRaw,
-		GitRepository:    firstNonEmpty(t.GitRepository, t.GitRepositorySnake),
-		GitBranch:        firstNonEmpty(t.GitBranch, t.GitBranchSnake),
+	app, err := coolify.CreateGitComposeApplication(ctx, client, cfg, secret.Value, coolify.GitComposeApplicationRequest{
+		ProjectUUID:           t.ProjectUUID,
+		ServerUUID:            t.ServerUUID,
+		EnvironmentName:       t.EnvironmentName,
+		EnvironmentUUID:       t.EnvironmentUUID,
+		DestinationUUID:       t.DestinationUUID,
+		Name:                  t.Name,
+		GitRepository:         repo,
+		GitBranch:             branch,
+		DockerComposeLocation: location,
+		GitHTTPSUsername:      coolify.GitHTTPSUsername,
+		GitHTTPSPassword:      token,
 	})
 	if err != nil {
+		if errors.Is(err, coolify.ErrGitCredentialNotStored) {
+			return nil, &ActionError{Retryable: true, Err: err}
+		}
 		return nil, err
 	}
 	return json.Marshal(app)
+}
+
+// sameRepoBasename compares the last path segment of two repository URLs,
+// ignoring scheme, host and the .git suffix. Coolify normalizes a repository URL
+// (it may drop the scheme and host), so a basename comparison is the stable
+// check that a same-named application is the one this step owns.
+func sameRepoBasename(a, b string) bool {
+	return strings.EqualFold(repoBasename(a), repoBasename(b))
+}
+
+func repoBasename(repo string) string {
+	repo = strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(repo), "/"), ".git")
+	if i := strings.LastIndex(repo, "/"); i >= 0 {
+		return repo[i+1:]
+	}
+	return repo
 }
 
 // coolifyAppReadProvider reads an application's live state. It is the refresh

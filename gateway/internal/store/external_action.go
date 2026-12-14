@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
+
+	"piso/gateway/internal/gitaccess"
 )
 
 // External action statuses. A provider may add its own terminal labels for
@@ -217,6 +220,15 @@ type ActionProvider interface {
 	// MaxDuration bounds how long an in-progress operation may run before it
 	// is declared unknown. Zero means no bound (inline actions).
 	MaxDuration() time.Duration
+}
+
+// GitCredentialActionProvider is an ActionProvider that needs a git credential
+// resolved at execution. The executor binds resolveGit to the store, which
+// checks the connection kind, the repository host, and the worker scope. The
+// token is gateway-only and is never written to the record.
+type GitCredentialActionProvider interface {
+	ActionProvider
+	ExecuteWithGitCredential(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, resolve func(secretID string) (string, bool), resolveGit func(connectionID, repoURL string) (string, bool)) (json.RawMessage, error)
 }
 
 // AsyncActionProvider is a provider whose operation is submitted and then
@@ -476,9 +488,18 @@ func (s *Store) ExecuteExternalAction(ctx context.Context, client *http.Client, 
 	// authored $input:/$secret: references, so a resolved secret is never
 	// written back and never returns from a read.
 	exec := s.resolvePlanAction(rec)
-	result, execErr := provider.Execute(ctx, client, secret, exec, func(secretID string) (string, bool) {
+	resolve := func(secretID string) (string, bool) {
 		return s.ResolveSecretValue(secretID, exec.Slug)
-	})
+	}
+	var result json.RawMessage
+	var execErr error
+	if gcp, ok := provider.(GitCredentialActionProvider); ok {
+		result, execErr = gcp.ExecuteWithGitCredential(ctx, client, secret, exec, resolve, func(connectionID, repoURL string) (string, bool) {
+			return s.ResolveGitToken(exec.Slug, connectionID, repoURL)
+		})
+	} else {
+		result, execErr = provider.Execute(ctx, client, secret, exec, resolve)
+	}
 	return s.persistOutcome(id, rec, result, execErr)
 }
 
@@ -660,6 +681,48 @@ func (s *Store) secretByIDLocked(id string) (SecretRec, bool) {
 		}
 	}
 	return SecretRec{}, false
+}
+
+// ResolveGitToken returns the token of a git connection when the connection is a
+// git credential, its host covers the repository URL, and it is in the scope of
+// the worker the action runs for. It is gateway-only: the value never reaches a
+// worker or a proposal card.
+func (s *Store) ResolveGitToken(slug, connectionID, repoURL string) (string, bool) {
+	host := repoHost(repoURL)
+	if host == "" {
+		return "", false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.secretByIDLocked(connectionID)
+	if !ok || rec.Kind != gitaccess.Kind || rec.Git == nil || rec.Value == "" {
+		return "", false
+	}
+	_, hosts, err := rec.Git.Normalize()
+	if err != nil || !hostInList(host, hosts) {
+		return "", false
+	}
+	if !s.secretAssignedLocked(rec, slug) {
+		return "", false
+	}
+	return rec.Value, true
+}
+
+func repoHost(repoURL string) string {
+	u, err := url.Parse(strings.TrimSpace(repoURL))
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
+func hostInList(host string, hosts []string) bool {
+	for _, h := range hosts {
+		if strings.EqualFold(h, host) {
+			return true
+		}
+	}
+	return false
 }
 
 // prepareExecution does the lock-guarded checks and returns a snapshot. It

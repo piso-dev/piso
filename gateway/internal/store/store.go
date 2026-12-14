@@ -45,13 +45,9 @@ type State struct {
 	Routes           []RouteRec          `json:"routes"`
 	RepoCreations    []RepoCreationRec   `json:"repoCreations,omitempty"` // legacy: migrated into ExternalActions on load
 	ExternalActions  []ExternalActionRec `json:"externalActions,omitempty"`
-	// DeploymentPlans are worker-authored deployment plans and their live
-	// stage state. They are local to the gateway that holds the connection and
-	// carry no secret value.
-	DeploymentPlans []DeploymentPlanRec `json:"deploymentPlans,omitempty"`
 	// Plans are generic multi-connector plans. A step is an ExternalActionRec
-	// whose PlanID names the plan. The old DeploymentPlans are dropped on load.
-	Plans           []PlanRec            `json:"plans,omitempty"`
+	// whose PlanID names the plan.
+	Plans           []PlanRec           `json:"plans,omitempty"`
 	IngressRequests []IngressRequestRec `json:"ingressRequests,omitempty"`
 	Workers         []WorkerRec         `json:"workers,omitempty"`
 	// SecretLinks holds user-confirmed cross-gateway secret shares; see
@@ -537,9 +533,6 @@ func (s *Store) load() error {
 	if err := json.Unmarshal(data, &st); err != nil {
 		return fmt.Errorf("state file %s: %w", s.path, err)
 	}
-	// The Coolify-only deployment plans are superseded by the generic Plans.
-	// They are dropped on load, as agreed.
-	st.DeploymentPlans = nil
 	if applyMigrations(&st) {
 		s.state = st
 		return s.save()

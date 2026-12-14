@@ -32,6 +32,13 @@ const defaultLogLines = 100
 // caller must re-read and re-propose rather than retrying blindly.
 var ErrRevisionConflict = errors.New("application changed since it was read")
 
+// ErrGitCredentialNotStored means Coolify accepted the create or update but the
+// application does not carry the git HTTPS credential. Coolify never returns the
+// password, so the caller checks the write-only username as the presence
+// signal; an empty username means the application cannot clone the private
+// repository.
+var ErrGitCredentialNotStored = errors.New("Coolify did not store the git HTTPS credential on the application")
+
 // APIError is a structured upstream failure. It carries the method, the path,
 // the status, and Coolify's own message; it never carries the token or a raw
 // response body.
@@ -249,6 +256,44 @@ func GetApplication(ctx context.Context, client *http.Client, cfg Config, token,
 		return Application{}, err
 	}
 	return wire.view(), nil
+}
+
+// GitApplicationConfig is the git-backed shape Coolify stores for an
+// application: the repository, the branch, the compose location, the build pack
+// and the HTTPS username. git_https_password is write-only and never returned,
+// so the username is the presence signal for the credential.
+type GitApplicationConfig struct {
+	GitRepository         string
+	GitBranch             string
+	DockerComposeLocation string
+	BuildPack             string
+	GitHTTPSUsername      string
+}
+
+// GetApplicationGitConfig reads the git configuration of one application. It is
+// the read-back a git-backed create or credential update runs.
+func GetApplicationGitConfig(ctx context.Context, client *http.Client, cfg Config, token, uuid string) (GitApplicationConfig, error) {
+	seg, err := safeSegment(uuid)
+	if err != nil {
+		return GitApplicationConfig{}, err
+	}
+	var wire struct {
+		GitRepository         string `json:"git_repository"`
+		GitBranch             string `json:"git_branch"`
+		DockerComposeLocation string `json:"docker_compose_location"`
+		BuildPack             string `json:"build_pack"`
+		GitHTTPSUsername      string `json:"git_https_username"`
+	}
+	if err := call(ctx, client, cfg, token, http.MethodGet, "/applications/"+seg, nil, &wire); err != nil {
+		return GitApplicationConfig{}, err
+	}
+	return GitApplicationConfig{
+		GitRepository:         strings.TrimSpace(wire.GitRepository),
+		GitBranch:             strings.TrimSpace(wire.GitBranch),
+		DockerComposeLocation: strings.TrimSpace(wire.DockerComposeLocation),
+		BuildPack:             strings.TrimSpace(wire.BuildPack),
+		GitHTTPSUsername:      strings.TrimSpace(wire.GitHTTPSUsername),
+	}, nil
 }
 
 // ListServers reads every server visible to the token.
@@ -904,37 +949,59 @@ func CreateProject(ctx context.Context, client *http.Client, cfg Config, token, 
 	return out, nil
 }
 
-// ---- compose applications --------------------------------------------------
+// ---- git compose applications ----------------------------------------------
 
-// ComposeApplicationRequest creates a docker-compose application from a raw
-// compose document. It is the mutation the card runs when it deploys a plan
-// resource. Auto-deploy, previews and instant deploy are forced off.
-type ComposeApplicationRequest struct {
-	ProjectUUID      string `json:"project_uuid"`
-	ServerUUID       string `json:"server_uuid"`
-	EnvironmentName  string `json:"environment_name,omitempty"`
-	EnvironmentUUID  string `json:"environment_uuid,omitempty"`
-	DestinationUUID  string `json:"destination_uuid,omitempty"`
-	Name             string `json:"name,omitempty"`
-	DockerComposeRaw string `json:"docker_compose_raw"`
-	// Coolify's public create requires a repository and branch even when
-	// docker_compose_raw is supplied. The repository is metadata: the raw
-	// document is what loads. An empty value is filled below.
-	GitRepository               string `json:"git_repository,omitempty"`
-	GitBranch                   string `json:"git_branch,omitempty"`
+// GitHTTPSUsername is the fixed Gitea username that pairs with an access token
+// over HTTPS. Gitea accepts the token as the password under the oauth2
+// pseudo-user, so a connection only needs to store the token.
+const GitHTTPSUsername = "oauth2"
+
+// normalizeComposeLocation returns a repository-absolute compose path. Coolify
+// validates docker_compose_location against a leading-slash path pattern and
+// rejects a bare relative path, so a caller may pass "deploy/docker-compose.yaml".
+func normalizeComposeLocation(location string) string {
+	location = strings.TrimSpace(location)
+	if location == "" {
+		return ""
+	}
+	if !strings.HasPrefix(location, "/") {
+		location = "/" + location
+	}
+	return location
+}
+
+// GitComposeApplicationRequest creates a docker-compose application whose
+// compose file lives in a git repository. Auto deploy, previews and instant
+// deploy are forced off: the connection is read-only and the gateway triggers
+// releases itself, so no webhook or push deploy is wanted.
+type GitComposeApplicationRequest struct {
+	ProjectUUID     string `json:"project_uuid"`
+	ServerUUID      string `json:"server_uuid"`
+	EnvironmentName string `json:"environment_name,omitempty"`
+	EnvironmentUUID string `json:"environment_uuid,omitempty"`
+	DestinationUUID string `json:"destination_uuid,omitempty"`
+	Name            string `json:"name,omitempty"`
+	GitRepository   string `json:"git_repository"`
+	GitBranch       string `json:"git_branch"`
+	// DockerComposeLocation is the compose file path in the repository. Empty
+	// lets Coolify use its default, /docker-compose.yaml.
+	DockerComposeLocation       string `json:"docker_compose_location,omitempty"`
+	GitHTTPSUsername            string `json:"git_https_username,omitempty"`
+	GitHTTPSPassword            string `json:"git_https_password,omitempty"`
 	BuildPack                   string `json:"build_pack,omitempty"`
 	InstantDeploy               bool   `json:"instant_deploy"`
 	IsAutoDeployEnabled         bool   `json:"is_auto_deploy_enabled"`
 	IsPreviewDeploymentsEnabled bool   `json:"is_preview_deployments_enabled"`
 }
 
-// CreateComposeApplication creates a docker-compose application from a raw
-// document. Nothing is built or started until the card deploys it.
-//
-// It uses the general create endpoint with build_pack=dockercompose. The
-// dedicated POST /applications/dockercompose route was removed from Coolify and
-// now answers 404.
-func CreateComposeApplication(ctx context.Context, client *http.Client, cfg Config, token string, req ComposeApplicationRequest) (Application, error) {
+// CreateGitComposeApplication creates a docker-compose application whose
+// compose file lives in a git repository, then reads it back to confirm the
+// credential was stored. Nothing is built or started until a deploy.
+func CreateGitComposeApplication(ctx context.Context, client *http.Client, cfg Config, token string, req GitComposeApplicationRequest) (Application, error) {
+	if strings.TrimSpace(req.GitRepository) == "" || strings.TrimSpace(req.GitBranch) == "" {
+		return Application{}, fmt.Errorf("a repository and branch are required")
+	}
+	req.DockerComposeLocation = normalizeComposeLocation(req.DockerComposeLocation)
 	req.InstantDeploy = false
 	req.IsAutoDeployEnabled = false
 	req.IsPreviewDeploymentsEnabled = false
@@ -944,37 +1011,74 @@ func CreateComposeApplication(ctx context.Context, client *http.Client, cfg Conf
 	if strings.TrimSpace(req.EnvironmentName) == "" && strings.TrimSpace(req.EnvironmentUUID) == "" {
 		req.EnvironmentName = "production"
 	}
-	// The public create rejects a missing repository or branch, and it accepts
-	// only a URL or an SSH URL (a bare owner/name is refused). A caller with a
-	// real repository passes it; the rest get a placeholder URL, because the
-	// supplied raw compose is what loads and auto-deploy is off.
-	if strings.TrimSpace(req.GitRepository) == "" {
-		req.GitRepository = "https://github.com/coollabsio/coolify.git"
-	}
-	if strings.TrimSpace(req.GitBranch) == "" {
-		req.GitBranch = "main"
+	if strings.TrimSpace(req.GitHTTPSPassword) != "" && strings.TrimSpace(req.GitHTTPSUsername) == "" {
+		req.GitHTTPSUsername = GitHTTPSUsername
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
-		return Application{}, fmt.Errorf("invalid compose application request")
+		return Application{}, fmt.Errorf("invalid git compose application request")
 	}
 	var wire applicationWire
 	if err := callBody(ctx, client, cfg, token, http.MethodPost, "/applications/public", nil, body, &wire); err != nil {
 		return Application{}, err
 	}
-	// The create endpoint returns only uuid and domains. The name falls back to
-	// the one the caller supplied, and the application is re-read so the caller
-	// gets the live revision a deployment must pin; the create response's own
-	// revision is computed from absent fields.
-	if live, lerr := GetApplication(ctx, client, cfg, token, wire.UUID); lerr == nil {
-		if live.Name == "" {
-			live.Name = strings.TrimSpace(req.Name)
-		}
-		return live, nil
-	}
+	// The create endpoint returns only uuid and domains. Re-read the live
+	// application so the caller gets the name and the revision a deployment must
+	// pin; the create response's own revision is computed from absent fields.
 	app := wire.view()
+	if live, lerr := GetApplication(ctx, client, cfg, token, wire.UUID); lerr == nil {
+		app = live
+	}
 	if app.Name == "" {
 		app.Name = strings.TrimSpace(req.Name)
 	}
+	if err := verifyGitCredential(ctx, client, cfg, token, wire.UUID); err != nil {
+		return Application{}, err
+	}
 	return app, nil
+}
+
+// SetGitHTTPSCredential writes the HTTPS credential on an existing application.
+// It is the reconcile path: Coolify keeps an encrypted copy of the token, so a
+// later plan re-applies the connection's current token to keep the two in step.
+// An empty password clears both fields.
+func SetGitHTTPSCredential(ctx context.Context, client *http.Client, cfg Config, token, uuid, username, password string) error {
+	seg, err := safeSegment(uuid)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(password) != "" && strings.TrimSpace(username) == "" {
+		username = GitHTTPSUsername
+	}
+	body, err := json.Marshal(map[string]string{
+		"git_https_username": username,
+		"git_https_password": password,
+	})
+	if err != nil {
+		return fmt.Errorf("invalid git credential request")
+	}
+	if _, err := request(ctx, client, cfg, token, http.MethodPatch, "/applications/"+seg, nil, body); err != nil {
+		return err
+	}
+	if strings.TrimSpace(password) == "" {
+		return nil
+	}
+	return verifyGitCredential(ctx, client, cfg, token, uuid)
+}
+
+// verifyGitCredential reads an application back and refuses it when the
+// credential or the dockercompose build pack is missing. Coolify never returns
+// the password, so the write-only username is the presence signal.
+func verifyGitCredential(ctx context.Context, client *http.Client, cfg Config, token, uuid string) error {
+	got, err := GetApplicationGitConfig(ctx, client, cfg, token, uuid)
+	if err != nil {
+		return err
+	}
+	if got.GitHTTPSUsername == "" {
+		return fmt.Errorf("%w: application %s has no git_https_username", ErrGitCredentialNotStored, uuid)
+	}
+	if got.BuildPack != "dockercompose" {
+		return fmt.Errorf("%w: application %s is build pack %q, not dockercompose", ErrGitCredentialNotStored, uuid, got.BuildPack)
+	}
+	return nil
 }

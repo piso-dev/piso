@@ -319,3 +319,136 @@ func TestSetEnvUsesTheBulkUpsert(t *testing.T) {
 		t.Fatalf("unexpected path %s", path)
 	}
 }
+
+// A git-backed compose application carries the repository, the branch, the
+// compose location and the HTTPS credential. It does not send a compose body:
+// Coolify reads the compose file from the repository.
+func TestCreateGitComposeApplicationSendsRepositoryAndCredential(t *testing.T) {
+	var method, path string
+	var body []byte
+	client := transport(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost {
+			method, path = r.Method, r.URL.Path
+			body, _ = io.ReadAll(r.Body)
+			return jsonResponse(201, `{"uuid":"app-1"}`), nil
+		}
+		return jsonResponse(200, `{"uuid":"app-1","name":"web","git_repository":"https://git.example.com/ns23-dev/v1-mono.git","git_branch":"main","docker_compose_location":"deploy/docker-compose.yaml","build_pack":"dockercompose","git_https_username":"oauth2"}`), nil
+	})
+	app, err := CreateGitComposeApplication(context.Background(), client, testConfig(t), "tok", GitComposeApplicationRequest{
+		ProjectUUID:           "proj-1",
+		ServerUUID:            "srv-1",
+		Name:                  "web",
+		GitRepository:         "https://git.example.com/ns23-dev/v1-mono.git",
+		GitBranch:             "main",
+		DockerComposeLocation: "deploy/docker-compose.yaml",
+		GitHTTPSPassword:      "gitea-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if method != http.MethodPost || path != "/api/v1/applications/public" {
+		t.Fatalf("unexpected request %s %s", method, path)
+	}
+	if app.UUID != "app-1" {
+		t.Fatalf("unexpected application: %+v", app)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("invalid body: %v (%s)", err, body)
+	}
+	if payload["build_pack"] != "dockercompose" {
+		t.Fatalf("build_pack = %v", payload["build_pack"])
+	}
+	if payload["git_repository"] != "https://git.example.com/ns23-dev/v1-mono.git" || payload["git_branch"] != "main" {
+		t.Fatalf("repository/branch wrong: %v %v", payload["git_repository"], payload["git_branch"])
+	}
+	if payload["docker_compose_location"] != "/deploy/docker-compose.yaml" {
+		t.Fatalf("compose location = %v", payload["docker_compose_location"])
+	}
+	if payload["git_https_username"] != GitHTTPSUsername || payload["git_https_password"] != "gitea-token" {
+		t.Fatalf("credential wrong: %v / %v", payload["git_https_username"], payload["git_https_password"])
+	}
+	if _, ok := payload["docker_compose_raw"]; ok {
+		t.Fatalf("a git-backed create must not send docker_compose_raw: %s", body)
+	}
+	if payload["instant_deploy"] != false || payload["is_auto_deploy_enabled"] != false || payload["is_preview_deployments_enabled"] != false {
+		t.Fatalf("deploy flags must be off: %s", body)
+	}
+}
+
+// Coolify never returns git_https_password, so the write-only username is the
+// presence signal. An application without it cannot clone the private repo.
+func TestCreateGitComposeApplicationFailsWhenCredentialIsNotStored(t *testing.T) {
+	client := transport(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost {
+			return jsonResponse(201, `{"uuid":"app-1"}`), nil
+		}
+		return jsonResponse(200, `{"uuid":"app-1","name":"web","build_pack":"dockercompose"}`), nil
+	})
+	_, err := CreateGitComposeApplication(context.Background(), client, testConfig(t), "tok", GitComposeApplicationRequest{
+		ProjectUUID:      "proj-1",
+		ServerUUID:       "srv-1",
+		Name:             "web",
+		GitRepository:    "https://git.example.com/ns23-dev/v1-mono.git",
+		GitBranch:        "main",
+		GitHTTPSPassword: "gitea-token",
+	})
+	if !errors.Is(err, ErrGitCredentialNotStored) {
+		t.Fatalf("expected ErrGitCredentialNotStored, got %v", err)
+	}
+}
+
+// Coolify requires a repository-absolute compose path; a caller may pass a
+// relative one and the client normalizes it.
+func TestCreateGitComposeApplicationNormalizesComposeLocation(t *testing.T) {
+	var body []byte
+	client := transport(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost {
+			body, _ = io.ReadAll(r.Body)
+			return jsonResponse(201, `{"uuid":"app-1"}`), nil
+		}
+		return jsonResponse(200, `{"uuid":"app-1","name":"web","build_pack":"dockercompose","git_https_username":"oauth2"}`), nil
+	})
+	_, err := CreateGitComposeApplication(context.Background(), client, testConfig(t), "tok", GitComposeApplicationRequest{
+		ProjectUUID:           "proj-1",
+		ServerUUID:            "srv-1",
+		Name:                  "web",
+		GitRepository:         "https://git.example.com/ns23-dev/v1-mono.git",
+		GitBranch:             "main",
+		DockerComposeLocation: "deploy/docker-compose.yaml",
+		GitHTTPSPassword:      "gitea-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), `"docker_compose_location":"/deploy/docker-compose.yaml"`) {
+		t.Fatalf("the compose location must be repository-absolute: %s", body)
+	}
+}
+
+// The reconcile path rewrites the credential on an existing application,
+// because Coolify keeps an encrypted copy that drifts when the token rotates.
+func TestSetGitHTTPSCredentialPatchesApplication(t *testing.T) {
+	var method, path string
+	var body []byte
+	client := transport(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPatch {
+			method, path = r.Method, r.URL.Path
+			body, _ = io.ReadAll(r.Body)
+		}
+		return jsonResponse(200, `{"uuid":"app-1","build_pack":"dockercompose","git_https_username":"oauth2"}`), nil
+	})
+	if err := SetGitHTTPSCredential(context.Background(), client, testConfig(t), "tok", "app-1", "", "gitea-token"); err != nil {
+		t.Fatal(err)
+	}
+	if method != http.MethodPatch || path != "/api/v1/applications/app-1" {
+		t.Fatalf("unexpected request %s %s", method, path)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("invalid body: %v", err)
+	}
+	if payload["git_https_username"] != GitHTTPSUsername || payload["git_https_password"] != "gitea-token" {
+		t.Fatalf("unexpected credential payload: %s", body)
+	}
+}

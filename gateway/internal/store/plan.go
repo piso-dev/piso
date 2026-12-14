@@ -15,11 +15,22 @@ import (
 // executor and never persisted.
 
 const (
-	PlanStatusRunning  = "running"
-	PlanStatusWaiting  = "waiting"
-	PlanStatusBlocked  = "blocked"
-	PlanStatusComplete = "complete"
+	PlanStatusDraft     = "draft"
+	PlanStatusSubmitted = "submitted"
+	PlanStatusRunning   = "running"
+	PlanStatusWaiting   = "waiting"
+	PlanStatusBlocked   = "blocked"
+	PlanStatusComplete  = "complete"
+	PlanStatusFailed    = "failed"
 )
+
+// PlanAction records the last write to a plan, so a reader can tell a worker
+// edit from a human stage action.
+type PlanAction struct {
+	By     string    `json:"by"`     // "worker", "human", or "gateway"
+	Action string    `json:"action"` // plan_create, step_add, ...
+	At     time.Time `json:"at"`
+}
 
 // PlanRec is one multi-connector plan.
 type PlanRec struct {
