@@ -126,3 +126,21 @@ func TestIdleSessionExpiry(t *testing.T) {
 		t.Fatal("the touched session must verify")
 	}
 }
+
+// A sign-in shows its progress on the button it was started from, not as a
+// separate amber line below the form.
+func TestLoginProgressShowsOnTheButton(t *testing.T) {
+	page := authPageHTML("login", "", false)
+	if !strings.Contains(page, "button.loading") {
+		t.Fatal("the login page must style a loading button")
+	}
+	if !strings.Contains(page, "classList.add('loading')") {
+		t.Fatal("a login button must enter its loading state")
+	}
+	if strings.Contains(page, "msg('waiting for your") {
+		t.Fatal("the loading text must be on the button, not a separate line")
+	}
+	if !strings.Contains(page, "Waiting for your authenticator…") || !strings.Contains(page, "Waiting for your signer…") {
+		t.Fatal("the sign-in buttons must carry their loading labels")
+	}
+}

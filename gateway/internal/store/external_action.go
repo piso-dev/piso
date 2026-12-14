@@ -43,6 +43,7 @@ const (
 	ActionWaitCI              = "wait_ci"
 	ActionReadApp             = "read_app"
 	ActionDeploy              = "deploy"
+	ActionRedeploy            = "redeploy"
 	ActionRestart             = "restart"
 	ActionCancel              = "cancel"
 	ActionSetCommit           = "set_commit"

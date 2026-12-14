@@ -27,6 +27,10 @@ button:hover:not(:disabled){background:#222c37;border-color:#3a4757}
 button:disabled{opacity:.45;cursor:not-allowed}
 button.primary{background:#2f6f4f;border-color:#3d8a63;color:#eafff3}
 button.primary:hover:not(:disabled){background:#37805b}
+/* While a sign-in is in flight the button itself shows the progress and turns
+   amber, so no separate loading line is drawn below the form. */
+button.loading{background:#4a3a1c;border-color:#a9823f;color:#f6c98a;opacity:1;cursor:progress}
+button.loading:hover:not(:disabled){background:#4a3a1c}
 hr{border:0;border-top:1px solid #232d38;margin:18px 0}
 code{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:#0b0f14;
   border:1px solid #222c36;border-radius:6px;padding:1px 5px;color:#b7c6d4}
@@ -218,13 +222,21 @@ async function nostrEnroll() {
 }
 
 // --- wiring ----------------------------------------------------------------
-const on = (id, fn) => {
+const on = (id, fn, busy) => {
   const el = document.getElementById(id);
   if (!el) return;
   el.addEventListener('click', async () => {
+    const original = el.textContent;
+    // Clear the previous result, then show progress on the button itself so no
+    // separate loading line appears.
+    msg('');
     el.disabled = true;
+    el.classList.add('loading');
+    if (busy) el.textContent = busy;
     try { await fn(); }
     catch (e) {
+      el.classList.remove('loading');
+      el.textContent = original;
       msg(e.message || String(e));
       el.disabled = false;
     }
@@ -232,13 +244,11 @@ const on = (id, fn) => {
 };
 
 on('passkey', async () => {
-  msg('waiting for your authenticator…');
   if (MODE === 'enroll') await passkeyRegister(); else await passkeyLogin();
-});
+}, 'Waiting for your authenticator…');
 on('nostr', async () => {
-  msg('waiting for your signer…');
   if (MODE === 'enroll') await nostrEnroll(); else await nostrLogin();
-});
+}, 'Waiting for your signer…');
 on('copy', async () => {
   const cmd = 'piso gateway auth enroll';
   try { await navigator.clipboard.writeText(cmd); msg('copied: ' + cmd, true); }

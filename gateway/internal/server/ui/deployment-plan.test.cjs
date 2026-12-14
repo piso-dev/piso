@@ -384,3 +384,26 @@ test('a running step shows a spinner and the provider phase', async t => {
   assert.equal(step().querySelector('.plan-step-head').getAttribute('aria-busy'), 'true');
   assert.match(step().textContent, /Deploying/);
 });
+
+test('the run confirm closes at once and the step shows a low-key indicator', async t => {
+  const plan = {
+    id: 'plan_1', title: 'Redeploy', worker: 'w', slug: 'piso', status: 'draft', version: 1, allDone: false,
+    steps: [
+      { id: 'r1', order: 0, provider: 'coolify', action: 'redeploy', title: 'Release the app', state: 'pending', canRun: true, target: { applicationUuid: 'a1' } },
+    ],
+  };
+  const h = await harness(t, { plans: [plan] });
+  const step = () => h.doc.querySelector('.plan-step[data-step="r1"]');
+  // Hold the run request open, so the in-flight state stays observable.
+  const realFetch = h.w.fetch;
+  h.w.fetch = (path, opts) => (String(path).endsWith('/run') ? new Promise(() => {}) : realFetch(path, opts));
+
+  h.doc.querySelector('button[data-action="plan-run-step"]').click();
+  await tick();
+  assert.equal(h.doc.querySelector('#dialog').open, true, 'the run confirm must open first');
+  h.doc.querySelector('#dialogContent [data-confirm-bg]').click();
+  await tick();
+  assert.equal(h.doc.querySelector('#dialog').open, false, 'the run confirm must close as soon as it is confirmed');
+  assert.ok(step().querySelector('.plan-spinner'), 'the step must show an indicator while it starts');
+  assert.match(step().textContent, /Starting/);
+});

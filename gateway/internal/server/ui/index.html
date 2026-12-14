@@ -4058,6 +4058,21 @@
           return label === "Delete" ? "Deleted." : "Updated.";
         });
       }
+      // A long-running action must not hold the confirmation open for the whole
+      // step. This variant closes as soon as the human confirms and runs the
+      // task detached, so the step's own state on the page shows the progress.
+      function confirmBackground(title, description, label, task) {
+        mountDialog(
+          title,
+          `<p>${esc(description)}</p><div class="actions dialog-actions">${button("Cancel", "close")}<button type="button" class="primary" data-confirm-bg>${esc(label)}</button></div>`,
+        );
+        $("#dialogContent [data-confirm-bg]").onclick = () => {
+          closeDialog(true);
+          Promise.resolve()
+            .then(task)
+            .catch((error) => notify(error.message));
+        };
+      }
       function errorDialog(error) {
         mountDialog(
           "Could not complete action",
@@ -5156,13 +5171,16 @@
           // field below it. A finished step is read-only, so it carries no
           // editable field at all.
           const readOnly = s.state === "done";
+          // A run that has been confirmed but not yet reported by the server
+          // still reads as running, so the low-key indicator appears at once.
+          const busy = s.state === "running" || planStarting.has(s.id);
           const inlineInputs = new Set();
           const target = planStepTargetMarkup(s, refs, inlineInputs, readOnly);
           const inputs = readOnly ? "" : (s.inputs || []).filter(inp => !inlineInputs.has(inp.name)).map(inp => planInputControl(s.id, inp)).join("");
           const result = s.result ? `<p class="card-note">Result: <code>${esc(typeof s.result === "string" ? s.result : JSON.stringify(s.result))}</code></p>` : "";
           const run = s.canRun ? button(s.state === "failed" ? "Retry" : "Run", "plan-run-step", s.id, "primary") : "";
           return `<div class="plan-step" data-step="${esc(s.id)}">
-            <div class="plan-step-head"${s.state === "running" ? ' aria-busy="true"' : ""}><span class="plan-step-no">${i + 1}</span><span class="plan-step-name"><code>${esc(s.provider)}/${esc(s.action)}</code>${s.title ? ` · ${esc(s.title)}` : ""}</span>${s.state === "running" ? '<span class="plan-spinner" aria-hidden="true"></span>' : ""}${badge(planStepLabel(s), planStepTone(s.state))}</div>
+            <div class="plan-step-head"${busy ? ' aria-busy="true"' : ""}><span class="plan-step-no">${i + 1}</span><span class="plan-step-name"><code>${esc(s.provider)}/${esc(s.action)}</code>${s.title ? ` · ${esc(s.title)}` : ""}</span>${busy ? '<span class="plan-spinner" aria-hidden="true"></span>' : ""}${badge(busy && s.state !== "running" ? "Starting" : planStepLabel(s), planStepTone(s.state))}</div>
             ${s.reason ? `<p class="card-note">${esc(s.reason)}</p>` : ""}
             ${s.error ? `<p class="notice error plan-error" role="alert" data-copy><span class="plan-error-text" data-copy-source>${esc(s.error)}</span>${copyButton("Copy error")}</p>` : ""}
             ${target}
@@ -5202,6 +5220,9 @@
         syncPlanGate(plan, $("#content"));
       }
       const planBusy = new Set();
+      // Steps whose run was confirmed but whose new state the server has not
+      // reported yet. It drives the indicator without a perceived dead gap.
+      const planStarting = new Set();
       // While a run is in flight, poll faster than the 10-second board refresh so
       // the step's state and phase move on screen. It stops when the plan (or the
       // watched step) is terminal.
@@ -5237,9 +5258,9 @@
         const run = () => runDeploymentPlanAction(name, planId, stepId, scope, source);
         // Run and Reject change a live system, so each asks first.
         if (name === "plan-run-all")
-          return confirmAction("Run every step?", "The steps run in order and each one changes a live system. The plan cannot be edited while it runs.", "Run all", run);
+          return confirmBackground("Run every step?", "The steps run in order and each one changes a live system. The plan cannot be edited while it runs.", "Run all", run);
         if (name === "plan-run-step")
-          return confirmAction("Run this step?", "This runs the step against the provider now.", "Run step", run);
+          return confirmBackground("Run this step?", "This runs the step against the provider now.", "Run step", run);
         if (name === "plan-reject")
           return confirmAction("Reject this plan?", "This deletes the plan and its steps. It does not undo a step that already ran.", "Reject plan", run);
         return run();
@@ -5248,6 +5269,13 @@
         if (planBusy.has(planId)) return;
         planBusy.add(planId);
         if (source) source.disabled = true;
+        // Mark the step starting before the request, so the page shows the
+        // indicator immediately instead of waiting for the next poll.
+        const stepRun = name === "plan-run-step";
+        if (stepRun && !planStarting.has(stepId)) {
+          planStarting.add(stepId);
+          renderContent();
+        }
         try {
           if (name === "plan-run-all") {
             const plan = list("deploymentPlans").find(x => x.id === planId);
@@ -5276,6 +5304,7 @@
           notify(error.message);
         } finally {
           planBusy.delete(planId);
+          if (stepRun && planStarting.delete(stepId)) renderContent();
           await changed(["deploymentPlans", "activities"]);
         }
       }
