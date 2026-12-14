@@ -46,6 +46,7 @@ func (s BoostSharing) Save(raw []byte, version int, epoch uint64, complete bool)
  out, _, err := shareWith(id, gateways, in, http.MethodPost, strings.TrimRight(id.ServerURL,"/")+"/api/v1/ai-boost/connection")
  if err != nil { return 0, fmt.Errorf("AI Boost shared publication failed") }
  v, ok := out["content_version"].(float64); if !ok { return 0, fmt.Errorf("invalid shared connection version") }
+ logVersion("publish_accepted", "", "AI Boost", version, int(v), "kind=ai-boost")
  return int(v), nil
 }
 

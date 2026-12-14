@@ -64,6 +64,9 @@ func New(ca *CA, st *store.Store, pat *patterns.Compiled, workerFn func(*http.Re
 	tr.Proxy = nil
 	tr.DisableCompression = true
 	tr.ResponseHeaderTimeout = headerTimeout
+	// Dial only checked addresses: the gateway's namespace can reach the
+	// metadata service and every internal bridge.
+	tr.DialContext = newEgressDialer()
 	return &Handler{
 		CA:       ca,
 		Store:    st,
@@ -122,19 +125,20 @@ func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Resolve + verify the destination is not internal (hostnames may resolve
-	// to private ranges — metadata-style attacks).
+	// to private ranges — metadata-style attacks). The transport repeats this
+	// check at dial time, so a name that changes between here and the dial is
+	// still refused.
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		http.Error(w, "resolution failed", http.StatusBadGateway)
+	if err := checkInternalHost(ctx, host); err != nil {
+		h.Store.AppendLog(store.Record{
+			ID: recID(), Worker: h.workerID(r), Slug: h.workerID(r), Ts: time.Now().UTC(),
+			Method: http.MethodConnect, Scheme: "https", Host: host, Path: "/",
+			Action: string(model.ActionBlock), Status: http.StatusForbidden,
+			Reasons: []string{string(model.ReasonInternalTarget)},
+		})
+		http.Error(w, "internal target denied", http.StatusForbidden)
 		return
-	}
-	for _, a := range addrs {
-		if a.IP.IsLoopback() || a.IP.IsPrivate() || a.IP.IsLinkLocalUnicast() || a.IP.IsUnspecified() {
-			http.Error(w, "internal target denied", http.StatusForbidden)
-			return
-		}
 	}
 
 	// Claim the tunnel.

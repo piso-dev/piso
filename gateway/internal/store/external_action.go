@@ -7,8 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"sort"
 	"strings"
 	"time"
+
+	"piso/gateway/internal/gitaccess"
 )
 
 // External action statuses. A provider may add its own terminal labels for
@@ -26,22 +30,40 @@ const (
 // actions. The MCP tools and the control-plane routes reference these rather
 // than repeating the strings.
 const (
-	ProviderGit       = "git"
-	ProviderCoolify   = "coolify"
-	ProviderNamecheap = "namecheap"
+	ProviderGit        = "git"
+	ProviderCoolify    = "coolify"
+	ProviderNamecheap  = "namecheap"
+	ProviderCloudflare = "cloudflare"
 
-	ActionCreateRepo = "create_repo"
-	ActionDeploy     = "deploy"
-	ActionRestart    = "restart"
-	ActionCancel     = "cancel"
-	ActionSetCommit  = "set_commit"
-	ActionSetEnv     = "set_env"
-	ActionDeleteEnv  = "delete_env"
-	ActionCreateApp  = "create_app"
-	ActionDeleteApp  = "delete_app"
-	ActionCreateDB   = "create_db"
-	ActionDeleteDB   = "delete_db"
-	ActionSetHosts   = "dns_set_hosts"
+	ActionCreateRepo          = "create_repo"
+	ActionSetActionsSecrets   = "set_actions_secrets"
+	ActionSetActionsVariables = "set_actions_variables"
+	ActionWaitMerge           = "wait_merge"
+	ActionWaitImage           = "wait_image"
+	ActionWaitCI              = "wait_ci"
+	ActionReadApp             = "read_app"
+	ActionDeploy              = "deploy"
+	ActionRedeploy            = "redeploy"
+	ActionRestart             = "restart"
+	ActionCancel              = "cancel"
+	ActionSetCommit           = "set_commit"
+	ActionSetEnv              = "set_env"
+	ActionDeleteEnv           = "delete_env"
+	ActionCreateApp           = "create_app"
+	ActionDeleteApp           = "delete_app"
+	ActionCreateProject       = "create_project"
+	ActionCreateComposeApp    = "create_compose_app"
+	ActionSetEnvMany          = "set_env_many"
+	ActionSetDomains          = "set_domains"
+	ActionCreateDB            = "create_db"
+	ActionDeleteDB            = "delete_db"
+	ActionSetHosts            = "dns_set_hosts"
+	ActionSetNameservers      = "set_nameservers"
+
+	ActionZoneCreate     = "zone_create"
+	ActionDNSRecords     = "dns_records"
+	ActionR2BucketCreate = "r2_bucket_create"
+	ActionR2Credentials  = "r2_credentials"
 
 	ActionRegisterDomain = "register_domain"
 )
@@ -69,11 +91,92 @@ type ExternalActionRec struct {
 	Retryable      bool            `json:"retryable,omitempty"`
 	Error          string          `json:"error,omitempty"`
 	Result         json.RawMessage `json:"result,omitempty"`
-	CreatedAt      time.Time       `json:"createdAt"`
-	UpdatedAt      time.Time       `json:"updatedAt"`
+	// PlanID groups this action as an ordered step of one deployment plan.
+	// Empty means a standalone proposal with its own board card.
+	PlanID    string `json:"planId,omitempty"`
+	PlanOrder int    `json:"planOrder,omitempty"`
+	// StepTitle is the human label on the plan page.
+	StepTitle string `json:"stepTitle,omitempty"`
+	// StepInputs declare the values and options the step needs from a human.
+	StepInputs []PlanStepInput `json:"stepInputs,omitempty"`
+	// StepOutputs declare the values the step produces.
+	StepOutputs []PlanStepOutput `json:"stepOutputs,omitempty"`
+	CreatedAt   time.Time        `json:"createdAt"`
+	UpdatedAt   time.Time        `json:"updatedAt"`
 	// StartedAt is when execution began. Unlike UpdatedAt it does not move on
 	// each poll, so it is what the stuck-action timeout measures.
 	StartedAt time.Time `json:"startedAt,omitempty"`
+}
+
+// PlanStepInput is a value or option a step needs from a human. The value is
+// supplied at run time and never stored.
+type PlanStepInput struct {
+	Name     string   `json:"name"`
+	Kind     string   `json:"kind"` // secret | text | option
+	Label    string   `json:"label,omitempty"`
+	Help     string   `json:"help,omitempty"`
+	Required bool     `json:"required,omitempty"`
+	Options  []string `json:"options,omitempty"`
+}
+
+// PlanStepOutput is a value a step produces. A secret output is never returned
+// by a read. A connection-sourced output names the write-only connection field
+// it reads, so the value never enters the plan record.
+type PlanStepOutput struct {
+	Name        string `json:"name"`
+	Secret      bool   `json:"secret,omitempty"`
+	Description string `json:"description,omitempty"`
+	// ConnectionField names a write-only connection field this output reads,
+	// as "<field>:<subkey>". Empty means the action produces the value itself,
+	// for example a minted R2 key pair in the result's secretOutputs.
+	ConnectionField string `json:"connectionField,omitempty"`
+}
+
+// ReadinessProvider is an optional interface. A provider that implements it
+// reports whether a step may run now, with a reason when it may not. The store
+// computes readiness on read and re-checks it before execute.
+type ReadinessProvider interface {
+	Ready(secret SecretRec, rec ExternalActionRec, prior map[string]json.RawMessage) (bool, string)
+}
+
+// RawTargetValidator is an optional interface. The store calls it with the
+// un-resolved proposal target, before any $step:/$input:/$secret: reference is
+// substituted. A provider uses it to refuse a payload that would persist a
+// plaintext secret in the plan record. Validate still runs on the resolved
+// target at readiness and execute time.
+type RawTargetValidator interface {
+	ValidateRawTarget(target json.RawMessage) error
+}
+
+// ExternalActionsForPlan returns a plan's steps in order.
+// ExpandPlanStepTarget lets a provider expand a delta target at authoring time.
+// It returns the target unchanged when the provider has no expander, so a
+// caller can call it unconditionally.
+func (s *Store) ExpandPlanStepTarget(ctx context.Context, client *http.Client, provider, action, connectionID string, target json.RawMessage) (json.RawMessage, error) {
+	p, ok := lookupActionProvider(provider, action)
+	if !ok {
+		return target, nil
+	}
+	ex, ok := p.(TargetExpander)
+	if !ok {
+		return target, nil
+	}
+	secret, ok := s.SecretByID(connectionID)
+	if !ok {
+		return nil, fmt.Errorf("connection is unavailable")
+	}
+	return ex.ExpandTarget(ctx, client, secret, target)
+}
+
+func (s *Store) ExternalActionsForPlan(planID string) []ExternalActionRec {
+	out := []ExternalActionRec{}
+	for _, r := range s.ExternalActions() {
+		if r.PlanID == planID {
+			out = append(out, r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PlanOrder < out[j].PlanOrder })
+	return out
 }
 
 // ActionError classifies a provider failure. Retryable says a repeated attempt
@@ -120,6 +223,15 @@ type ActionProvider interface {
 	MaxDuration() time.Duration
 }
 
+// GitCredentialActionProvider is an ActionProvider that needs a git credential
+// resolved at execution. The executor binds resolveGit to the store, which
+// checks the connection kind, the repository host, and the worker scope. The
+// token is gateway-only and is never written to the record.
+type GitCredentialActionProvider interface {
+	ActionProvider
+	ExecuteWithGitCredential(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, resolve func(secretID string) (string, bool), resolveGit func(connectionID, repoURL string) (string, bool)) (json.RawMessage, error)
+}
+
 // AsyncActionProvider is a provider whose operation is submitted and then
 // polled. The executor drives Submit once and Poll repeatedly, persisting the
 // handle between steps so a restart resumes instead of guessing.
@@ -139,6 +251,27 @@ type PollState struct {
 	Running bool   // still in progress
 	Failed  bool   // terminal failure
 	Detail  string // human-readable outcome
+	// Result, when set on a successful poll, becomes the step result. It lets a
+	// gate report the artifact it observed, for example the merged commit.
+	Result json.RawMessage
+}
+
+// TargetExpander is an optional interface. The plan-step authoring path calls
+// it to expand a delta target into the full target that will be pinned, so the
+// gateway does the read at authoring time and the approval is of the exact
+// resulting set. A provider that does not implement it stores its target
+// unchanged.
+type TargetExpander interface {
+	ExpandTarget(ctx context.Context, client *http.Client, secret SecretRec, target json.RawMessage) (json.RawMessage, error)
+}
+
+// GateProvider is a read-only step that pauses a plan until an external
+// condition holds. The executor polls it like a tracked operation, and the
+// plan reads as waiting while it does. It performs no mutation.
+type GateProvider interface {
+	ActionProvider
+	// Gate marks the provider as a wait condition rather than a mutation.
+	Gate() bool
 }
 
 var actionProviders = map[string]ActionProvider{}
@@ -172,7 +305,8 @@ func (s *Store) ExternalAction(id string) (ExternalActionRec, bool) {
 func (s *Store) ExternalActionsByProvider(kind string) []ExternalActionRec {
 	out := []ExternalActionRec{}
 	for _, r := range s.ExternalActions() {
-		if r.Provider == kind {
+		// Plan steps are shown on the plan page, never as their own card.
+		if r.Provider == kind && r.PlanID == "" {
 			out = append(out, r)
 		}
 	}
@@ -198,6 +332,16 @@ func (s *Store) ProposeExternalAction(caller WorkerRec, kind, action, requestID,
 	}
 	if err := provider.Validate(target); err != nil {
 		return ExternalActionRec{}, false, err
+	}
+	if rv, ok := provider.(RawTargetValidator); ok {
+		if err := rv.ValidateRawTarget(target); err != nil {
+			return ExternalActionRec{}, false, err
+		}
+	}
+	// A redaction marker is a display placeholder, never a payload. Refuse it
+	// so a read-modify-write cannot store the masked value.
+	if TargetHasRedactionSentinel(target) {
+		return ExternalActionRec{}, false, fmt.Errorf("the target contains the redaction marker %q; read the current target again and send the real value", redactionSentinel)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -277,7 +421,9 @@ func (s *Store) ApproveExternalAction(ctx context.Context, client *http.Client, 
 	if rec.Revision != revision {
 		return rec, fmt.Errorf("request revision changed; reopen the card")
 	}
-	if !(rec.Status == ActionStatusProposed || rec.Status == ActionStatusFailed && rec.Retryable) {
+	retryable := rec.Retryable || rec.PlanID != ""
+	if !(rec.Status == ActionStatusProposed ||
+		(rec.Status == ActionStatusFailed && retryable)) {
 		return rec, fmt.Errorf("request cannot be approved in its current state")
 	}
 	rec.Approved = true
@@ -332,16 +478,29 @@ func (s *Store) ExecuteExternalAction(ctx context.Context, client *http.Client, 
 	if rec.Status == provider.SuccessStatus() {
 		return rec, nil
 	}
-	if err := provider.Revalidate(secret, rec, human); err != nil {
+	if err := provider.Revalidate(secret, s.resolvePlanAction(rec), human); err != nil {
 		return rec, err
 	}
 	rec, err = s.markInProgress(id, revision, human)
 	if err != nil {
 		return rec, err
 	}
-	result, execErr := provider.Execute(ctx, client, secret, rec, func(secretID string) (string, bool) {
-		return s.ResolveSecretValue(secretID, rec.Slug)
-	})
+	// The provider gets the resolved target; the stored record keeps the
+	// authored $input:/$secret: references, so a resolved secret is never
+	// written back and never returns from a read.
+	exec := s.resolvePlanAction(rec)
+	resolve := func(secretID string) (string, bool) {
+		return s.ResolveSecretValue(secretID, exec.Slug)
+	}
+	var result json.RawMessage
+	var execErr error
+	if gcp, ok := provider.(GitCredentialActionProvider); ok {
+		result, execErr = gcp.ExecuteWithGitCredential(ctx, client, secret, exec, resolve, func(connectionID, repoURL string) (string, bool) {
+			return s.ResolveGitToken(exec.Slug, connectionID, repoURL)
+		})
+	} else {
+		result, execErr = provider.Execute(ctx, client, secret, exec, resolve)
+	}
 	return s.persistOutcome(id, rec, result, execErr)
 }
 
@@ -361,7 +520,7 @@ func (s *Store) SubmitExternalAction(ctx context.Context, client *http.Client, i
 	if !ok {
 		return rec, fmt.Errorf("action is not submitted asynchronously")
 	}
-	if err := provider.Revalidate(secret, rec, false); err != nil {
+	if err := provider.Revalidate(secret, s.resolvePlanAction(rec), false); err != nil {
 		return rec, err
 	}
 	// One in-flight operation per connection: a second deployment on the same
@@ -373,7 +532,8 @@ func (s *Store) SubmitExternalAction(ctx context.Context, client *http.Client, i
 	if err != nil {
 		return rec, err
 	}
-	handle, err := async.Submit(ctx, client, secret, rec)
+	// The provider gets the resolved target; the record keeps the references.
+	handle, err := async.Submit(ctx, client, secret, s.resolvePlanAction(rec))
 	if err != nil {
 		return s.persistOutcome(id, rec, nil, err)
 	}
@@ -427,7 +587,11 @@ func (s *Store) PollExternalAction(ctx context.Context, client *http.Client, id 
 		saved, perr := s.persistOutcome(id, rec, nil, &ActionError{Retryable: false, Err: fmt.Errorf("%s", state.Detail)})
 		return saved, true, perr
 	}
-	saved, perr := s.persistOutcome(id, rec, rec.Result, nil)
+	result := rec.Result
+	if len(state.Result) > 0 {
+		result = state.Result
+	}
+	saved, perr := s.persistOutcome(id, rec, result, nil)
 	return saved, true, perr
 }
 
@@ -520,6 +684,48 @@ func (s *Store) secretByIDLocked(id string) (SecretRec, bool) {
 	return SecretRec{}, false
 }
 
+// ResolveGitToken returns the token of a git connection when the connection is a
+// git credential, its host covers the repository URL, and it is in the scope of
+// the worker the action runs for. It is gateway-only: the value never reaches a
+// worker or a proposal card.
+func (s *Store) ResolveGitToken(slug, connectionID, repoURL string) (string, bool) {
+	host := repoHost(repoURL)
+	if host == "" {
+		return "", false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.secretByIDLocked(connectionID)
+	if !ok || rec.Kind != gitaccess.Kind || rec.Git == nil || rec.Value == "" {
+		return "", false
+	}
+	_, hosts, err := rec.Git.Normalize()
+	if err != nil || !hostInList(host, hosts) {
+		return "", false
+	}
+	if !s.secretAssignedLocked(rec, slug) {
+		return "", false
+	}
+	return rec.Value, true
+}
+
+func repoHost(repoURL string) string {
+	u, err := url.Parse(strings.TrimSpace(repoURL))
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
+func hostInList(host string, hosts []string) bool {
+	for _, h := range hosts {
+		if strings.EqualFold(h, host) {
+			return true
+		}
+	}
+	return false
+}
+
 // prepareExecution does the lock-guarded checks and returns a snapshot. It
 // performs no provider I/O.
 func (s *Store) prepareExecution(id string, revision int, human bool) (ExternalActionRec, ActionProvider, SecretRec, error) {
@@ -540,7 +746,18 @@ func (s *Store) prepareExecution(id string, revision int, human bool) (ExternalA
 	if rec.Status == provider.SuccessStatus() {
 		return rec, provider, SecretRec{}, nil
 	}
-	allowed := (human && (rec.Status == ActionStatusProposed || rec.Status == ActionStatusFailed && rec.Retryable)) ||
+	// A masked value that reached the record must not be sent to a provider.
+	if TargetHasRedactionSentinel(rec.Target) {
+		return rec, provider, SecretRec{}, fmt.Errorf("the target contains the redaction marker %q; a masked value was written back, so the step must be re-authored", redactionSentinel)
+	}
+	// A human may retry any failed plan step after fixing the cause: Retryable is
+	// the automatic-retry heuristic and does not bind the human. A standalone
+	// proposal still gates on Retryable, because a definite refusal (a taken
+	// name, a moved price) must be re-proposed, not replayed. An unknown outcome
+	// is excluded either way: a possible side effect must never be replayed.
+	retryable := rec.Retryable || rec.PlanID != ""
+	allowed := (human && (rec.Status == ActionStatusProposed ||
+		(rec.Status == ActionStatusFailed && retryable))) ||
 		rec.Status == ActionStatusApproved ||
 		(!human && rec.Automatic && rec.Status == ActionStatusReady)
 	if !allowed {

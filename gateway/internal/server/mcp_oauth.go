@@ -27,11 +27,13 @@ func (s *Server) httpClient() *http.Client {
 }
 
 func (s *Server) mcpRedirectURI() string {
+	// The callback lands on the TLS web listener, so it is https; a port of 80
+	// means "portless" (the browser uses 443).
 	port := ingressHostPort()
 	if port == 80 {
-		return "http://" + mcpOAuthLabel + ".piso.local" + mcpOAuthCallbackPath
+		return "https://" + mcpOAuthLabel + ".piso.local" + mcpOAuthCallbackPath
 	}
-	return fmt.Sprintf("http://%s.piso.local:%d%s", mcpOAuthLabel, port, mcpOAuthCallbackPath)
+	return fmt.Sprintf("https://%s.piso.local:%d%s", mcpOAuthLabel, port, mcpOAuthCallbackPath)
 }
 
 func (s *Server) startMCPOAuth(ctx context.Context, rec store.McpServerRec) (string, error) {

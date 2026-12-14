@@ -114,9 +114,9 @@ func (s *Server) ControlHandler() http.Handler {
 }
 
 // WebHandler is the single host web entrypoint (Option B): control plane and
-// ingress share ONE published port (default 80) and are dispatched by the
-// Host header, so every URL is portless — `http://piso.local` is the
-// dashboard, `http://<label>.piso.local` is that route's worker server. The
+// ingress share ONE published TLS port (default 443) and are dispatched by the
+// Host header, so every URL is portless — `https://piso.local` is the
+// dashboard, `https://<label>.piso.local` is that route's worker server. The
 // apex carries the dashboard UI + control API; any *.piso.local subdomain (or
 // an apex carrying the ?route= / route-cookie) is proxied to the worker.
 func (s *Server) WebHandler() http.Handler {
@@ -209,6 +209,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	s.registerTechnocore(mux)
 	s.registerGit(mux)
 	s.registerCoolify(mux)
+	s.registerPlan(mux)
+	s.registerCloudflare(mux)
 	s.registerObservability(mux)
 	s.registerNamecheap(mux)
 	s.registerDNSChanges(mux)
@@ -255,6 +257,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 		writeJSON(w, 200, out)
 	})
 	mux.HandleFunc("POST /api/v1/secrets", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireHostOrStepUp(w, r) {
+			return
+		}
 		var in struct {
 			Name         string   `json:"name"`
 			Placeholder  string   `json:"placeholder"`
@@ -354,6 +359,14 @@ func (s *Server) routes(mux *http.ServeMux) {
 			writeJSON(w, 404, map[string]string{"error": "not found"})
 			return
 		}
+		// A change to where the credential may go, or who may use it, is the
+		// scope grant an SSRF would abuse. Require a fresh step-up (or the host
+		// signature) for it; a name or envKey edit keeps the session gate.
+		if secretScopeChanging(existing, in.AllowedHosts, in.Workers, in.GatewayOnly) {
+			if !s.requireHostOrStepUp(w, r) {
+				return
+			}
+		}
 		if in.ExpectedRevision != "" && in.ExpectedRevision != store.SecretScopeRevision(existing) {
 			writeJSON(w, 409, map[string]string{"error": "secret changed; refresh and retry"})
 			return
@@ -409,9 +422,16 @@ func (s *Server) routes(mux *http.ServeMux) {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
+		// Publish now instead of at the next 45 s tick. Without this the edit
+		// could be overwritten by a pull that runs first, and the dashboard
+		// would show a change that never reached the coordinator.
+		technocore.Nudge()
 		writeJSON(w, 200, map[string]any{"secret": storeRecToSummary(rec), "retried": retried, "warnings": secretHostWarnings(rec.AllowedHosts)})
 	})
 	mux.HandleFunc("DELETE /api/v1/secrets/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireHostOrStepUp(w, r) {
+			return
+		}
 		id := r.PathValue("id")
 		rec, ok := s.Store.SecretByID(id)
 		if !ok {
@@ -422,6 +442,10 @@ func (s *Server) routes(mux *http.ServeMux) {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
+		// The tombstone is published as a version-ordered change, so it must
+		// follow the delete promptly: until it lands, a peer's next edit would
+		// re-create the secret.
+		technocore.Nudge()
 		w.WriteHeader(204)
 	})
 
@@ -462,6 +486,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 		writeJSON(w, 200, s.Store.Domains())
 	})
 	mux.HandleFunc("POST /api/v1/domains", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireHostOrStepUp(w, r) {
+			return
+		}
 		var in store.DomainRec
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			writeJSON(w, 400, map[string]string{"error": "bad json"})
@@ -478,6 +505,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 		writeJSON(w, 200, in)
 	})
 	mux.HandleFunc("DELETE /api/v1/domains/{host}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireHostOrStepUp(w, r) {
+			return
+		}
 		if err := s.Store.DeleteDomain(r.PathValue("host")); err != nil {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
@@ -490,6 +520,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 		writeJSON(w, 200, s.Store.Exceptions())
 	})
 	mux.HandleFunc("POST /api/v1/exceptions", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireHostOrStepUp(w, r) {
+			return
+		}
 		var in store.ExceptionRec
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			writeJSON(w, 400, map[string]string{"error": "bad json"})
@@ -509,6 +542,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 		writeJSON(w, 201, in)
 	})
 	mux.HandleFunc("DELETE /api/v1/exceptions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireHostOrStepUp(w, r) {
+			return
+		}
 		if err := s.Store.DeleteException(r.PathValue("id")); err != nil {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
@@ -522,6 +558,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 		writeJSON(w, 200, s.Patterns.Entries())
 	})
 	mux.HandleFunc("POST /api/v1/patterns", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireHostOrStepUp(w, r) {
+			return
+		}
 		var in patterns.Entry
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			writeJSON(w, 400, map[string]string{"error": "bad json"})
@@ -546,6 +585,9 @@ func (s *Server) routes(mux *http.ServeMux) {
 		writeJSON(w, 201, in)
 	})
 	mux.HandleFunc("DELETE /api/v1/patterns/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.requireHostOrStepUp(w, r) {
+			return
+		}
 		if err := s.Store.DeletePattern(r.PathValue("id")); err != nil {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
@@ -821,7 +863,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 func (s *Server) ingress(w http.ResponseWriter, r *http.Request) {
 	if q := strings.TrimSpace(r.URL.Query().Get(ingressRouteQuery)); validIngressLabel(q) {
 		// Canonical form is the portless subdomain: piso.local?route=x becomes
-		// http://x.piso.local[<webport>]<path>. Keeping the browser on the
+		// https://x.piso.local[<webport>]<path>. Keeping the browser on the
 		// apex with a route cookie is what let a stale cookie hijack the whole
 		// dashboard — so route any explicit ?route= to the subdomain instead.
 		next := *r.URL
@@ -834,7 +876,7 @@ func (s *Server) ingress(w http.ResponseWriter, r *http.Request) {
 		if port != 80 {
 			dest = host + fmt.Sprintf(":%d", port) + next.RequestURI()
 		}
-		http.Redirect(w, r, "http://"+dest, http.StatusFound)
+		http.Redirect(w, r, "https://"+dest, http.StatusFound)
 		return
 	}
 	name := ingressRouteName(r)
@@ -889,6 +931,7 @@ func storeRecToSummary(rc store.SecretRec) model.SecretSummary {
 		ID: rc.ID, Name: rc.Name, Placeholder: rc.Placeholder, Kind: rc.Kind, EnvKey: rc.EnvKey,
 		AllowedHosts: rc.AllowedHosts, Workers: rc.Workers, GatewayOnly: rc.GatewayOnly, CreatedAt: rc.CreatedAt,
 		TechnocoreID: rc.TechnocoreID, ScopeRevision: store.SecretScopeRevision(rc),
+		PublishFailures: rc.PublishFailures, PublishError: rc.PublishError,
 	}
 }
 

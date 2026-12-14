@@ -24,6 +24,7 @@
         --violet: #c3aef0;
         --teal: #86cdc4;
         --moss: #bcc98b;
+        --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
         --rail: 220px;
         font-family: "Segoe UI", system-ui, sans-serif;
         color: var(--text);
@@ -1403,6 +1404,9 @@
       .task-pagination { padding-top: 24px; }
       .task-pagination button:disabled { cursor: not-allowed; }
       .task-detail { max-width: 76ch; border-left: 3px solid var(--type, var(--line)); padding-left: 20px; }
+      /* The plan page keeps the task-detail layout but not the type stripe:
+         the page header already names the plan. */
+      .task-detail.plan-detail { border-left: 0; padding-left: 0; }
       .task-detail section, .task-update { margin-top: 24px; }
       /* Updates is a section like any other, but its heading used to sit flush
          against whatever came before it — acceptance criteria ended and the
@@ -1737,6 +1741,18 @@
         padding: 18px 16px;
         min-width: 0;
       }
+      /* A board card that opens a page is one link, so the whole card is the
+         hit target and the whole card answers on hover or keyboard focus. */
+      a.card {
+        text-decoration: none;
+        color: inherit;
+        transition: border-color 120ms ease, background-color 120ms ease;
+      }
+      a.card:hover,
+      a.card:focus-visible {
+        border-color: var(--type, var(--line));
+        background-color: color-mix(in srgb, var(--type, var(--panel)) 24%, var(--panel));
+      }
       /* One palette for item types, read by the board card and by the detail
          page. Two types share a hue only when the operator owes them the same
          verb (decide / respond); the chip still names the exact type, so the
@@ -1841,6 +1857,355 @@
         letter-spacing: .04em;
         color: var(--muted);
         white-space: nowrap;
+      }
+      /* A deployment plan is stacked rows, not a table. On a phone the plan
+         page and the board column are the same width, and a four-column
+         resource table cannot survive either of them. One row per variable or
+         resource wraps instead of scrolling sideways. */
+      .plan-var,
+      .plan-res {
+        display: grid;
+        gap: 4px;
+        padding: 10px 0;
+        border-bottom: 1px solid var(--line);
+      }
+      .plan-var-head,
+      .plan-res-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+      .plan-var input {
+        width: 100%;
+        min-width: 0;
+      }
+      .plan-flag {
+        color: var(--muted);
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: .04em;
+      }
+      /* The plan stepper: one stacked panel per step, so it reads the same on
+         a phone and on the full-width page. */
+      .plan-step {
+        display: grid;
+        gap: 8px;
+        padding: 14px 0;
+        border-bottom: 1px solid var(--line);
+      }
+      .plan-step-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px;
+      }
+      .plan-step-no {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 22px;
+        height: 22px;
+        border-radius: 999px;
+        background: var(--inset);
+        border: 1px solid var(--line);
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .plan-step-name {
+        overflow-wrap: anywhere;
+      }
+      /* A step that is running shows a spinner beside its badge, so progress is
+         visible while the client polls. */
+      .plan-spinner {
+        display: inline-block;
+        width: 12px;
+        height: 12px;
+        margin-right: 6px;
+        border: 2px solid var(--line);
+        border-top-color: var(--muted);
+        border-radius: 50%;
+        animation: plan-spin .8s linear infinite;
+        vertical-align: -1px;
+      }
+      @keyframes plan-spin { to { transform: rotate(360deg); } }
+      @media (prefers-reduced-motion: reduce) {
+        .plan-spinner { animation: none; }
+      }
+      .plan-field {
+        display: grid;
+        gap: 4px;
+      }
+      .plan-field span {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .plan-field input {
+        width: 100%;
+        min-width: 0;
+      }
+      .plan-field small {
+        color: var(--muted);
+        font-size: 11px;
+      }
+      .plan-opt {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      /* A step's request payload is a two-column grid: the field name on the
+         left, its content on the right, top aligned. A long document, such as
+         a compose file, collapses behind a bar button. */
+      .plan-kv-list {
+        display: grid;
+        gap: 8px;
+        padding: 4px 0;
+      }
+      .plan-kv-row {
+        display: grid;
+        grid-template-columns: minmax(120px, 180px) 1fr;
+        gap: 12px;
+        align-items: start;
+      }
+      .plan-kv-key {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .plan-kv-val {
+        min-width: 0;
+        font-size: 13px;
+        overflow-wrap: anywhere;
+      }
+      .plan-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        width: 100%;
+        gap: 8px;
+        padding: 6px 10px;
+        background: var(--inset);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        color: var(--muted);
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .plan-bar:hover {
+        color: var(--text);
+        border-color: var(--muted);
+      }
+      .plan-bar-chevron { font-size: 11px; }
+      .plan-bar-body {
+        display: grid;
+        gap: 6px;
+        margin-top: 8px;
+      }
+      /* The body stays in the DOM when collapsed, so an entered input value
+         survives the toggle and the run gate can still read it. */
+      .plan-bar-body[hidden] { display: none; }
+      .plan-kv-val pre {
+        margin: 0;
+        padding: 12px;
+        background: var(--inset);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        overflow-x: auto;
+        font-family: var(--mono, monospace);
+        font-size: 12px;
+        white-space: pre;
+      }
+      .yaml-key { color: var(--blue); }
+      .yaml-comment { color: var(--muted); font-style: italic; }
+      /* A record set or change list keeps its columns aligned and does not
+         wrap; a table wider than its column scrolls sideways instead of
+         squishing. */
+      .plan-table-wrap {
+        max-width: 100%;
+        overflow-x: auto;
+      }
+      .plan-records {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+      }
+      .plan-records th,
+      .plan-records td {
+        text-align: left;
+        padding: 4px 8px;
+        border-bottom: 1px solid var(--line);
+        white-space: nowrap;
+      }
+      .plan-records th {
+        color: var(--muted);
+        font-weight: 500;
+      }
+      .plan-change-action {
+        text-transform: uppercase;
+        font-size: 10px;
+        letter-spacing: .04em;
+        color: var(--muted);
+      }
+      .plan-change-action.add { color: var(--green); }
+      .plan-change-action.delete { color: var(--red); }
+      /* A $step: reference is a chip that jumps to the step that produces the
+         value, so a reader can follow a value without decoding an id. */
+      .plan-ref {
+        display: inline-flex;
+        align-items: center;
+        padding: 1px 7px;
+        background: var(--inset);
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        color: var(--text);
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .plan-ref:hover {
+        border-color: var(--muted);
+      }
+      .plan-ref-missing {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      /* An input that replaces its own $input: reference. It has no chrome, so
+         it reads as the table value it stands for; the green tint and the
+         caret mark it as a value the human supplies. */
+      .plan-inline-input {
+        width: 100%;
+        min-width: 0;
+        padding: 0;
+        margin: 0;
+        border: 0;
+        background: transparent;
+        color: var(--green);
+        font: inherit;
+        font-size: inherit;
+        outline: none;
+        caret-color: var(--green);
+      }
+      .plan-inline-input::placeholder {
+        color: var(--muted);
+      }
+      /* A supplied input on a finished step: the value was not stored, so it
+         reads as a masked, non-editable token. */
+      .plan-provided {
+        color: var(--muted);
+        letter-spacing: .12em;
+      }
+      /* A copy control for an error line or a code block. It is a square icon
+         button that floats in the top-right corner of its block, so it never
+         takes space from the content and the block keeps its previous size.
+         The glyph flips from a copy icon to a tick; both sit in one fixed box,
+         so the button size is stable. */
+      .copy-btn {
+        position: absolute;
+        top: 6px;
+        right: 6px;
+        z-index: 1;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 24px;
+        height: 24px;
+        padding: 0;
+        background: var(--inset);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        color: var(--muted);
+        cursor: pointer;
+        opacity: .72;
+        transition: opacity .12s ease, color .12s ease, border-color .12s ease;
+      }
+      .copy-btn:hover,
+      .copy-btn:focus-visible {
+        opacity: 1;
+        color: var(--text);
+        border-color: var(--muted);
+      }
+      .copy-btn-glyph {
+        position: relative;
+        display: block;
+        width: 14px;
+        height: 14px;
+      }
+      .copy-btn-icon,
+      .copy-btn-tick {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        transition: opacity .12s ease;
+      }
+      .copy-btn-tick {
+        opacity: 0;
+      }
+      .copy-btn.is-copied .copy-btn-icon {
+        opacity: 0;
+      }
+      .copy-btn.is-copied .copy-btn-tick {
+        opacity: 1;
+      }
+      /* The wrapper only establishes a positioning context for the floating
+         button. It adds no padding, border or margin of its own, so the code
+         block is the same size as before. */
+      .plan-code {
+        position: relative;
+      }
+      .plan-code pre {
+        margin: 0;
+      }
+      /* The error notice gets the same floating control. No space is reserved
+         for it, so the notice keeps its size. */
+      .plan-error {
+        position: relative;
+      }
+      .plan-error .copy-btn {
+        top: 4px;
+        right: 4px;
+      }
+      /* The values a step produces, listed at the bottom of its panel. */
+      .plan-outputs {
+        display: grid;
+        gap: 6px;
+        padding-top: 8px;
+        border-top: 1px dashed var(--line);
+      }
+      .plan-outputs-label {
+        color: var(--muted);
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: .04em;
+      }
+      .plan-output-list {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .plan-output {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 2px 8px;
+        background: var(--inset);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        font-family: var(--mono, monospace);
+        font-size: 12px;
+      }
+      .plan-output-secret {
+        color: var(--muted);
+        font-family: inherit;
+        font-size: 10px;
+        text-transform: uppercase;
+        letter-spacing: .04em;
+      }
+      @keyframes plan-flash {
+        0%, 100% { background: transparent; }
+        30% { background: var(--inset); }
+      }
+      .plan-step-flash {
+        animation: plan-flash 1.4s ease;
       }
       .card-actions {
         display: flex;
@@ -2714,6 +3079,25 @@
       .git-record { padding: 28px 24px; display: grid; gap: 24px; }
       .git-record-head { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 16px; }
       .git-record-head h3 { font-size: 21px; line-height: 1.3; overflow-wrap: anywhere; }
+      .git-section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 24px 0 6px; }
+      .git-section-title { margin: 0; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; opacity: .7; }
+      .server-list { display: flex; flex-direction: column; gap: 18px; margin-top: 12px; }
+      .server-block { padding: 18px 20px; border: 1px solid var(--line, #d9dce1); border-radius: 10px; }
+      .server-name { margin: 0 0 14px; font-size: 16px; }
+      .topo-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin: 0 0 14px; }
+      .topo-row:last-child { margin-bottom: 0; }
+      .topo-field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
+      .topo-field input { min-width: 190px; padding: 7px 9px; }
+      .role-head { margin: 20px 0 10px; }
+      .role-title { margin: 0 0 3px; font-size: 14px; }
+      .role-subtitle { margin: 0; font-size: 12px; opacity: .7; }
+      .role-list { display: flex; flex-direction: column; gap: 10px; margin: 4px 0 16px; }
+      .role-line { display: flex; align-items: baseline; gap: 12px; }
+      .role-name { font-weight: 600; min-width: 120px; }
+      .role-desc { flex: 1; opacity: .85; }
+      .role-remove { margin-left: auto; }
+      .topo-status { margin: 8px 0 0; }
+      .topo-note { margin: 8px 0 0; font-size: 12px; opacity: .8; }
       .git-record-meta { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1.5fr); gap: 20px 32px; margin: 0; }
       .git-record-meta > div { min-width: 0; }
       .git-record-meta dt { color: var(--muted); font-size: 13px; margin-bottom: 8px; }
@@ -2909,7 +3293,9 @@
         mcpPending: "mcp/pending",
         git: "git",
         coolify: "coolify",
+        cloudflare: "cloudflare",
         coolifyDeployments: "coolify/deployments",
+        deploymentPlans: "plans",
         namecheap: "namecheap",
         observability: "observability",
         repoCreations: "git/repo-creations",
@@ -2974,6 +3360,10 @@
           "Tasks",
           "Every item in one board: what needs you, then what the queue is doing.",
         ],
+        deployments: [
+          "Deployment plan",
+          "One worker's proposal, and the gateway's progress running it.",
+        ],
         directives: [
           "Directives",
           "Standing instructions workers read before they plan, each with a code they can cite.",
@@ -3013,9 +3403,10 @@
           ["whitenoise", "White Noise", "≋"],
           ["provider", "Model provider", "◈"],
           ["coolify", "Coolify", "☁"],
-          ["security", "Dashboard access", "⚿"],
+          ["cloudflare", "Cloudflare", "☁"],
           ["namecheap", "Namecheap", "⇗"],
           ["observability", "Observability", "◉"],
+          ["security", "Dashboard access", "⚿"],
         ],
         network: [
           ["workers", "Workers", "⚙"],
@@ -3028,7 +3419,7 @@
           ["domains", "Domains", "⌗"],
         ],
       };
-      async function api(path, method = "GET", body, timeout = 12000) {
+      async function api(path, method = "GET", body, timeout = 12000, retried = false) {
         const r = await fetch("/api/v1/" + path, {
           method,
           headers:
@@ -3036,12 +3427,18 @@
           body: body === undefined ? undefined : JSON.stringify(body),
           signal: AbortSignal.timeout(timeout),
         });
+        if (r.status === 401) {
+          // The session expired or was revoked. Reload; an unauthenticated
+          // navigation is served the login page.
+          location.reload();
+          throw new Error("session expired");
+        }
         if (!r.ok) {
           let text = await r.text();
-          let body = {};
+          let errBody = {};
           try {
-            body = JSON.parse(text);
-            text = body.error || text;
+            errBody = JSON.parse(text);
+            text = errBody.error || text;
           } catch {}
           const error = new Error(text || "Request failed (" + r.status + ")");
           error.status = r.status;
@@ -3049,8 +3446,14 @@
           // readable field (a needs-login confirm), and "no coordinator yet"
           // is promoted to an access state the views explain with a banner
           // rather than a refresh failure.
-          error.body = body;
-          error.gated = body.code === "technocore_unpaired";
+          error.body = errBody;
+          error.gated = errBody.code === "technocore_unpaired";
+          // A policy mutation needs a fresh step-up. Do it and retry once,
+          // instead of making every caller remember to ask first.
+          if (r.status === 403 && errBody.stepup === "required" && method !== "GET" && !retried) {
+            await ensureStepUp();
+            return api(path, method, body, timeout, true);
+          }
           throw error;
         }
         return r.status === 204 ? null : r.json();
@@ -3534,7 +3937,7 @@
         return `<details class="record" data-key="${esc(key)}"><summary><span class="record-title"><strong>${esc(title)}</strong>${description ? `<small>${esc(description)}</small>` : ""}</span>${aside ? `<span class="record-aside">${esc(aside)}</span>` : ""}${status}</summary><div class="record-body">${body}</div></details>`;
       }
       function routeURL(name) {
-        return `http://${enc(name)}.piso.local${ingressPort === 80 ? "" : ":" + ingressPort}`;
+        return `https://${enc(name)}.piso.local${ingressPort === 80 ? "" : ":" + ingressPort}`;
       }
       function safeURL(value) {
         try {
@@ -3655,6 +4058,21 @@
           return label === "Delete" ? "Deleted." : "Updated.";
         });
       }
+      // A long-running action must not hold the confirmation open for the whole
+      // step. This variant closes as soon as the human confirms and runs the
+      // task detached, so the step's own state on the page shows the progress.
+      function confirmBackground(title, description, label, task) {
+        mountDialog(
+          title,
+          `<p>${esc(description)}</p><div class="actions dialog-actions">${button("Cancel", "close")}<button type="button" class="primary" data-confirm-bg>${esc(label)}</button></div>`,
+        );
+        $("#dialogContent [data-confirm-bg]").onclick = () => {
+          closeDialog(true);
+          Promise.resolve()
+            .then(task)
+            .catch((error) => notify(error.message));
+        };
+      }
       function errorDialog(error) {
         mountDialog(
           "Could not complete action",
@@ -3760,6 +4178,7 @@
         const n =
           list("asks").length +
           list("plans").length +
+          list("deploymentPlans").filter((r) => planOpen(r.status)).length +
           list("mcpPending").length +
           list("repoCreations").filter(r => ["proposed", "failed", "unknown", "creating"].includes(r.status)).length +
           list("coolifyDeployments").filter(r => deployOpen(r.status)).length +
@@ -3858,6 +4277,7 @@
         if (gitDraft && !(parts[0] === "access" && parts[1] === "git")) gitDraft = null;
         if (coolifyDraft && !(parts[0] === "access" && parts[1] === "coolify")) coolifyDraft = null;
         if (namecheapDraft && !(parts[0] === "access" && parts[1] === "namecheap")) namecheapDraft = null;
+        if (cloudflareDraft && !(parts[0] === "access" && parts[1] === "cloudflare")) cloudflareDraft = null;
         if (observabilityDraft && !(parts[0] === "access" && parts[1] === "observability")) observabilityDraft = null;
         // "Needs you" is the board's first column now. Old links, bookmarks and
         // muscle memory land on the board instead of a page that is gone.
@@ -3871,7 +4291,12 @@
           : sections[view]?.[0][0] || "";
         query = "";
         document.querySelectorAll("[data-view]").forEach((a) => {
-          if (a.dataset.view === view) a.setAttribute("aria-current", "page");
+          // A plan page is reached from a board card and returns there, so
+          // Tasks stays the current section while a plan is open.
+          const current =
+            a.dataset.view === view ||
+            (view === "deployments" && a.dataset.view === "tasks");
+          if (current) a.setAttribute("aria-current", "page");
           else a.removeAttribute("aria-current");
         });
         if (view === "live") $("#live").setAttribute("aria-current", "page");
@@ -3889,7 +4314,7 @@
         const side = sections[view]
           ? `<div class="page-side"><div class="subnav section-tabs" aria-label="${title} sections"><button type="button" class="tabs-toggle" data-action="tabs-toggle" aria-expanded="${!collapsedTabs}" aria-label="${collapsedTabs ? "Expand section tabs" : "Collapse section tabs"}"><span aria-hidden="true">${collapsedTabs ? "»" : "«"}</span></button>${sections[view].map(([k, t, g]) => `<button data-action="section" data-id="${k}" aria-pressed="${sub === k}" data-tip="${t}"><span class="tab-icon" aria-hidden="true">${g}</span><span class="tab-label">${t}</span></button>`).join("")}</div></div>`
           : "";
-        const toolbar = ["attention", "tasks", "live"].includes(view)
+        const toolbar = ["attention", "tasks", "deployments", "live"].includes(view)
           ? ""
           : `<div class="toolbar"><label class="search"><span class="sr-label" hidden>Search</span><input id="search" type="search" aria-label="Search ${esc(title)}" placeholder="${view === "projects" ? "Find a project…" : view === "traffic" ? "Find a worker, address, or request…" : "Filter records…"}"></label>${view === "projects" ? '<label>Show <select id="projectFilter"><option value="all">Visible projects</option><option value="needs">Needs attention</option><option value="hidden">Hidden projects</option></select></label>' : view === "traffic" ? '<label>Verdict <select id="verdictFilter"><option value="all">All requests</option><option value="block">Blocked</option><option value="substitute">Substituted</option><option value="allow">Allowed</option></select></label>' : ""}<span class="count" id="resultCount"></span></div>`;
         $("#page").innerHTML =
@@ -3925,6 +4350,7 @@
           taskUI.sequence++;
           taskUI.loading = false;
         }
+        deployUI.id = view === "deployments" ? parts[1] || "" : "";
         renderContent();
       }
       function matches(...values) {
@@ -4020,6 +4446,7 @@
         if (!$("#content")) return;
         if (view === "projects") renderProjects();
         else if (view === "tasks") renderTasks();
+        else if (view === "deployments") renderDeployments();
         else if (view === "directives") renderDirectives();
         else if (view === "traffic") renderTraffic();
         else if (view === "live") renderLive();
@@ -4030,6 +4457,10 @@
         rows: [], active: [], finished: [], truncated: false,
         detail: null, id: "", error: "", loading: false, sequence: 0,
         search: "", searchDraft: ""};
+      // A deployment plan has its own page, reached from its board card. It
+      // renders from the same list the board holds, so one background refresh
+      // updates both without a second fetch.
+      const deployUI = {id: ""};
       // The board asks for the whole live set at once so a column can never be
       // silently partial, and for a bounded tail of the finished work.
       const BOARD_ACTIVE_LIMIT = 200,
@@ -4415,6 +4846,468 @@
           ${r.deploymentUuid && r.action !== "cancel" ? `<p class="card-note">Deployment <code>${esc(r.deploymentUuid)}</code></p>` : ""}
           <div class="card-actions">${verbs}</div></article>`;
       }
+      const planStatusLabels = { draft: "Draft", submitted: "Submitted", running: "Running", blocked: "Waiting", failed: "Failed", complete: "Complete", rejected: "Rejected" };
+      // The provider's own phase, so a running step says what it is doing.
+      const planPhaseLabels = { creating_project: "Creating project", project_created: "Project created", creating_compose: "Creating compose", compose_created: "Compose created", reading: "Reading app", read: "App read", setting: "Setting", set: "Set", deploying: "Deploying", deployed: "Deployed", restarting: "Restarting", restarted: "Restarted", deleting: "Deleting", cancelled: "Cancelled" };
+      const planStepLabel = (s) => (s.state === "running" && s.phase && planPhaseLabels[s.phase]) ? planPhaseLabels[s.phase] : (planStatusLabels[s.state] || s.state);
+      const planOpen = (s) => s === "draft" || s === "submitted" || s === "blocked";
+      const planRunning = (s) => s === "running";
+      const planDone = (s) => s === "complete" || s === "failed";
+      const planTone = (s) => s === "failed" ? "bad" : s === "complete" ? "ok" : "info";
+      // The plan title names the whole plan. It is the worker's label, not the
+      // first step's, so a plan is never titled after one step of many.
+      const planTitle = (r) => (r.title || "").trim() || "Untitled plan";
+      // The board card is a summary. It links to the plan page, where every
+      // input and action lives. No inputs and no buttons on the card itself.
+      function deploymentPlanCard(r) {
+        const steps = r.steps || [];
+        const done = steps.filter(x => x.state === "done").length;
+        const failed = steps.filter(x => x.state === "failed" || x.state === "unknown").length;
+        const hint = (r.status === "draft" || r.status === "submitted") ? "Open to review and run."
+          : r.status === "running" ? "Open to watch progress."
+          : r.status === "blocked" ? "Open; a step is waiting."
+          : "Open for the result.";
+        return `<a class="card inbox" data-type="proposal" data-key="plan-${esc(r.id)}" href="#/deployments/${enc(r.id)}">
+          <div class="card-top"><span class="card-title">${esc(planTitle(r))}</span><span class="card-note">v${esc(String(r.version))}</span></div>
+          <div class="card-kicker"><span class="type-chip">deployment plan</span>${badge(planStatusLabels[r.status] || r.status, planTone(r.status))}<span>${esc(r.slug || "")}</span></div>
+          <p class="card-note">${steps.length} step${steps.length === 1 ? "" : "s"} · ${done} done${failed ? ` · ${failed} failed` : ""}</p>
+          ${failed ? `<p class="notice error" role="alert">${failed} step${failed === 1 ? "" : "s"} did not finish.</p>` : ""}
+          <p class="card-note">${esc(hint)}</p>
+        </a>`;
+      }
+      const planStepTone = (s) => (s === "failed" || s === "unknown") ? "bad" : s === "done" ? "ok" : s === "blocked" ? "warn" : "info";
+      // The target is the exact payload the gateway sends for a step. Short
+      // fields are shown inline so the reader sees what will happen without a
+      // click. A long document is collapsed, and carries a stable data-key so
+      // the 10-second poll does not close it under the reader.
+      const planTargetLabels = { dockerComposeRaw: "Compose file" };
+      const planCodeKey = (stepId, key) => "plan-code-" + stepId + "-" + key;
+      // Which collapsible rows the reader opened. It is module state, not DOM
+      // state, so the 10-second poll does not close them. `seen` records a row
+      // that started open because it carries an input, so a later close sticks.
+      const planUI = { open: new Set(), seen: new Set() };
+      const planKeyAcronyms = { id: "ID", uuid: "UUID", url: "URL", uri: "URI", ttl: "TTL", dns: "DNS", mx: "MX", api: "API", ip: "IP", fqdn: "FQDN" };
+      // baseRevision -> "Base revision", applicationUuid -> "Application UUID".
+      function humanizeKey(key) {
+        const words = String(key)
+          .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+          .replace(/[_-]+/g, " ")
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean);
+        return words.map((w, i) => {
+          const lower = w.toLowerCase();
+          if (planKeyAcronyms[lower]) return planKeyAcronyms[lower];
+          return i === 0 ? lower.charAt(0).toUpperCase() + lower.slice(1) : lower;
+        }).join(" ");
+      }
+      // A small YAML highlighter: keys and comments only, which is enough to
+      // read a compose file. It escapes as it goes, so the result is safe.
+      function yamlHighlight(text) {
+        return String(text).split("\n").map((line) => {
+          const comment = line.match(/^(\s*)(#.*)$/);
+          if (comment) return esc(comment[1]) + `<span class="yaml-comment">${esc(comment[2])}</span>`;
+          const kv = line.match(/^(\s*(?:-\s+)?)([A-Za-z0-9_.-]+)(:)(.*)$/);
+          if (kv) return esc(kv[1]) + `<span class="yaml-key">${esc(kv[2])}</span>${esc(kv[3])}${esc(kv[4])}`;
+          return esc(line);
+        }).join("\n");
+      }
+      // A record set or a change list is a table: the columns stay aligned and
+      // do not wrap, and a table wider than its column scrolls sideways instead
+      // of squishing.
+      function planRecordTable(items, withOp) {
+        const hasOp = withOp ?? items.some((r) => r && typeof r === "object" && r.op);
+        const cells = items.map((r) => {
+          if (!r || typeof r !== "object")
+            return `<tr><td colspan="${hasOp ? 5 : 4}">${esc(String(r))}</td></tr>`;
+          return `<tr>${hasOp ? `<td>${esc(r.op || "")}</td>` : ""}<td>${esc(r.type || "")}</td><td>${esc(r.name || "")}</td><td>${esc(r.address || "")}</td><td>${esc(r.ttl ?? "")}</td></tr>`;
+        }).join("");
+        return `<div class="plan-table-wrap"><table class="plan-records"><thead><tr>${hasOp ? "<th>Op</th>" : ""}<th>Type</th><th>Name</th><th>Address</th><th>TTL</th></tr></thead><tbody>${cells}</tbody></table></div>`;
+      }
+      function planChangesTable(changes) {
+        const cells = changes.map((c) => {
+          const action = c?.action || "change";
+          const r = action === "delete" ? c?.before : c?.after;
+          const rec = r && typeof r === "object" ? r : {};
+          return `<tr><td><span class="plan-change-action ${esc(action)}">${esc(action)}</span></td><td>${esc(rec.type || "")}</td><td>${esc(rec.name || "")}</td><td>${esc(rec.address || "")}</td><td>${esc(rec.ttl ?? "")}</td></tr>`;
+        }).join("");
+        return `<div class="plan-table-wrap plan-changes"><table class="plan-records"><thead><tr><th>Action</th><th>Type</th><th>Name</th><th>Address</th><th>TTL</th></tr></thead><tbody>${cells}</tbody></table></div>`;
+      }
+      // A $step:<id>.<field> value becomes a chip that jumps to the step that
+      // produces the value. A $input:<name> value becomes the input itself, so
+      // the value is entered where it is used. Any other string is escaped text.
+      function planRefText(value, refs, stepId, inputs, inlineInputs, readOnly) {
+        const text = String(value);
+        const input = /^\$input:(.+)$/.exec(text);
+        if (input) {
+          const name = input[1].trim();
+          if (inlineInputs) inlineInputs.add(name);
+          return planInlineInput(stepId, name, inputs, readOnly);
+        }
+        const m = /^\$step:([^.]+)\.(.+)$/.exec(text);
+        if (!m) return esc(text);
+        const ref = refs && refs.get(m[1]);
+        const field = m[2];
+        if (!ref) return `<code class="plan-ref-missing" title="This step is not in the plan">${esc(text)}</code>`;
+        return `<button type="button" class="plan-ref" data-action="plan-jump" data-id="${esc(m[1])}" title="Go to step ${ref.n}">Step ${ref.n} | ${esc(field)}</button>`;
+      }
+      // An input that stands in for its own $input: reference. It keeps the
+      // cell's metrics and shows the caret and green tint of a supplied value.
+      function planInlineInput(stepId, name, inputs, readOnly) {
+        const inp = inputs && inputs.get(name);
+        const key = stepId + "." + name;
+        const label = (inp && (inp.label || inp.name)) || name;
+        // A finished step is read-only. Its input was supplied at run time, the
+        // value is not stored, and the step will not run again. A secret stays
+        // hidden; a plain input can only report that it was provided.
+        if (readOnly) {
+          const secret = inp && inp.kind === "secret";
+          return `<span class="plan-provided" title="${esc(label)}">${secret ? "••••••" : "provided"}</span>`;
+        }
+        const type = inp && inp.kind === "secret" ? "password" : "text";
+        const required = inp && inp.required ? 1 : 0;
+        const help = inp && inp.help ? ` title="${esc(inp.help)}"` : "";
+        return `<input class="plan-inline-input" type="${type}" data-plan-val="${esc(key)}" data-plan-name="${esc(name)}" data-plan-required="${required}" autocomplete="off" placeholder="${esc(label)}"${help}>`;
+      }
+      // Applications is a one-column list; envs are key/value rows.
+      function planStringListTable(items, refs, stepId, inputs, inlineInputs, heading, readOnly) {
+        const rows = items.map((v) => `<tr><td>${planRefText(v, refs, stepId, inputs, inlineInputs, readOnly)}</td></tr>`).join("");
+        return `<div class="plan-table-wrap"><table class="plan-records"><thead><tr><th>${esc(heading)}</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+      }
+      function planKeyValueTable(items, refs, stepId, inputs, inlineInputs, readOnly) {
+        const rows = items.map((r) => {
+          const obj = r && typeof r === "object" ? r : {};
+          const key = obj.key ?? obj.name ?? "";
+          const value = obj.value ?? "";
+          return `<tr><td>${esc(String(key))}</td><td>${planRefText(value, refs, stepId, inputs, inlineInputs, readOnly)}</td></tr>`;
+        }).join("");
+        return `<div class="plan-table-wrap"><table class="plan-records"><thead><tr><th>Key</th><th>Value</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+      }
+      function planRow(stepId, key, content) {
+        const label = planTargetLabels[key] || humanizeKey(key);
+        return `<div class="plan-kv-row" data-key="${esc(planCodeKey(stepId, key))}"><div class="plan-kv-key">${esc(label)}</div><div class="plan-kv-val">${content}</div></div>`;
+      }
+      function planBar(key, label, open) {
+        return `<button type="button" class="plan-bar" data-action="plan-toggle" data-id="${esc(key)}" aria-expanded="${open}" aria-label="${open ? "Hide" : "Show"} ${esc(label)}"><span class="plan-bar-label">${open ? "Hide" : "Show"}</span><span class="plan-bar-chevron" aria-hidden="true">${open ? "▴" : "▾"}</span></button>`;
+      }
+      function planCollapsibleRow(stepId, key, label, body) {
+        const rowKey = planCodeKey(stepId, key);
+        // A row that carries an inline input starts open, so the field is
+        // visible and the run gate can see it. Once the reader closes it, the
+        // row stays closed across polls.
+        const hasInput = body.includes("plan-inline-input");
+        if (hasInput && !planUI.seen.has(rowKey)) {
+          planUI.seen.add(rowKey);
+          planUI.open.add(rowKey);
+        }
+        const open = planUI.open.has(rowKey);
+        // A plain body is dropped when closed. A body with an input stays in
+        // the DOM and is hidden, so the value survives a collapse and the run
+        // gate can still read it.
+        const content = planBar(rowKey, label, open) + (hasInput
+          ? `<div class="plan-bar-body"${open ? "" : " hidden"}>${body}</div>`
+          : (open ? `<div class="plan-bar-body">${body}</div>` : ""));
+        return planRow(stepId, key, content);
+      }
+      function planTargetRow(stepId, key, value, refs, inputs, inlineInputs, readOnly) {
+        if (value === null || value === undefined || value === "") return "";
+        const label = planTargetLabels[key] || humanizeKey(key);
+        if (Array.isArray(value)) {
+          if (key === "changes") return planCollapsibleRow(stepId, key, label, planChangesTable(value));
+          if (key === "applications") return planRow(stepId, key, planStringListTable(value, refs, stepId, inputs, inlineInputs, "Application", readOnly));
+          if (key === "envs") return planCollapsibleRow(stepId, key, label, planKeyValueTable(value, refs, stepId, inputs, inlineInputs, readOnly));
+          if (value.length && value.every((v) => v && typeof v === "object" && ("address" in v || "type" in v)))
+            return planCollapsibleRow(stepId, key, label, planRecordTable(value));
+          return planCollapsibleRow(stepId, key, label, `<div class="plan-code" data-copy>${copyButton("Copy JSON")}<pre data-copy-source>${esc(JSON.stringify(value, null, 2))}</pre></div>`);
+        }
+        if (typeof value === "object")
+          return planCollapsibleRow(stepId, key, label, `<div class="plan-code" data-copy>${copyButton("Copy JSON")}<pre data-copy-source>${esc(JSON.stringify(value, null, 2))}</pre></div>`);
+        const text = String(value);
+        if (text.includes("\n") || /compose/i.test(key))
+          return planCollapsibleRow(stepId, key, label, `<div class="plan-code" data-copy>${copyButton("Copy compose")}<pre class="plan-yaml" data-copy-source>${yamlHighlight(text)}</pre></div>`);
+        return planRow(stepId, key, planRefText(text, refs, stepId, inputs, inlineInputs, readOnly));
+      }
+      function planStepTargetMarkup(s, refs, inlineInputs, readOnly) {
+        const target = s.target;
+        if (!target || typeof target !== "object" || Array.isArray(target)) return "";
+        const inputs = new Map((s.inputs || []).map((inp) => [inp.name, inp]));
+        const rows = Object.entries(target).map(([k, v]) => planTargetRow(s.id, k, v, refs, inputs, inlineInputs, readOnly)).join("");
+        if (!rows) return "";
+        return `<div class="plan-kv-list">${rows}</div>`;
+      }
+      // The values a step produces, so a reader can connect a later step's
+      // $step: chip to the step that made the value. Declared outputs come
+      // first; the keys of a finished step's result fill in the rest.
+      function planOutputsMarkup(s) {
+        const outs = [];
+        const seen = new Set();
+        for (const o of s.outputs || []) {
+          if (!o || !o.name || seen.has(o.name)) continue;
+          seen.add(o.name);
+          outs.push({name: o.name, secret: !!o.secret, description: o.description || ""});
+        }
+        let result = s.result;
+        if (typeof result === "string") {
+          try { result = JSON.parse(result); } catch { result = null; }
+        }
+        if (result && typeof result === "object" && !Array.isArray(result)) {
+          for (const [name, value] of Object.entries(result)) {
+            if (seen.has(name)) continue;
+            seen.add(name);
+            // Only a scalar is useful as a tooltip; an object or array is not.
+            const desc = value === null || typeof value === "object" ? "" : String(value);
+            outs.push({name, description: desc});
+          }
+        }
+        if (!outs.length) return "";
+        const items = outs.map((o) => {
+          const title = o.description ? ` title="${esc(o.description)}"` : "";
+          return `<span class="plan-output"${title}>${esc(o.name)}${o.secret ? ` <span class="plan-output-secret">secret</span>` : ""}</span>`;
+        }).join("");
+        return `<div class="plan-outputs"><span class="plan-outputs-label">Outputs</span><div class="plan-output-list">${items}</div></div>`;
+      }
+      function planToggle(key) {
+        if (!key) return;
+        if (planUI.open.has(key)) planUI.open.delete(key);
+        else planUI.open.add(key);
+        renderContent();
+      }
+      // Jump to the step that produces a referenced value, and flash its panel
+      // so the eye lands on the right place.
+      function planJump(stepId) {
+        if (!stepId) return;
+        const el = document.querySelector(`.plan-step[data-step="${CSS.escape(stepId)}"]`);
+        if (!el) return;
+        el.scrollIntoView({behavior: "smooth", block: "center"});
+        el.classList.add("plan-step-flash");
+        setTimeout(() => el.classList.remove("plan-step-flash"), 1500);
+      }
+      function planInputControl(stepId, inp) {
+        const key = stepId + "." + inp.name;
+        if (inp.kind === "option")
+          return `<label class="plan-opt"><input type="checkbox" data-plan-opt="${esc(key)}" data-plan-required="${inp.required ? 1 : 0}"> ${esc(inp.label || inp.name)}</label>`;
+        const type = inp.kind === "secret" ? "password" : "text";
+        return `<label class="plan-field"><span>${esc(inp.label || inp.name)}${inp.required ? " *" : ""}</span><input type="${type}" data-plan-val="${esc(key)}" data-plan-name="${esc(inp.name)}" data-plan-required="${inp.required ? 1 : 0}" autocomplete="off" placeholder="${inp.required ? "required" : "optional"}">${inp.help ? `<small>${esc(inp.help)}</small>` : ""}</label>`;
+      }
+      // The server refuses Run all until every required input and option is
+      // supplied. The page mirrors that gate so the button is disabled and the
+      // missing values are named.
+      function planInputState(plan, scope) {
+        const byStep = {}, all = [];
+        for (const s of plan.steps || []) {
+          // A finished step will not run again, so its declared inputs are
+          // already satisfied and must not gate the run.
+          if (s.state === "done") continue;
+          const missing = [];
+          for (const inp of s.inputs || []) {
+            if (!inp.required) continue;
+            const key = s.id + "." + inp.name;
+            const label = inp.label || inp.name;
+            if (inp.kind === "option") {
+              if (!scope?.querySelector(`[data-plan-opt="${CSS.escape(key)}"]`)?.checked) missing.push(label);
+            } else if (!String(scope?.querySelector(`[data-plan-val="${CSS.escape(key)}"]`)?.value || "").trim()) {
+              missing.push(label);
+            }
+          }
+          if (missing.length) { byStep[s.id] = missing; all.push(...missing); }
+        }
+        return {byStep, all};
+      }
+      function syncPlanGate(plan, scope) {
+        if (!scope) return;
+        const {byStep, all} = planInputState(plan, scope);
+        const runAll = scope.querySelector('[data-action="plan-run-all"]');
+        if (runAll) runAll.disabled = all.length > 0;
+        scope.querySelectorAll("[data-step]").forEach(el => {
+          const btn = el.querySelector('[data-action="plan-run-step"]');
+          if (btn) btn.disabled = (byStep[el.dataset.step] || []).length > 0;
+        });
+        const note = scope.querySelector("[data-plan-gate-note]");
+        if (note) note.textContent = all.length ? ("Supply " + [...new Set(all)].join(", ") + " before running.") : "";
+      }
+      function planGateChanged(e) {
+        const scope = e.target?.closest?.("[data-plan]");
+        if (!scope) return;
+        const plan = list("deploymentPlans").find(x => x.id === scope.dataset.plan);
+        if (plan) syncPlanGate(plan, scope);
+      }
+      // Two cells can reference the same $input: name; keep them in step so the
+      // reader sees one value.
+      function planMirrorInput(e) {
+        const el = e.target;
+        const key = el && el.dataset ? el.dataset.planVal : "";
+        if (!key) return;
+        document.querySelectorAll(`[data-plan-val="${CSS.escape(key)}"]`).forEach((other) => {
+          if (other !== el && other.value !== el.value) other.value = el.value;
+        });
+        // The same declared input name can appear on several steps. Fill a
+        // sibling that is still empty, so one entry covers them all, but never
+        // overwrite a value the human set on that step.
+        const name = el.dataset ? el.dataset.planName : "";
+        if (!name || !el.value) return;
+        let filled = false;
+        document.querySelectorAll(`[data-plan-name="${CSS.escape(name)}"]`).forEach((other) => {
+          if (other !== el && other.dataset.planVal !== key && !other.value) {
+            other.value = el.value;
+            filled = true;
+          }
+        });
+        // A programmatic value does not fire an input event, so refresh the run
+        // gate here when a sibling was filled.
+        if (filled) planGateChanged(e);
+      }
+      document.addEventListener("input", planGateChanged);
+      document.addEventListener("input", planMirrorInput);
+      document.addEventListener("change", planGateChanged);
+      // The plan page is the only interactive surface: inputs, per-step Run,
+      // Run all, Reject, and Complete.
+      function deploymentPlanDetailMarkup(r) {
+        const steps = r.steps || [];
+        // A step id resolves to its 1-based number, so a $step: reference can
+        // read as "Step 3 | uuid" and link to the panel that produces it.
+        const refs = new Map(steps.map((s, i) => [s.id, {n: i + 1}]));
+        const stepMarkup = steps.map((s, i) => {
+          // An input shown inline in the target is not repeated as a labelled
+          // field below it. A finished step is read-only, so it carries no
+          // editable field at all.
+          const readOnly = s.state === "done";
+          // A run that has been confirmed but not yet reported by the server
+          // still reads as running, so the low-key indicator appears at once.
+          const busy = s.state === "running" || planStarting.has(s.id);
+          const inlineInputs = new Set();
+          const target = planStepTargetMarkup(s, refs, inlineInputs, readOnly);
+          const inputs = readOnly ? "" : (s.inputs || []).filter(inp => !inlineInputs.has(inp.name)).map(inp => planInputControl(s.id, inp)).join("");
+          const result = s.result ? `<p class="card-note">Result: <code>${esc(typeof s.result === "string" ? s.result : JSON.stringify(s.result))}</code></p>` : "";
+          const run = s.canRun ? button(s.state === "failed" ? "Retry" : "Run", "plan-run-step", s.id, "primary") : "";
+          return `<div class="plan-step" data-step="${esc(s.id)}">
+            <div class="plan-step-head"${busy ? ' aria-busy="true"' : ""}><span class="plan-step-no">${i + 1}</span><span class="plan-step-name"><code>${esc(s.provider)}/${esc(s.action)}</code>${s.title ? ` · ${esc(s.title)}` : ""}</span>${busy ? '<span class="plan-spinner" aria-hidden="true"></span>' : ""}${badge(busy && s.state !== "running" ? "Starting" : planStepLabel(s), planStepTone(s.state))}</div>
+            ${s.reason ? `<p class="card-note">${esc(s.reason)}</p>` : ""}
+            ${s.error ? `<p class="notice error plan-error" role="alert" data-copy><span class="plan-error-text" data-copy-source>${esc(s.error)}</span>${copyButton("Copy error")}</p>` : ""}
+            ${target}
+            ${inputs}
+            ${result}
+            ${run}
+            ${planOutputsMarkup(s)}
+          </div>`;
+        }).join("");
+        const verbs = [];
+        // Run all sits at the top of the page, not only on the first runnable
+        // step, so a human does not scroll to start the plan.
+        if (planOpen(r.status) && steps.length) verbs.push(button("Run all", "plan-run-all", r.id, "primary"));
+        if (r.allDone) verbs.push(button("Mark as complete", "plan-complete", r.id, "primary"));
+        if (r.status !== "complete") verbs.push(button("Reject", "plan-reject", r.id));
+        return `<article class="task-detail plan-detail" data-key="deployment-plan-${esc(r.id)}" data-type="proposal" data-plan="${esc(r.id)}">
+          <header><h2>${esc(planTitle(r))}</h2><div class="detail-tags"><span class="type-chip">deployment plan</span>${badge(planStatusLabels[r.status] || r.status, planTone(r.status))}<span class="card-note">v${esc(String(r.version))}</span></div></header>
+          <div class="card-actions">${verbs.join("")}</div>
+          <p class="card-note" data-plan-gate-note></p>
+          <section><h2>Steps</h2>${stepMarkup || '<p class="card-note">No steps yet.</p>'}</section>
+        </article>`;
+      }
+      function renderDeployments() {
+        const back = '<p class="task-back-row"><a class="task-back" href="#/tasks">← Back to the board</a></p>';
+        if (!deployUI.id) {
+          replaceContent(back + '<p class="column-empty">No plan selected.</p>');
+          return;
+        }
+        const plan = list("deploymentPlans").find(x => x.id === deployUI.id);
+        if (!plan) {
+          replaceContent(back + (loaded.has("deploymentPlans")
+            ? '<p class="column-empty">This plan was not found.</p>'
+            : '<p role="status">Loading the plan…</p>'));
+          return;
+        }
+        replaceContent(back + deploymentPlanDetailMarkup(plan));
+        syncPlanGate(plan, $("#content"));
+      }
+      const planBusy = new Set();
+      // Steps whose run was confirmed but whose new state the server has not
+      // reported yet. It drives the indicator without a perceived dead gap.
+      const planStarting = new Set();
+      // While a run is in flight, poll faster than the 10-second board refresh so
+      // the step's state and phase move on screen. It stops when the plan (or the
+      // watched step) is terminal.
+      const planStepTerminal = (state) => ["done", "failed", "rejected", "unknown"].includes(state);
+      const planTerminal = (status) => ["complete", "failed", "rejected"].includes(status);
+      async function watchPlan(planId, stepId, maxMs) {
+        const deadline = Date.now() + (maxMs || 5 * 60 * 1000);
+        while (Date.now() < deadline) {
+          await changed(["deploymentPlans", "activities"]);
+          const plan = list("deploymentPlans").find((x) => x.id === planId);
+          if (!plan) return;
+          if (stepId) {
+            const step = (plan.steps || []).find((x) => x.id === stepId);
+            if (!step || planStepTerminal(step.state)) return;
+          } else if (planTerminal(plan.status) || plan.allDone) {
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
+      }
+      function planRunBody(scope) {
+        const values = {}, options = {};
+        scope?.querySelectorAll("[data-plan-val]").forEach(el => { if (el.value) values[el.dataset.planVal] = el.value; });
+        scope?.querySelectorAll("[data-plan-opt]").forEach(el => { if (el.checked) options[el.dataset.planOpt] = true; });
+        return { values, options };
+      }
+      async function deploymentPlanAction(name, id, source) {
+        // A per-step Run button carries the step id; every other button carries
+        // the plan id. The plan id always comes from the enclosing article.
+        const scope = source?.closest("[data-plan]") || document.querySelector(`[data-plan="${id}"]`);
+        const planId = scope?.dataset?.plan || id;
+        const stepId = source?.closest("[data-step]")?.dataset?.step || id;
+        const run = () => runDeploymentPlanAction(name, planId, stepId, scope, source);
+        // Run and Reject change a live system, so each asks first.
+        if (name === "plan-run-all")
+          return confirmBackground("Run every step?", "The steps run in order and each one changes a live system. The plan cannot be edited while it runs.", "Run all", run);
+        if (name === "plan-run-step")
+          return confirmBackground("Run this step?", "This runs the step against the provider now.", "Run step", run);
+        if (name === "plan-reject")
+          return confirmAction("Reject this plan?", "This deletes the plan and its steps. It does not undo a step that already ran.", "Reject plan", run);
+        return run();
+      }
+      async function runDeploymentPlanAction(name, planId, stepId, scope, source) {
+        if (planBusy.has(planId)) return;
+        planBusy.add(planId);
+        if (source) source.disabled = true;
+        // Mark the step starting before the request, so the page shows the
+        // indicator immediately instead of waiting for the next poll.
+        const stepRun = name === "plan-run-step";
+        if (stepRun && !planStarting.has(stepId)) {
+          planStarting.add(stepId);
+          renderContent();
+        }
+        try {
+          if (name === "plan-run-all") {
+            const plan = list("deploymentPlans").find(x => x.id === planId);
+            const missing = plan ? planInputState(plan, scope).all : [];
+            if (missing.length) { notify("Supply " + missing.join(", ") + " first."); return; }
+            await api("plans/" + enc(planId) + "/run-all", "POST", planRunBody(scope), 35000);
+            notify("Plan updated.");
+            await watchPlan(planId, "", 10 * 60 * 1000);
+            return;
+          } else if (name === "plan-run-step") {
+            await api("plans/" + enc(planId) + "/step/" + enc(stepId) + "/run", "POST", planRunBody(scope), 600000);
+            notify("Plan updated.");
+            await watchPlan(planId, stepId, 10 * 60 * 1000);
+            return;
+          } else if (name === "plan-complete") {
+            await api("plans/" + enc(planId) + "/complete", "POST", {}, 35000);
+          } else if (name === "plan-reject") {
+            await api("plans/" + enc(planId) + "/reject", "POST", {}, 35000);
+            notify("Plan rejected.");
+            await changed(["deploymentPlans", "activities"]);
+            location.hash = "#/tasks";
+            return;
+          }
+          notify("Plan updated.");
+        } catch (error) {
+          notify(error.message);
+        } finally {
+          planBusy.delete(planId);
+          if (stepRun && planStarting.delete(stepId)) renderContent();
+          await changed(["deploymentPlans", "activities"]);
+        }
+      }
       const deployDecisionBusy = new Set();
       async function deploymentDecision(name, id, source) {
         if (deployDecisionBusy.has(id)) return;
@@ -4571,12 +5464,12 @@
           .sort((a, b) => (b.priority || 0) - (a.priority || 0) ||
             String(a.createdAt || "").localeCompare(String(b.createdAt || "")));
         return [
-          {def: BOARD[0], cards: inboxCards()},
+          {def: BOARD[0], cards: [...inboxCards(), ...list("deploymentPlans").filter(r => planOpen(r.status)).map(deploymentPlanCard)]},
           {def: BOARD[1], cards: queued.map((t) => taskCard(t))},
           {def: BOARD[2], cards: taskUI.active.filter(paused).map((t) => taskCard(t))},
-          {def: BOARD[3], cards: [...byStatus("working"), ...list("repoCreations").filter(r => r.status === "creating").map(repoCreationCard), ...list("coolifyDeployments").filter(r => deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => r.status === "applying").map(dnsChangeCard), ...list("domainRegistrations").filter(r => r.status === "registering").map(domainRegistrationCard)]},
+          {def: BOARD[3], cards: [...byStatus("working"), ...list("repoCreations").filter(r => r.status === "creating").map(repoCreationCard), ...list("deploymentPlans").filter(r => planRunning(r.status)).map(deploymentPlanCard), ...list("coolifyDeployments").filter(r => deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => r.status === "applying").map(dnsChangeCard), ...list("domainRegistrations").filter(r => r.status === "registering").map(domainRegistrationCard)]},
           {def: BOARD[4], cards: byStatus("waiting")},
-          {def: BOARD[5], cards: [...taskUI.finished.map((t) => taskCard(t)), ...list("repoCreations").filter(r => ["created", "rejected"].includes(r.status)).map(repoCreationCard), ...list("coolifyDeployments").filter(r => !deployOpen(r.status) && !deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => ["applied", "rejected"].includes(r.status)).map(dnsChangeCard), ...list("domainRegistrations").filter(r => ["registered", "rejected"].includes(r.status)).map(domainRegistrationCard)]},
+          {def: BOARD[5], cards: [...taskUI.finished.map((t) => taskCard(t)), ...list("repoCreations").filter(r => ["created", "rejected"].includes(r.status)).map(repoCreationCard), ...list("deploymentPlans").filter(r => planDone(r.status)).map(deploymentPlanCard), ...list("coolifyDeployments").filter(r => !deployOpen(r.status) && !deployRunning(r.status)).map(deploymentCard), ...list("dnsChanges").filter(r => ["applied", "rejected"].includes(r.status)).map(dnsChangeCard), ...list("domainRegistrations").filter(r => ["registered", "rejected"].includes(r.status)).map(domainRegistrationCard)]},
         ];
       }
       function boardMarkup() {
@@ -6046,6 +6939,7 @@ function gitStart(id = '') {
     baseURL: connection?.config.baseURL || 'https://github.com',
     hints: {...(connection?.config.hints || {})}, confirmHost: false,
     allowRepoCreationWithoutApproval: !!connection?.config.allowRepoCreationWithoutApproval,
+    allowActionsSecrets: !!connection?.config.allowActionsSecrets,
     error: '', busy: false,
   };
   gitRedraw();
@@ -6106,7 +7000,7 @@ function gitWizard() {
   if (d.step === 0) body = `<p>The real token stays in the gateway. Workers receive a placeholder.</p>${gitInput('name', 'Connection name')}${gitInput('token', d.id ? 'Replacement token (leave blank to keep)' : 'Token', 'password')}${gitInput('envKey', 'Worker environment key', 'text', 'Use GH_TOKEN for your default GitHub credential, or a unique key for explicit selection. Use TEA_TOKEN for your default Gitea credential.')}${gitInput('workers', 'Workers', 'text', 'Comma-separated project slugs. Empty means all workers.')}`;
   if (d.step === 1) body = `<p>Select the server and credential type. Token formats are hints, not proof of identity or permissions.</p><label class="field full">Provider<select data-git-field="provider">${[['github','GitHub'],['gitea','Gitea']].map(([v,t])=>`<option value="${v}" ${d.provider === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label><label class="field full">Credential type<select data-git-field="tokenType"><option value="user" ${d.tokenType === 'user' ? 'selected' : ''}>User token (PAT or supplied OAuth token)</option>${d.provider === 'github' ? `<option value="installation" ${d.tokenType === 'installation' ? 'selected' : ''}>GitHub installation token</option>` : ''}</select></label><p>No sign-in, bot provisioning, invitations, or forks are performed by Piso.</p>`;
   if (d.step === 2) body = `${gitInput('baseURL', 'Instance URL', 'url', 'HTTPS is required. Gitea may include a deployment path; GitHub Enterprise uses the instance origin.')}<p>No token has been sent to this host. Saving binds substitution to the confirmed destinations.</p><label class="field full"><span><input type="checkbox" data-git-field="confirmHost" ${d.confirmHost ? 'checked' : ''}> I allow this credential to be sent to <strong id="git-destinations">${esc(gitDestinations(d))}</strong>.</span></label>`;
-  if (d.step === 3) body = `<p class="notice">Operator-provided guidance; not verified or enforced by Piso. The Git server authorizes every operation. Unknown means no guidance was provided.</p><label class="field full"><span><input type="checkbox" data-git-field="allowRepoCreationWithoutApproval" ${d.allowRepoCreationWithoutApproval ? 'checked' : ''}> Allow repository creation without approval</span><small>When enabled, gateway creation runs immediately with no proposal card. The token and account must have repository-creation permissions on the Git server. When disabled, a human must approve each proposal.</small></label><div class="git-hints">${gitCapabilities.map(([key,label])=>`<label>${esc(label)}<select data-git-hint="${key}">${[['unknown','Unknown'],['allowed','Allowed'],['denied','Not allowed']].map(([v,t])=>`<option value="${v}" ${(d.hints[key] || 'unknown') === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>`).join('')}</div>`;
+  if (d.step === 3) body = `<p class="notice">Operator-provided guidance; not verified or enforced by Piso. The Git server authorizes every operation. Unknown means no guidance was provided.</p><label class="field full"><span><input type="checkbox" data-git-field="allowRepoCreationWithoutApproval" ${d.allowRepoCreationWithoutApproval ? 'checked' : ''}> Allow repository creation without approval</span><small>When enabled, gateway creation runs immediately with no proposal card. The token and account must have repository-creation permissions on the Git server. When disabled, a human must approve each proposal.</small></label><label class="field full"><span><input type="checkbox" data-git-field="allowActionsSecrets" ${d.allowActionsSecrets ? 'checked' : ''}> Allow writing repository Actions secrets</span><small>When enabled, an approved deployment-plan step may write Actions secrets to a repository this token can reach. When disabled, every Actions-secret step is refused. The value is supplied at run time and never stored.</small></label><div class="git-hints">${gitCapabilities.map(([key,label])=>`<label>${esc(label)}<select data-git-hint="${key}">${[['unknown','Unknown'],['allowed','Allowed'],['denied','Not allowed']].map(([v,t])=>`<option value="${v}" ${(d.hints[key] || 'unknown') === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>`).join('')}</div>`;
   return `<div class="git-flow" id="git-wizard"><nav class="git-spine" aria-label="Git token setup steps"><ol>${spine}</ol></nav><section class="git-card" data-state="${d.error ? 'blocked' : 'active'}" aria-labelledby="git-step-title" aria-busy="${d.busy}"><p class="git-panel-count">Step ${d.step + 1} of 4</p><h3 id="git-step-title" tabindex="-1">${esc(gitStepTitles[d.step])}</h3><fieldset ${d.busy ? 'disabled' : ''}>${body}</fieldset>${d.error ? `<p class="notice error" role="alert">${esc(d.error)}</p>` : ''}<div class="actions">${button('Cancel','git-cancel')}${d.step ? button('Back','git-goto',String(d.step - 1)) : ''}${d.step < 3 ? button('Next','git-goto',String(d.step + 1),'primary') : button(d.busy ? 'Saving…' : 'Save connection','git-save','','primary')}</div></section></div>`;
 }
 async function gitSave() {
@@ -6120,7 +7014,7 @@ async function gitSave() {
     await api('git' + (d.id ? '/' + enc(d.id) : ''), d.id ? 'PUT' : 'POST', {
       name: d.name.trim(), token: d.token, envKey: d.envKey.trim(),
       workers: d.workers.split(',').map(x=>x.trim()).filter(Boolean), confirmHost: d.confirmHost,
-      config: {provider:d.provider,tokenType:d.tokenType,baseURL:d.baseURL.trim(),hints:d.hints,allowRepoCreationWithoutApproval:d.allowRepoCreationWithoutApproval},
+      config: {provider:d.provider,tokenType:d.tokenType,baseURL:d.baseURL.trim(),hints:d.hints,allowRepoCreationWithoutApproval:d.allowRepoCreationWithoutApproval,allowActionsSecrets:d.allowActionsSecrets},
     });
     if (d.id) gitProbes.delete(d.id);
     gitDraft = null;
@@ -6202,10 +7096,30 @@ function gitShowCapabilities(id) {
           clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {},
         });
       }
+      // nostrSigner waits briefly for a NIP-07 provider and checks for the
+      // method it needs. Another extension can define window.nostr without
+      // signEvent; that used to surface as "nostr.signEvent is not a function".
+      async function nostrSigner() {
+        for (let i = 0; i < 20; i++) {
+          let s = window.nostr;
+          // Some bridges publish a promise that resolves to the real provider.
+          if (s && typeof s.then === 'function') {
+            try { s = await s; } catch (e) { s = null; }
+          }
+          if (s && typeof s.signEvent === 'function') return s;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        const s = window.nostr;
+        if (!s) throw new Error('This browser has no nostr signer (install a NIP-07 extension such as Alby or nos2x).');
+        const names = (o) => { try { return Object.getOwnPropertyNames(o).join(', ') || '(none)'; } catch (e) { return '(unreadable)'; } };
+        let proto = '(none)';
+        try { proto = names(Object.getPrototypeOf(s) || {}); } catch (e) {}
+        throw new Error('window.nostr has no signEvent method. type=' + typeof s + ' thenable=' + (typeof s.then === 'function') + ' own=[' + names(s) + '] proto=[' + proto + '].');
+      }
       async function stepUpNostr() {
-        if (!window.nostr) throw new Error('This browser has no nostr signer (install a NIP-07 extension).');
+        const nostr = await nostrSigner();
         const ch = await api('auth/stepup/nostr/begin', 'POST', {});
-        const signed = await window.nostr.signEvent({
+        const signed = await nostr.signEvent({
           kind: ch.kind, created_at: Math.floor(Date.now() / 1000), content: '',
           tags: [['challenge', ch.challenge], ['domain', ch.domain]],
         });
@@ -6217,13 +7131,15 @@ function gitShowCapabilities(id) {
         const sec = data.security || {};
         const kinds = new Set((sec.credentials || []).map((c) => c.kind));
         const sessionKind = sec.session && sec.session.kind;
-        const order = sessionKind === 'nostr' ? ['nostr', 'passkey'] : ['passkey', 'nostr'];
+        // Local login is nostr-only: a passkey is bound to one origin and
+        // unreliable on piso.local or an IP.
+        const order = (sec.local || sessionKind === 'nostr') ? ['nostr', 'passkey'] : ['passkey', 'nostr'];
         for (const kind of order) {
           if (!kinds.has(kind)) continue;
           if (kind === 'passkey') return stepUpPasskey();
-          if (window.nostr) return stepUpNostr();
+          if (window.nostr && typeof window.nostr.signEvent === 'function') return stepUpNostr();
         }
-        if (kinds.has('nostr')) throw new Error('This browser has no nostr signer (install a NIP-07 extension).');
+        if (kinds.has('nostr')) throw new Error('This browser has no nostr signer (install a NIP-07 extension such as Alby or nos2x).');
         throw new Error('No credential is registered to verify with.');
       }
       async function addPasskey() {
@@ -6255,11 +7171,11 @@ function gitShowCapabilities(id) {
         notify('Passkey added.');
       }
       async function addNostrKey() {
-        if (!window.nostr) throw new Error('This browser has no nostr signer (install a NIP-07 extension).');
+        const nostr = await nostrSigner();
         await ensureStepUp();
         notify('Waiting for your signer…');
         const ch = await publicAuthJSON('/auth/nostr/challenge?purpose=enroll');
-        const signed = await window.nostr.signEvent({
+        const signed = await nostr.signEvent({
           kind: ch.kind, created_at: Math.floor(Date.now() / 1000), content: '',
           tags: [['challenge', ch.challenge], ['domain', ch.domain]],
         });
@@ -6311,7 +7227,9 @@ function gitShowCapabilities(id) {
             <div class="git-record-tools"><div class="actions">${button('Remove', 'credential-remove', c.id, 'quiet danger')}</div></div>
           </section>`;
         }).join('');
-        const actions = `<div class="actions security-actions">${button('Add a passkey', 'passkey-add', '', 'primary')}${button('Add a nostr key', 'nostr-add')}${button('Sign out everywhere', 'logout-all', '', 'quiet danger')}</div>`;
+        const actions = sec.local
+          ? `<div class="actions security-actions">${button('Add a nostr key', 'nostr-add', '', 'primary')}${button('Sign out everywhere', 'logout-all', '', 'quiet danger')}</div>`
+          : `<div class="actions security-actions">${button('Add a passkey', 'passkey-add', '', 'primary')}${button('Add a nostr key', 'nostr-add')}${button('Sign out everywhere', 'logout-all', '', 'quiet danger')}</div>`;
         const note = sec.required
           ? '<p class="muted">Adding or removing a credential asks you to sign in again with one you already have. A stolen session cannot add its own.</p>'
           : '<p class="notice" role="status">This gateway does not require a dashboard login, so there is no session to manage credentials with. Passkeys need a public HTTPS hostname — run <code>piso gateway auth enroll --host …</code> on the gateway host.</p>';
@@ -6385,6 +7303,10 @@ function gitBindInputs() {
       ];
       let coolifyDraft = null;
       const coolifyProbes = new Map();
+      // Topology working state: the live server list plus the roles being
+      // edited, and the team-variable form. Neither is persisted here; roles
+      // save to the connection bundle, the IP value to Coolify.
+      const coolifyTopology = new Map();
       const coolifyStepTitles = ['Token', 'Instance', 'Capability hints'];
       function coolifyStart(id = '') {
         const connection = list('coolify').find(x => x.id === id);
@@ -6550,6 +7472,109 @@ function gitBindInputs() {
         }).join('');
         mountDialog('Capability hints', `<p class="git-capabilities-context">${esc(c.name)}<br><code>${esc(c.config?.baseURL || '')}</code></p><p>Operator-provided guidance; not verified or enforced by Piso. Coolify authorizes every operation. Unknown means no guidance was provided.</p><dl class="git-capabilities-list">${hints}</dl><div class="actions dialog-actions">${button('Done', 'close')}</div>`);
       }
+      // The server list is the write half of the tab. Roles (each with the
+      // operator's explanation) and the internal-IP variable name are Piso
+      // metadata that sync with the connection bundle; the variable's value is
+      // written at Coolify and never stored in Piso.
+      function coolifyEnsureServers(id) {
+        if (coolifyTopology.has(id)) return;
+        coolifyTopology.set(id, {loading: true, servers: [], error: ''});
+        coolifyFetchServers(id);
+      }
+      async function coolifyFetchServers(id) {
+        try {
+          const out = await api('coolify/' + enc(id) + '/servers');
+          coolifyTopology.set(id, {servers: (out.servers || []).map(s => ({uuid: s.uuid, name: s.name, roles: s.roles || []})), error: ''});
+        } catch (error) {
+          coolifyTopology.set(id, {servers: [], error: error.message});
+        }
+        renderContent();
+      }
+      function coolifyLoadServers(id) {
+        coolifyTopology.delete(id);
+        coolifyEnsureServers(id);
+      }
+      function coolifyServersPanel(c) {
+        const t = coolifyTopology.get(c.id);
+        if (!t || t.loading) return '<p class="topo-status" role="status">Loading servers…</p>';
+        if (t.error) return `<p class="git-probe-error" role="alert">${esc(t.error)}</p><div class="actions">${button('Retry', 'coolify-load-servers', c.id, 'quiet')}</div>`;
+        if (!t.servers.length) return '<p class="muted">No servers were returned for this connection.</p>';
+        return `<div class="server-list">${t.servers.map(s => coolifyServerBlock(c, s)).join('')}</div>`;
+      }
+      function coolifyServerBlock(c, s) {
+        const roles = (s.roles || []).map(r => `<div class="role-line">
+            <span class="role-name">${esc(r.name)}</span>
+            <span class="role-desc">${esc(r.description || '')}</span>
+            <button type="button" class="quiet role-remove" data-action="coolify-remove-role" data-id="${esc(c.id)}" data-server="${esc(s.uuid)}" data-role="${esc(r.name)}" aria-label="Remove role ${esc(r.name)}">Remove</button>
+          </div>`).join('');
+        return `<div class="server-block" data-server="${esc(s.uuid)}">
+          <h5 class="server-name">${esc(s.name || s.uuid)}</h5>
+          <div class="role-head">
+            <h6 class="role-title">Roles</h6>
+            <p class="role-subtitle">What this server is for. A worker plans the deployment around these.</p>
+          </div>
+          <div class="role-list">${roles || '<p class="muted">No roles yet.</p>'}</div>
+          <div class="topo-row role-add">
+            <label class="topo-field">Role<input data-coolify-topo data-id="${esc(c.id)}" data-server="${esc(s.uuid)}" data-field="draftName" value="${esc(s.draftName || '')}" placeholder="database" autocomplete="off"></label>
+            <label class="topo-field">Description<input data-coolify-topo data-id="${esc(c.id)}" data-server="${esc(s.uuid)}" data-field="draftDescription" value="${esc(s.draftDescription || '')}" placeholder="Primary Postgres; holds application data" autocomplete="off"></label>
+            <button type="button" data-action="coolify-add-role" data-id="${esc(c.id)}" data-server="${esc(s.uuid)}">Add</button>
+          </div>
+          ${s.roleError ? `<p class="git-probe-error" role="alert">${esc(s.roleError)}</p>` : ''}
+        </div>`;
+      }
+      async function coolifySaveTopology(id) {
+        const t = coolifyTopology.get(id);
+        if (!t) return;
+        await api('coolify/' + enc(id) + '/servers', 'PUT', {servers: (t.servers || []).map(s => ({uuid: s.uuid, roles: (s.roles || []).map(r => ({name: r.name, description: r.description || ''}))}))});
+        await changed(['coolify']);
+      }
+      // The action reads the row's live inputs, not just the mirrored state: a
+      // value typed since the last render is the one the operator means. The
+      // fields are cleared through both the DOM and the state so a repaint
+      // cannot restore what was just submitted.
+      function coolifyRowValue(source, field, fallback) {
+        const el = source?.closest('.server-block')?.querySelector(`[data-field="${field}"]`);
+        return el ? el.value : (fallback || '');
+      }
+      async function coolifyAddRole(id, serverUuid, source) {
+        const t = coolifyTopology.get(id);
+        const s = t?.servers.find(x => x.uuid === serverUuid);
+        if (!s) return;
+        const name = coolifyRowValue(source, 'draftName', s.draftName).trim();
+        const description = coolifyRowValue(source, 'draftDescription', s.draftDescription).trim();
+        s.roleError = '';
+        if (!name) { s.roleError = 'Enter a role name.'; renderContent(); return; }
+        if ((s.roles || []).some(r => r.name === name)) { s.roleError = `"${name}" is already on this server.`; renderContent(); return; }
+        s.roles = s.roles || [];
+        s.roles.push({name, description});
+        // Clear before the repaint so the add row is ready for the next role.
+        source?.closest('.server-block')?.querySelectorAll('[data-field="draftName"], [data-field="draftDescription"]').forEach(el => { el.value = ''; });
+        s.draftName = ''; s.draftDescription = '';
+        try { await coolifySaveTopology(id); } catch (error) { s.roleError = error.message; }
+        renderContent();
+      }
+      async function coolifyRemoveRole(id, serverUuid, roleName) {
+        const t = coolifyTopology.get(id);
+        const s = t?.servers.find(x => x.uuid === serverUuid);
+        if (!s) return;
+        s.roles = (s.roles || []).filter(r => r.name !== roleName);
+        s.roleError = '';
+        try { await coolifySaveTopology(id); } catch (error) { s.roleError = error.message; }
+        renderContent();
+      }
+      function coolifyBindTopology() {
+        const box = $('#content');
+        if (!box || box.dataset.coolifyBound) return;
+        box.dataset.coolifyBound = '1';
+        box.addEventListener('input', e => {
+          const el = e.target.closest('[data-coolify-topo]');
+          if (!el) return;
+          const t = coolifyTopology.get(el.dataset.id);
+          const s = t?.servers.find(x => x.uuid === el.dataset.server);
+          if (!s) return;
+          s[el.dataset.field] = el.value;
+        });
+      }
       function renderCoolify(intro) {
         // Refreshes must not discard an unsaved token or hint.
         if (coolifyDraft && $('#coolify-wizard')) return;
@@ -6573,10 +7598,14 @@ function gitBindInputs() {
           ${p.error ? `<p class="git-probe-error" role="alert">${esc(p.error)}</p><p class="muted">Check the token and instance URL, then test again.</p>` : ''}
           ${p.ok ? `<p>${p.applications === 1 ? '1 application' : `${p.applications} applications`} listed. The token can read the instance; deploying is not verified.</p>` : ''}
         </div>` : ''}
+        <div class="git-section-head"><h4 class="git-section-title">Servers</h4>${button('Reload', 'coolify-load-servers', c.id, 'quiet')}</div>
+        ${coolifyServersPanel(c)}
       </section>`;
         }).join('');
+        rows.forEach(c => coolifyEnsureServers(c.id));
         replaceContent(intro + (coolifyDraft ? coolifyWizard() : connections || empty('Add a Coolify connection', 'Supply an instance URL and API token. The token stays in the gateway and never reaches a worker.')));
         if (coolifyDraft) coolifyBindInputs();
+        coolifyBindTopology();
       }
       function coolifyRedraw() {
         $('#coolify-wizard')?.remove(); renderContent();
@@ -6898,6 +7927,7 @@ function gitBindInputs() {
       const namecheapOperations = [
         ['read', 'Read domains and DNS records', true],
         ['dnsWrite', 'Propose replacing a domain\u2019s DNS records', false],
+        ['nsWrite', 'Change a domain\u2019s nameservers', false],
         ['register', 'Buy a new domain', false],
       ];
       // These are operator notes, not enforcement: the checkboxes above are the
@@ -6916,7 +7946,7 @@ function gitBindInputs() {
           apiKey: '', apiUser: config.apiUser || '', clientIP: config.clientIP || '',
           sandbox: !!config.sandbox, userName: config.userName || '',
           workers: (connection?.workers || []).join(', '),
-          allow: {read: true, dnsWrite: allow.includes('dnsWrite'), register: allow.includes('register')},
+          allow: {read: true, dnsWrite: allow.includes('dnsWrite'), nsWrite: allow.includes('nsWrite'), register: allow.includes('register')},
           registrant: {name: r.name || '', organization: r.organization || '', address1: r.address1 || '', address2: r.address2 || '', city: r.city || '', state: r.state || '', postalCode: r.postalCode || '', country: r.country || '', phone: r.phone || '', email: r.email || ''},
           maxPriceUsd: config.maxPriceUsd ?? '',
           hints: {...(config.hints || {})}, confirmHost: false,
@@ -7176,6 +8206,213 @@ function gitBindInputs() {
           e.preventDefault(); namecheapGo(namecheapDraft.step + (e.key === 'ArrowRight' ? 1 : -1));
         });
       }
+      // ---- Cloudflare connections ------------------------------------------
+      // A Cloudflare connection is a gateway-only API token plus a non-secret
+      // config. The cloudflare/r2_credentials plan step mints a bucket-scoped R2
+      // token and injects its S3 keys into Coolify without ever rendering them.
+      const cloudflareOperations = [
+        ['read', 'Read zones, buckets and the account'],
+        ['zoneCreate', 'Add a zone'],
+        ['dnsWrite', 'Write DNS records'],
+        ['r2BucketCreate', 'Create an R2 bucket'],
+        ['tokenCreate', 'Mint R2 S3 credentials (the token also needs "Account API Tokens Write")'],
+      ];
+      const cloudflareHints = cloudflareOperations.map(([key, label]) => [key, label]);
+      let cloudflareDraft = null;
+      const cloudflareProbes = new Map();
+      const cloudflareStepTitles = ['Credential', 'Destination', 'Capability hints'];
+      function cloudflareStart(id = '') {
+        const connection = list('cloudflare').find(x => x.id === id);
+        const config = connection?.config || {};
+        const allow = config.allow || [];
+        cloudflareDraft = {
+          id, step: 0, name: connection?.name || '',
+          apiToken: '', accountId: config.accountId || '',
+          workers: (connection?.workers || []).join(', '),
+          allow: {read: true, zoneCreate: allow.includes('zoneCreate'), dnsWrite: allow.includes('dnsWrite'), r2BucketCreate: allow.includes('r2BucketCreate')},
+          hints: {...(config.hints || {})}, confirmHost: false,
+          error: '', busy: false, check: null,
+        };
+        cloudflareRedraw();
+        $('#cloudflare-step-title')?.focus();
+      }
+      function cloudflareCapture() {
+        if (!cloudflareDraft) return;
+        document.querySelectorAll('#cloudflare-wizard [data-cloudflare-field]').forEach(el => {
+          cloudflareDraft[el.dataset.cloudflareField] = el.type === 'checkbox' ? el.checked : el.value;
+        });
+        document.querySelectorAll('#cloudflare-wizard [data-cloudflare-allow]').forEach(el => {
+          cloudflareDraft.allow[el.dataset.cloudflareAllow] = el.checked;
+        });
+        document.querySelectorAll('#cloudflare-wizard [data-cloudflare-hint]').forEach(el => {
+          cloudflareDraft.hints[el.dataset.cloudflareHint] = el.value;
+        });
+      }
+      function cloudflareAllowList(d) {
+        return cloudflareOperations.filter(([key]) => d.allow[key]).map(([key]) => key);
+      }
+      function cloudflareValidateStep(step) {
+        const d = cloudflareDraft;
+        if (step === 0) {
+          if (!d.name.trim()) return 'Enter a connection name.';
+          if (!/^[0-9a-fA-F]{32}$/.test(d.accountId.trim())) return 'Enter the 32-character hexadecimal account id Cloudflare shows for the account.';
+          if (/[\r\n]/.test(d.apiToken)) return 'The API token must be a single line.';
+          if (!d.id && !d.apiToken.trim()) return 'Enter an API token.';
+        }
+        if (step === 1 && !d.confirmHost) return 'Confirm the credential destination before saving.';
+        return '';
+      }
+      function cloudflareCheckPanel(d) {
+        const c = d.check;
+        if (!c) return '';
+        const ok = !c.loading && !c.error && c.state === 'ok';
+        return `<div class="git-probe-result" aria-live="polite" aria-busy="${!!c.loading}">
+          ${c.loading ? '<p role="status">Checking the token…</p>' : ''}
+          ${c.error ? `<p class="git-probe-error" role="alert">${esc(c.error)}</p>` : ''}
+          ${ok ? `<p>Cloudflare answered at <code>${esc(c.host || 'api.cloudflare.com')}</code> and the token is live. What the token can do is not otherwise verified.</p>` : ''}
+        </div>`;
+      }
+      async function cloudflareCheckCredentials() {
+        cloudflareCapture();
+        if (!cloudflareDraft || cloudflareDraft.busy) return;
+        const d = cloudflareDraft;
+        if (!d.apiToken.trim()) { d.error = 'Enter an API token.'; d.check = null; cloudflareRedraw(); return; }
+        const configError = cloudflareValidateStep(0);
+        if (configError) { d.error = configError; d.check = null; cloudflareRedraw(); return; }
+        d.error = '';
+        d.check = {loading: true};
+        cloudflareRedraw();
+        try {
+          const status = await api('cloudflare/probe', 'POST', {apiToken: d.apiToken, accountId: d.accountId.trim(), confirmHost: d.confirmHost}, 35000);
+          d.check = {...status, loading: false};
+        } catch (error) {
+          d.check = {error: error.message};
+        }
+        cloudflareRedraw();
+      }
+      function cloudflareWizard() {
+        const d = cloudflareDraft;
+        const spine = cloudflareStepTitles.map((title, i) => `<li class="git-step" data-state="${i < d.step ? 'passed' : i === d.step ? 'active' : 'todo'}"${i === d.step ? ' aria-current="step"' : ''}><button type="button" class="git-step-link" data-action="cloudflare-goto" data-id="${i}" ${d.busy ? 'disabled' : ''}><span class="git-step-mark" aria-hidden="true">${i < d.step ? '✓' : i + 1}</span><span>${esc(title)}</span></button></li>`).join('');
+        let body = '';
+        if (d.step === 0) {
+          body = `<p>The real token stays in the gateway. Workers read through Piso tools and never receive it; a zone, DNS write or R2 bucket is proposed and a human approves it.</p>
+            <label class="field full">Connection name<input data-cloudflare-field="name" value="${esc(d.name)}" autocomplete="off"></label>
+            <label class="field full">${d.id ? 'Replacement API token (leave blank to keep)' : 'API token'}<input data-cloudflare-field="apiToken" type="password" value="${esc(d.apiToken)}" autocomplete="new-password"></label>
+            <label class="field full">Account id<input data-cloudflare-field="accountId" value="${esc(d.accountId)}" placeholder="32 hexadecimal characters" autocomplete="off"><small>Every API path is built from this account, so no tool can name a different one.</small></label>
+            <label class="field full">Permitted operations<span class="git-hints">${cloudflareOperations.map(([key, label]) => `<label><input type="checkbox" data-cloudflare-allow="${esc(key)}" ${d.allow[key] ? 'checked' : ''} ${key === 'read' ? 'disabled checked' : ''}> ${esc(label)}</label>`).join('')}</span><small>A mutation the connection does not grant cannot even be proposed.</small></label>
+            <label class="field full">Worker scope<input data-cloudflare-field="workers" value="${esc(d.workers)}" autocomplete="off"><small>Comma-separated worker slugs. Leave empty for every worker. The token is gateway-only.</small></label>`;
+        }
+        if (d.step === 1) {
+          body = `<p>The token is only sent once you confirm the destination below. Checking it verifies the token, which contacts Cloudflare but changes nothing.</p>
+            <label class="field full"><span><input type="checkbox" data-cloudflare-field="confirmHost" ${d.confirmHost ? 'checked' : ''}> I allow this credential to be sent to <strong id="cloudflare-destination">api.cloudflare.com</strong>.</span></label>
+            <div class="actions">${button(d.check?.loading ? 'Checking…' : 'Check token', 'cloudflare-check', '', '', '', !!d.check?.loading)}</div>
+            ${cloudflareCheckPanel(d)}`;
+        }
+        if (d.step === 2) {
+          body = `<p class="notice">Operator-provided guidance; not verified or enforced by Piso. Cloudflare authorizes every operation. Unknown means no guidance was provided.</p>
+            <div class="git-hints">${cloudflareHints.map(([key, label]) => `<label>${esc(label)}<select data-cloudflare-hint="${esc(key)}">${[['unknown', 'Unknown'], ['allowed', 'Allowed'], ['denied', 'Not allowed']].map(([value, text]) => `<option value="${value}" ${(d.hints[key] || 'unknown') === value ? 'selected' : ''}>${text}</option>`).join('')}</select></label>`).join('')}</div>`;
+        }
+        return `<div class="git-flow" id="cloudflare-wizard"><nav class="git-spine" aria-label="Cloudflare connection setup steps"><ol>${spine}</ol></nav><section class="git-card" data-state="${d.error ? 'blocked' : 'active'}" aria-labelledby="cloudflare-step-title" aria-busy="${d.busy}"><p class="git-panel-count">Step ${d.step + 1} of ${cloudflareStepTitles.length}</p><h3 id="cloudflare-step-title" tabindex="-1">${esc(cloudflareStepTitles[d.step])}</h3><fieldset ${d.busy ? 'disabled' : ''}>${body}</fieldset>${d.error ? `<p class="notice error" role="alert">${esc(d.error)}</p>` : ''}<div class="actions">${button('Cancel', 'cloudflare-cancel')}${d.step ? button('Back', 'cloudflare-goto', String(d.step - 1)) : ''}${d.step < cloudflareStepTitles.length - 1 ? button('Next', 'cloudflare-goto', String(d.step + 1), 'primary') : button(d.busy ? 'Saving…' : 'Save connection', 'cloudflare-save', '', 'primary')}</div></section></div>`;
+      }
+      function cloudflareGo(step) {
+        cloudflareCapture();
+        if (!cloudflareDraft || cloudflareDraft.busy) return;
+        const target = Math.max(0, Math.min(cloudflareStepTitles.length - 1, Number(step)));
+        if (target > cloudflareDraft.step) {
+          cloudflareDraft.error = cloudflareValidateStep(cloudflareDraft.step);
+          if (cloudflareDraft.error) { cloudflareRedraw(); return; }
+        }
+        cloudflareDraft.step = target; cloudflareDraft.error = '';
+        cloudflareRedraw(); $('#cloudflare-step-title')?.focus();
+      }
+      async function cloudflareSave() {
+        cloudflareCapture();
+        if (!cloudflareDraft || cloudflareDraft.busy) return;
+        const d = cloudflareDraft;
+        d.error = [0, 1].map(cloudflareValidateStep).find(Boolean) || '';
+        if (d.error) { cloudflareRedraw(); return; }
+        d.busy = true; cloudflareRedraw();
+        try {
+          const config = {accountId: d.accountId.trim(), allow: cloudflareAllowList(d), hints: d.hints};
+          await api('cloudflare' + (d.id ? '/' + enc(d.id) : ''), d.id ? 'PUT' : 'POST', {
+            name: d.name.trim(), apiToken: d.apiToken,
+            workers: d.workers.split(',').map(x => x.trim()).filter(Boolean), confirmHost: d.confirmHost,
+            config,
+          });
+          if (d.id) cloudflareProbes.delete(d.id);
+          cloudflareDraft = null;
+          $('#cloudflare-wizard')?.remove();
+          await changed(['cloudflare', 'secrets', 'rules']);
+          notify('Cloudflare connection saved. No permissions were verified.');
+        } catch (error) { d.busy = false; d.error = error.message; cloudflareRedraw(); }
+      }
+      async function cloudflareProbe(id) {
+        cloudflareProbes.set(id, {loading: true}); renderContent();
+        try { cloudflareProbes.set(id, await api('cloudflare/' + enc(id) + '/verify', 'POST', {}, 35000)); }
+        catch (error) { cloudflareProbes.set(id, {error: error.message}); }
+        renderContent();
+      }
+      function cloudflareRemove(id) {
+        confirmAction('Remove Cloudflare connection?', 'This removes the saved token from Piso. It does not change anything at Cloudflare.', 'Remove', async () => {
+          await api('cloudflare/' + enc(id), 'DELETE');
+          cloudflareProbes.delete(id);
+          await changed(['cloudflare', 'secrets', 'rules']);
+        });
+      }
+      function cloudflareShowCapabilities(id) {
+        const c = list('cloudflare').find(x => x.id === id);
+        if (!c) return;
+        const hints = cloudflareHints.map(([key, label]) => {
+          const value = c.config?.hints?.[key];
+          return `<div><dt>${esc(label)}</dt><dd>${esc(value === 'allowed' ? 'Allowed' : value === 'denied' ? 'Not allowed' : 'Unknown')}</dd></div>`;
+        }).join('');
+        mountDialog('Capability hints', `<p class="git-capabilities-context">${esc(c.name)}<br><code>${esc(c.config?.accountId || '')} @ api.cloudflare.com</code></p><p>Operator-provided guidance; not verified or enforced by Piso. Cloudflare authorizes every operation.</p><dl class="git-capabilities-list">${hints}</dl><div class="actions dialog-actions">${button('Done', 'close')}</div>`);
+      }
+      function renderCloudflare(intro) {
+        if (cloudflareDraft && $('#cloudflare-wizard')) return;
+        const rows = list('cloudflare').filter(matches);
+        count(rows.length);
+        const connections = rows.map(c => {
+          const p = cloudflareProbes.get(c.id);
+          return `<section class="record git-record" aria-label="${esc(c.name)}">
+        <header class="git-record-head"><h3>${esc(c.name)}</h3>${badge('Gateway only')}</header>
+        <dl class="git-record-meta">
+          <div><dt>Account</dt><dd><code>${esc(c.config?.accountId || '')}</code></dd></div>
+          <div><dt>Operations</dt><dd>${(c.config?.allow || []).length ? (c.config.allow || []).map(a => `<span>${esc(a)}</span>`).join('') : 'Read only'}</dd></div>
+          <div><dt>Worker scope</dt><dd class="git-record-workers">${c.workers?.length ? c.workers.map(w => `<span>${esc(w)}</span>`).join('') : 'All workers'}</dd></div>
+        </dl>
+        <div class="git-record-tools"><div class="actions">
+          ${button('Edit', 'cloudflare-edit', c.id)}
+          ${button(p?.loading ? 'Testing…' : 'Test connection', 'cloudflare-probe', c.id, '', '', p?.loading)}
+          <button type="button" class="quiet" data-action="cloudflare-capabilities" data-id="${esc(c.id)}" aria-haspopup="dialog">View capability hints</button>
+        </div>${button('Remove', 'cloudflare-remove', c.id, 'quiet danger git-remove')}</div>
+        ${p ? `<div class="git-probe-result" aria-live="polite" aria-busy="${!!p.loading}">
+          ${p.loading ? '<p role="status">Testing the connection…</p>' : ''}
+          ${p.error ? `<p class="git-probe-error" role="alert">${esc(p.error)}</p>` : ''}
+          ${p.state === 'ok' ? '<p>The token is live. What the token can do is not otherwise verified.</p>' : ''}
+        </div>` : ''}
+      </section>`;
+        }).join('');
+        replaceContent(intro + (cloudflareDraft ? cloudflareWizard() : connections || empty('Add a Cloudflare connection', 'Supply an API token and the account id. The cloudflare/r2_credentials plan step mints a bucket-scoped token and injects its S3 keys into Coolify without rendering them.')));
+        if (cloudflareDraft) cloudflareBindInputs();
+      }
+      function cloudflareRedraw() {
+        $('#cloudflare-wizard')?.remove(); renderContent();
+      }
+      function cloudflareBindInputs() {
+        const wizard = $('#cloudflare-wizard');
+        wizard?.addEventListener('input', e => {
+          cloudflareCapture();
+          if (e.target.dataset.cloudflareField === 'confirmHost') {
+            cloudflareDraft.check = null;
+            wizard.querySelector('.git-probe-result')?.remove();
+          }
+        });
+        wizard?.addEventListener('keydown', e => {
+          if (!e.target.closest('.git-spine') || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+          e.preventDefault(); cloudflareGo(cloudflareDraft.step + (e.key === 'ArrowRight' ? 1 : -1));
+        });
+      }
       const intros = {
         secrets: [
           "Secret vault",
@@ -7190,6 +8427,7 @@ function gitBindInputs() {
         git: ["Git", "Supplied tokens for GitHub and Gitea. Permissions are enforced by the Git server.", "Add Git token", "git-add"],
         coolify: ["Coolify", "Coolify API connections. The token stays in the gateway; workers read through Piso tools.", "Add Coolify connection", "coolify-add"],
         namecheap: ["Namecheap", "Namecheap API connections. The key stays in the gateway; workers read through Piso tools and a DNS write is approved by a human.", "Add Namecheap connection", "namecheap-add"],
+        cloudflare: ["Cloudflare", "Cloudflare API connections. The token stays in the gateway; workers read through Piso tools and a mutation is approved by a human. R2 S3 credentials are minted and injected into Coolify without rendering.", "Add Cloudflare connection", "cloudflare-add"],
         observability: ["Observability", "Read-only connections to metrics, logs, errors, dashboards and deployments. Credentials stay in the gateway and no worker value is rendered.", "Add observability connection", "observability-add"],
         aiBoost: ["AI Boost", "Review drafts for your connected library. Workers can submit drafts; only you can approve or reject."],
         whitenoise: ["White Noise", "Your White Noise accounts and supervisor connection. Telegram stays connected separately."],
@@ -7533,6 +8771,7 @@ function gitBindInputs() {
         if (sub === "security") return renderSecurity(intro);
         if (sub === "git") return renderGit(intro);
         if (sub === "namecheap") return renderNamecheap(intro);
+        if (sub === "cloudflare") return renderCloudflare(intro);
         if (sub === "coolify") return renderCoolify(intro);
         if (sub === "observability") return renderObservability(intro);
         if (sub === "aiBoost") return renderBoostReview(intro);
@@ -7598,7 +8837,11 @@ function gitBindInputs() {
             if (sub === "secrets") {
               title = worker ? r.envKey : r.name;
               description = worker ? r.name : r.envKey;
-              status = r.scopeUnresolved ? badge("Legacy scope needs confirmation", "warn") : badge(worker ? (globalSecret(r) ? "All current and future workers" : "This worker") : "Vault");
+              status = r.scopeUnresolved
+                ? badge("Legacy scope needs confirmation", "warn")
+                : r.publishError
+                  ? badge("Last change did not reach the coordinator", "warn")
+                  : badge(worker ? (globalSecret(r) ? "All current and future workers" : "This worker") : "Vault");
               body = facts([
                 ["ID", r.id],
                 ["Environment key", r.envKey],
@@ -7610,6 +8853,7 @@ function gitBindInputs() {
                     : "No host rules listed",
                 ],
                 ["Granted to", r.scopeUnresolved ? "Blocked until scope is confirmed" : r.gatewayOnly ? "Gateway only" : globalSecret(r) ? "All current and future workers" : r.workers],
+                ...(r.publishError ? [["Not published", `${r.publishError} (${r.publishFailures} attempt${r.publishFailures === 1 ? "" : "s"})`]] : []),
               ]);
               actions =
                 button("Edit credential", "secret-edit", r.id, "small") +
@@ -9693,6 +10937,50 @@ function gitBindInputs() {
       }
       // How long the copy button shows its tick before returning to "Copy".
       const COPY_TICK_MS = 1800;
+      // A copy control for an error line or a code block. The button copies the
+      // text of the nearest [data-copy-source] inside its [data-copy] block.
+      function copyButton(label) {
+        return `<button type="button" class="copy-btn" data-action="copy" aria-label="${esc(label)}" title="${esc(label)}"><span class="copy-btn-glyph"><svg class="copy-btn-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn-tick" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7"/></svg></span></button>`;
+      }
+      async function copyField(source) {
+        const block = source.closest("[data-copy]");
+        const target = block?.querySelector("[data-copy-source]");
+        if (!target) return;
+        const value = target.textContent;
+        const answer = (copied) => {
+          clearTimeout(source._copyTick);
+          source.classList.toggle("is-copied", copied);
+          if (copied)
+            source._copyTick = setTimeout(
+              () => source.classList.remove("is-copied"),
+              COPY_TICK_MS,
+            );
+        };
+        try {
+          if (window.navigator.clipboard?.writeText) {
+            await window.navigator.clipboard.writeText(value);
+          } else {
+            // HTTP piso.local lacks the secure-context Clipboard API.
+            const active = document.activeElement;
+            const input = document.createElement("textarea");
+            input.value = value;
+            input.setAttribute("readonly", "");
+            input.style.cssText = "position:fixed;opacity:0;pointer-events:none";
+            document.body.append(input);
+            try {
+              input.select();
+              if (!document.execCommand("copy")) throw new Error("Copy unavailable");
+            } finally {
+              input.remove();
+              active?.focus({preventScroll: true});
+            }
+          }
+          answer(true);
+        } catch {
+          answer(false);
+          notify("Could not copy. Select the text and copy it manually.");
+        }
+      }
       async function copyHostPanel(source) {
         const panel = source.closest(".host-request-body");
         const value = panel.querySelector(".card-command code").textContent;
@@ -9739,6 +11027,9 @@ function gitBindInputs() {
         if (name === "tabs-toggle") return toggleTabs();
         if (["repo-approve", "repo-reject", "repo-retry"].includes(name)) return repoDecision(name.slice(5), id, source);
         if (["deploy-approve", "deploy-reject", "deploy-retry"].includes(name)) return deploymentDecision(name.slice(7), id, source);
+        if (name === "plan-toggle") return planToggle(id);
+        if (name === "plan-jump") return planJump(id);
+        if (["plan-run-all", "plan-run-step", "plan-complete", "plan-reject"].includes(name)) return deploymentPlanAction(name, id, source);
         if (["dns-approve", "dns-reject", "dns-retry"].includes(name)) return dnsDecision(name.slice(4), id, source);
         if (name === "git-capabilities") return gitShowCapabilities(id);
         if (name === "coolify-capabilities") return coolifyShowCapabilities(id);
@@ -9749,6 +11040,9 @@ function gitBindInputs() {
         if (name === "coolify-check") return coolifyCheckInstance();
         if (name === "coolify-probe") return coolifyProbe(id);
         if (name === "coolify-remove") return coolifyRemove(id);
+        if (name === "coolify-load-servers") return coolifyLoadServers(id);
+        if (name === "coolify-add-role") return coolifyAddRole(id, source?.dataset?.server, source);
+        if (name === "coolify-remove-role") return coolifyRemoveRole(id, source?.dataset?.server, source?.dataset?.role);
         if (name === "namecheap-capabilities") return namecheapShowCapabilities(id);
         if (name === "namecheap-add" || name === "namecheap-edit") { $('#namecheap-wizard')?.remove(); return namecheapStart(id); }
         if (name === "namecheap-goto") return namecheapGo(id);
@@ -9757,6 +11051,14 @@ function gitBindInputs() {
         if (name === "namecheap-check") return namecheapCheckCredentials();
         if (name === "namecheap-probe") return namecheapProbe(id);
         if (name === "namecheap-remove") return namecheapRemove(id);
+        if (name === "cloudflare-capabilities") return cloudflareShowCapabilities(id);
+        if (name === "cloudflare-add" || name === "cloudflare-edit") { $('#cloudflare-wizard')?.remove(); return cloudflareStart(id); }
+        if (name === "cloudflare-goto") return cloudflareGo(id);
+        if (name === "cloudflare-cancel") { if (cloudflareDraft?.busy) return; cloudflareDraft = null; $('#cloudflare-wizard')?.remove(); return renderContent(); }
+        if (name === "cloudflare-save") return cloudflareSave();
+        if (name === "cloudflare-check") return cloudflareCheckCredentials();
+        if (name === "cloudflare-probe") return cloudflareProbe(id);
+        if (name === "cloudflare-remove") return cloudflareRemove(id);
         if (name === "observability-capabilities") return observabilityShowCapabilities(id);
         if (name === "observability-add" || name === "observability-edit") { $('#observability-wizard')?.remove(); return observabilityStart(id); }
         if (name === "observability-goto") return observabilityGo(id);
@@ -9776,6 +11078,7 @@ function gitBindInputs() {
         if (name === "credential-remove") return removeCredential(id);
         if (name === "logout-all") return logoutEverywhere();
         if (name === "host-copy") return copyHostPanel(source);
+        if (name === "copy") return copyField(source);
         if (name === "task-new" || name === "directive-new" || name === "directive-edit") {
           // The controls are disabled, so this is only reachable from a stale
           // render. Say why instead of opening a form that cannot save.
@@ -10136,7 +11439,7 @@ function gitBindInputs() {
         });
         es.addEventListener("activity", schedule);
         const updates = {
-          planning: ["plans"],
+          planning: ["deploymentPlans"],
           asks: ["asks"],
           route: ["routes", "workers"],
           mcp: ["mcp", "mcpPending"],
@@ -10248,7 +11551,9 @@ function gitBindInputs() {
               "mcpPending",
               "git",
               "coolify",
+              "cloudflare",
               "coolifyDeployments",
+              "deploymentPlans",
               "repoCreations",
               "connections",
               "aiBoost",
@@ -10276,6 +11581,31 @@ function gitBindInputs() {
           return;
         }
         if (!st || !st.required || !st.authenticated) return;
+
+        // Auto-logout after inactivity. /auth/touch extends the session only on
+        // real user activity; background polling does not, so an idle tab is
+        // signed out and reloaded onto the login page.
+        const idleMs = (Number(st.idleSeconds) || 3600) * 1000;
+        let idleTimer = null;
+        const signOut = async () => {
+          try { await fetch('/auth/logout', { method: 'POST', credentials: 'same-origin' }); } catch (e) {}
+          location.reload();
+        };
+        const resetIdle = () => {
+          clearTimeout(idleTimer);
+          idleTimer = setTimeout(signOut, idleMs);
+        };
+        let lastTouch = 0;
+        const onActivity = () => {
+          resetIdle();
+          const now = Date.now();
+          if (now - lastTouch < 60000) return;
+          lastTouch = now;
+          fetch('/auth/touch', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
+        };
+        ['pointerdown', 'keydown', 'scroll', 'touchstart', 'visibilitychange'].forEach((ev) =>
+          document.addEventListener(ev, onActivity, { passive: true }));
+        resetIdle();
 
         const wrap = document.createElement('div');
         wrap.className = 'profile-menu';

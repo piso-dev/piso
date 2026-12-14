@@ -54,10 +54,11 @@ func planningURL(name string) string {
 		}
 	}
 	q := url.QueryEscape(name)
+	// The published web listener is TLS; a port of 80 means "portless".
 	if port == 80 {
-		return fmt.Sprintf("http://piso.local/?route=%s", q)
+		return fmt.Sprintf("https://piso.local/?route=%s", q)
 	}
-	return fmt.Sprintf("http://piso.local:%d/?route=%s", port, q)
+	return fmt.Sprintf("https://piso.local:%d/?route=%s", port, q)
 }
 
 func ingressView(rec store.IngressRequestRec, created bool) map[string]any {

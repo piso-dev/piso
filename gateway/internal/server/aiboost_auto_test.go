@@ -14,9 +14,9 @@ func TestBoostConnectAutomaticallyRegisters(t *testing.T) {
 			t.Setenv("PISO_INGRESS_PORT", port)
 			s := testServer(t)
 			s.DataDir = t.TempDir()
-			callback := "http://piso.local/oauth/ai-boost/callback"
+			callback := "https://piso.local/oauth/ai-boost/callback"
 			if port != "80" {
-				callback = "http://piso.local:" + port + "/oauth/ai-boost/callback"
+				callback = "https://piso.local:" + port + "/oauth/ai-boost/callback"
 			}
 			registrations := 0
 			s.HTTP = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

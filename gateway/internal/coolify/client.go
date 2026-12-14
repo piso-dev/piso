@@ -32,6 +32,13 @@ const defaultLogLines = 100
 // caller must re-read and re-propose rather than retrying blindly.
 var ErrRevisionConflict = errors.New("application changed since it was read")
 
+// ErrGitCredentialNotStored means Coolify accepted the create or update but the
+// application does not carry the git HTTPS credential. Coolify never returns the
+// password, so the caller checks the write-only username as the presence
+// signal; an empty username means the application cannot clone the private
+// repository.
+var ErrGitCredentialNotStored = errors.New("Coolify did not store the git HTTPS credential on the application")
+
 // APIError is a structured upstream failure. It carries the method, the path,
 // the status, and Coolify's own message; it never carries the token or a raw
 // response body.
@@ -54,27 +61,51 @@ func (e *APIError) Error() string {
 type Application struct {
 	UUID          string `json:"uuid"`
 	Name          string `json:"name"`
+	Description   string `json:"description,omitempty"`
 	Status        string `json:"status,omitempty"`
 	FQDN          string `json:"fqdn,omitempty"`
 	GitRepository string `json:"gitRepository,omitempty"`
 	GitBranch     string `json:"gitBranch,omitempty"`
 	GitCommitSHA  string `json:"gitCommitSHA,omitempty"`
 	BuildPack     string `json:"buildPack,omitempty"`
-	UpdatedAt     string `json:"updatedAt,omitempty"`
+	PortsExposes  string `json:"portsExposes,omitempty"`
+	PortsMappings string `json:"portsMappings,omitempty"`
+	ServerUUID    string `json:"serverUuid,omitempty"`
+	ServerName    string `json:"serverName,omitempty"`
+	// ProjectUUID is the Coolify project the application belongs to. It lets a
+	// create reconcile by name within one project instead of duplicating.
+	ProjectUUID string `json:"projectUuid,omitempty"`
+	UpdatedAt   string `json:"updatedAt,omitempty"`
 	// Revision identifies this exact observed state. A deployment proposal
 	// pins it and the executor refuses to run against a different one.
 	Revision string `json:"revision"`
 }
 
+// Project is the whitelisted view of one Coolify project.
+type Project struct {
+	UUID string `json:"uuid"`
+	Name string `json:"name"`
+}
+
 // Server is the whitelisted view of one Coolify server. Settings, validation
 // logs, and proxy configuration are not part of it.
 type Server struct {
-	UUID             string `json:"uuid"`
-	Name             string `json:"name"`
+	UUID string `json:"uuid"`
+	Name string `json:"name"`
+	// IP is the address Coolify connects over. It may be internal, so it is not
+	// necessarily a DNS target.
 	IP               string `json:"ip,omitempty"`
 	Port             int    `json:"port,omitempty"`
 	ProxyType        string `json:"proxyType,omitempty"`
 	UnreachableCount int    `json:"unreachableCount,omitempty"`
+	// PublicIPv4 and PublicIPv6 come from the server's settings. They are the
+	// addresses DNS should point at.
+	PublicIPv4     string `json:"publicIpv4,omitempty"`
+	PublicIPv6     string `json:"publicIpv6,omitempty"`
+	WildcardDomain string `json:"wildcardDomain,omitempty"`
+	// IsCloudflareTunnel means the server has no direct public IP; its ingress
+	// is a Cloudflare tunnel.
+	IsCloudflareTunnel bool `json:"isCloudflareTunnel,omitempty"`
 }
 
 // Database is the whitelisted view of one Coolify database. Passwords,
@@ -125,12 +156,18 @@ type Logs struct {
 type applicationWire struct {
 	UUID          string `json:"uuid"`
 	Name          string `json:"name"`
+	Description   string `json:"description"`
 	Status        string `json:"status"`
 	FQDN          string `json:"fqdn"`
 	GitRepository string `json:"git_repository"`
 	GitBranch     string `json:"git_branch"`
 	GitCommitSHA  string `json:"git_commit_sha"`
 	BuildPack     string `json:"build_pack"`
+	PortsExposes  string `json:"ports_exposes"`
+	PortsMappings string `json:"ports_mappings"`
+	ServerUUID    string `json:"server_id"`
+	ServerName    string `json:"server_name"`
+	ProjectUUID   string `json:"project_uuid"`
 	UpdatedAt     string `json:"updated_at"`
 	ConfigHash    string `json:"config_hash"`
 }
@@ -139,12 +176,18 @@ func (w applicationWire) view() Application {
 	a := Application{
 		UUID:          w.UUID,
 		Name:          w.Name,
+		Description:   w.Description,
 		Status:        w.Status,
 		FQDN:          w.FQDN,
 		GitRepository: w.GitRepository,
 		GitBranch:     w.GitBranch,
 		GitCommitSHA:  w.GitCommitSHA,
 		BuildPack:     w.BuildPack,
+		PortsExposes:  w.PortsExposes,
+		PortsMappings: w.PortsMappings,
+		ServerUUID:    w.ServerUUID,
+		ServerName:    w.ServerName,
+		ProjectUUID:   w.ProjectUUID,
 		UpdatedAt:     w.UpdatedAt,
 	}
 	a.Revision = Revision(a, w.ConfigHash)
@@ -158,6 +201,12 @@ type serverWire struct {
 	Port             int    `json:"port"`
 	ProxyType        string `json:"proxy_type"`
 	UnreachableCount int    `json:"unreachable_count"`
+	Settings         struct {
+		PublicIPv4         string `json:"public_ipv4"`
+		PublicIPv6         string `json:"public_ipv6"`
+		WildcardDomain     string `json:"wildcard_domain"`
+		IsCloudflareTunnel bool   `json:"is_cloudflare_tunnel"`
+	} `json:"settings"`
 }
 
 type databaseWire struct {
@@ -196,6 +245,30 @@ func ListApplications(ctx context.Context, client *http.Client, cfg Config, toke
 	return out, nil
 }
 
+// ServerResource is one resource defined on a server, from
+// GET /servers/{uuid}/resources. Only identity and status are whitelisted.
+type ServerResource struct {
+	UUID   string `json:"uuid"`
+	Name   string `json:"name"`
+	Type   string `json:"type"`
+	Status string `json:"status"`
+}
+
+// ListServerResources reads the resources defined on one server. It is how the
+// summary maps an application to the server it runs on, because the application
+// JSON exposes only a destination id, not a server id.
+func ListServerResources(ctx context.Context, client *http.Client, cfg Config, token, serverUUID string) ([]ServerResource, error) {
+	seg, err := safeSegment(serverUUID)
+	if err != nil {
+		return nil, err
+	}
+	var wire []ServerResource
+	if err := call(ctx, client, cfg, token, http.MethodGet, "/servers/"+seg+"/resources", nil, &wire); err != nil {
+		return nil, err
+	}
+	return wire, nil
+}
+
 // GetApplication reads one application.
 func GetApplication(ctx context.Context, client *http.Client, cfg Config, token, uuid string) (Application, error) {
 	seg, err := safeSegment(uuid)
@@ -209,6 +282,44 @@ func GetApplication(ctx context.Context, client *http.Client, cfg Config, token,
 	return wire.view(), nil
 }
 
+// GitApplicationConfig is the git-backed shape Coolify stores for an
+// application: the repository, the branch, the compose location, the build pack
+// and the HTTPS username. git_https_password is write-only and never returned,
+// so the username is the presence signal for the credential.
+type GitApplicationConfig struct {
+	GitRepository         string
+	GitBranch             string
+	DockerComposeLocation string
+	BuildPack             string
+	GitHTTPSUsername      string
+}
+
+// GetApplicationGitConfig reads the git configuration of one application. It is
+// the read-back a git-backed create or credential update runs.
+func GetApplicationGitConfig(ctx context.Context, client *http.Client, cfg Config, token, uuid string) (GitApplicationConfig, error) {
+	seg, err := safeSegment(uuid)
+	if err != nil {
+		return GitApplicationConfig{}, err
+	}
+	var wire struct {
+		GitRepository         string `json:"git_repository"`
+		GitBranch             string `json:"git_branch"`
+		DockerComposeLocation string `json:"docker_compose_location"`
+		BuildPack             string `json:"build_pack"`
+		GitHTTPSUsername      string `json:"git_https_username"`
+	}
+	if err := call(ctx, client, cfg, token, http.MethodGet, "/applications/"+seg, nil, &wire); err != nil {
+		return GitApplicationConfig{}, err
+	}
+	return GitApplicationConfig{
+		GitRepository:         strings.TrimSpace(wire.GitRepository),
+		GitBranch:             strings.TrimSpace(wire.GitBranch),
+		DockerComposeLocation: strings.TrimSpace(wire.DockerComposeLocation),
+		BuildPack:             strings.TrimSpace(wire.BuildPack),
+		GitHTTPSUsername:      strings.TrimSpace(wire.GitHTTPSUsername),
+	}, nil
+}
+
 // ListServers reads every server visible to the token.
 func ListServers(ctx context.Context, client *http.Client, cfg Config, token string) ([]Server, error) {
 	var wire []serverWire
@@ -217,7 +328,18 @@ func ListServers(ctx context.Context, client *http.Client, cfg Config, token str
 	}
 	out := make([]Server, 0, len(wire))
 	for _, w := range wire {
-		out = append(out, Server{UUID: w.UUID, Name: w.Name, IP: w.IP, Port: w.Port, ProxyType: w.ProxyType, UnreachableCount: w.UnreachableCount})
+		out = append(out, Server{
+			UUID:               w.UUID,
+			Name:               w.Name,
+			IP:                 w.IP,
+			Port:               w.Port,
+			ProxyType:          w.ProxyType,
+			UnreachableCount:   w.UnreachableCount,
+			PublicIPv4:         w.Settings.PublicIPv4,
+			PublicIPv6:         w.Settings.PublicIPv6,
+			WildcardDomain:     w.Settings.WildcardDomain,
+			IsCloudflareTunnel: w.Settings.IsCloudflareTunnel,
+		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].UUID < out[j].UUID })
 	return out, nil
@@ -253,6 +375,36 @@ func ListDeployments(ctx context.Context, client *http.Client, cfg Config, token
 		out = append(out, deploymentView(w))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].DeploymentUUID < out[j].DeploymentUUID })
+	return out, nil
+}
+
+// ApplicationDeployments reads one application's deployment history, newest
+// first. It is the history the dashboard shows, not the running-only set that
+// ListDeployments returns.
+func ApplicationDeployments(ctx context.Context, client *http.Client, cfg Config, token, applicationUUID string, skip, take int) ([]Deployment, error) {
+	seg, err := safeSegment(applicationUUID)
+	if err != nil {
+		return nil, err
+	}
+	query := url.Values{}
+	if skip > 0 {
+		query.Set("skip", strconv.Itoa(skip))
+	}
+	if take > 0 {
+		query.Set("take", strconv.Itoa(take))
+	}
+	// The endpoint answers an envelope, not a bare array: {count, deployments}.
+	var envelope struct {
+		Count       int              `json:"count"`
+		Deployments []deploymentWire `json:"deployments"`
+	}
+	if err := call(ctx, client, cfg, token, http.MethodGet, "/deployments/applications/"+seg, query, &envelope); err != nil {
+		return nil, err
+	}
+	out := make([]Deployment, 0, len(envelope.Deployments))
+	for _, w := range envelope.Deployments {
+		out = append(out, deploymentView(w))
+	}
 	return out, nil
 }
 
@@ -510,17 +662,58 @@ func DeploymentTerminal(status string) (done, failed bool) {
 // body. A body that is not JSON, or carries no message, is not returned.
 func upstreamMessage(raw []byte) string {
 	var envelope struct {
-		Message string `json:"message"`
+		Message string                     `json:"message"`
+		Errors  map[string]json.RawMessage `json:"errors"`
 	}
-	if json.Unmarshal(raw, &envelope) == nil {
-		if m := strings.TrimSpace(envelope.Message); m != "" {
-			if len(m) > 200 {
-				m = m[:200]
+	if json.Unmarshal(raw, &envelope) != nil {
+		return "request was rejected"
+	}
+	parts := []string{}
+	if m := strings.TrimSpace(envelope.Message); m != "" {
+		parts = append(parts, m)
+	}
+	// Coolify answers a validation failure with message "Validation failed."
+	// and the actionable text under errors. "Validation failed." alone is not
+	// enough to fix the request, so fold the field errors in. Keys are sorted
+	// so the same rejection reads the same way every time.
+	keys := make([]string, 0, len(envelope.Errors))
+	for k := range envelope.Errors {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		for _, detail := range errorStrings(envelope.Errors[k]) {
+			if detail != "" {
+				parts = append(parts, k+": "+detail)
 			}
-			return m
 		}
 	}
-	return "request was rejected"
+	out := strings.Join(parts, "; ")
+	if out == "" {
+		return "request was rejected"
+	}
+	if len(out) > 400 {
+		out = out[:400]
+	}
+	return out
+}
+
+// errorStrings flattens one errors value, which Coolify sends as either a
+// single string or a list of strings.
+func errorStrings(raw json.RawMessage) []string {
+	var one string
+	if json.Unmarshal(raw, &one) == nil {
+		return []string{strings.TrimSpace(one)}
+	}
+	var many []string
+	if json.Unmarshal(raw, &many) == nil {
+		out := make([]string, 0, len(many))
+		for _, s := range many {
+			out = append(out, strings.TrimSpace(s))
+		}
+		return out
+	}
+	return nil
 }
 
 var (
@@ -636,19 +829,41 @@ func ListEnvs(ctx context.Context, client *http.Client, cfg Config, token, uuid 
 	return out, nil
 }
 
-// SetEnv upserts one variable by key. PATCH is the documented create-or-update
-// call; POST only creates.
-func SetEnv(ctx context.Context, client *http.Client, cfg Config, token, uuid, key, value string, isPreview bool) error {
+// EnvVar is one environment variable to write. Values are never returned.
+type EnvVar struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+// SetEnvs upserts several variables on one application in one call. A single
+// PATCH /applications/{uuid}/envs only updates an existing key and answers 404
+// "Environment variable not found." when the key is absent, so it cannot
+// create. The bulk endpoint is the documented upsert: it creates a missing key
+// and updates the one that exists, and it is idempotent, so a retry re-applies
+// the same set.
+func SetEnvs(ctx context.Context, client *http.Client, cfg Config, token, uuid string, vars []EnvVar, isPreview bool) error {
 	seg, err := safeSegment(uuid)
 	if err != nil {
 		return err
 	}
-	body, err := json.Marshal(map[string]any{"key": key, "value": value, "is_preview": isPreview})
+	if len(vars) == 0 {
+		return nil
+	}
+	data := make([]map[string]any, 0, len(vars))
+	for _, v := range vars {
+		data = append(data, map[string]any{"key": v.Key, "value": v.Value, "is_preview": isPreview})
+	}
+	body, err := json.Marshal(map[string]any{"data": data})
 	if err != nil {
 		return fmt.Errorf("invalid environment value")
 	}
-	_, err = request(ctx, client, cfg, token, http.MethodPatch, "/applications/"+seg+"/envs", nil, body)
+	_, err = request(ctx, client, cfg, token, http.MethodPatch, "/applications/"+seg+"/envs/bulk", nil, body)
 	return err
+}
+
+// SetEnv upserts one variable by key.
+func SetEnv(ctx context.Context, client *http.Client, cfg Config, token, uuid, key, value string, isPreview bool) error {
+	return SetEnvs(ctx, client, cfg, token, uuid, []EnvVar{{Key: key, Value: value}}, isPreview)
 }
 
 // DeleteEnv removes one variable by its UUID.
@@ -708,4 +923,207 @@ func DeleteDatabase(ctx context.Context, client *http.Client, cfg Config, token,
 	query := url.Values{"delete_volumes": {strconv.FormatBool(deleteVolumes)}}
 	_, err = request(ctx, client, cfg, token, http.MethodDelete, "/databases/"+seg, query, nil)
 	return err
+}
+
+// ---- projects --------------------------------------------------------------
+
+// ListProjects reads every project visible to the token. A deployment plan
+// uses it to tell an existing project from a new one.
+func ListProjects(ctx context.Context, client *http.Client, cfg Config, token string) ([]Project, error) {
+	var wire []struct {
+		UUID string `json:"uuid"`
+		Name string `json:"name"`
+	}
+	if err := call(ctx, client, cfg, token, http.MethodGet, "/projects", nil, &wire); err != nil {
+		return nil, err
+	}
+	out := make([]Project, 0, len(wire))
+	for _, w := range wire {
+		out = append(out, Project{UUID: w.UUID, Name: w.Name})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// CreateProject creates a project and returns its id. It is called only from
+// the card, when the plan names no existing project. Nothing is deployed.
+func CreateProject(ctx context.Context, client *http.Client, cfg Config, token, name string) (Project, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return Project{}, fmt.Errorf("project name is required")
+	}
+	body, err := json.Marshal(map[string]string{"name": name})
+	if err != nil {
+		return Project{}, fmt.Errorf("invalid project request")
+	}
+	// The create endpoint returns only the uuid, so the response cannot supply
+	// the name. The name the caller supplied is what Coolify stored; fall back
+	// to it rather than reporting an empty name.
+	var wire struct {
+		UUID string `json:"uuid"`
+		Name string `json:"name"`
+	}
+	if err := callBody(ctx, client, cfg, token, http.MethodPost, "/projects", nil, body, &wire); err != nil {
+		return Project{}, err
+	}
+	out := Project{UUID: wire.UUID, Name: strings.TrimSpace(wire.Name)}
+	if out.Name == "" {
+		out.Name = name
+	}
+	return out, nil
+}
+
+// ---- git compose applications ----------------------------------------------
+
+// GitHTTPSUsername is the fixed Gitea username that pairs with an access token
+// over HTTPS. Gitea accepts the token as the password under the oauth2
+// pseudo-user, so a connection only needs to store the token.
+const GitHTTPSUsername = "oauth2"
+
+// normalizeComposeLocation returns a repository-absolute compose path. Coolify
+// validates docker_compose_location against a leading-slash path pattern and
+// rejects a bare relative path, so a caller may pass "deploy/docker-compose.yaml".
+func normalizeComposeLocation(location string) string {
+	location = strings.TrimSpace(location)
+	if location == "" {
+		return ""
+	}
+	if !strings.HasPrefix(location, "/") {
+		location = "/" + location
+	}
+	return location
+}
+
+// GitComposeApplicationRequest creates a docker-compose application whose
+// compose file lives in a git repository. Auto deploy, previews and instant
+// deploy are forced off: the connection is read-only and the gateway triggers
+// releases itself, so no webhook or push deploy is wanted.
+type GitComposeApplicationRequest struct {
+	ProjectUUID     string `json:"project_uuid"`
+	ServerUUID      string `json:"server_uuid"`
+	EnvironmentName string `json:"environment_name,omitempty"`
+	EnvironmentUUID string `json:"environment_uuid,omitempty"`
+	DestinationUUID string `json:"destination_uuid,omitempty"`
+	Name            string `json:"name,omitempty"`
+	GitRepository   string `json:"git_repository"`
+	GitBranch       string `json:"git_branch"`
+	// DockerComposeLocation is the compose file path in the repository. Empty
+	// lets Coolify use its default, /docker-compose.yaml.
+	DockerComposeLocation       string `json:"docker_compose_location,omitempty"`
+	GitHTTPSUsername            string `json:"git_https_username,omitempty"`
+	GitHTTPSPassword            string `json:"git_https_password,omitempty"`
+	BuildPack                   string `json:"build_pack,omitempty"`
+	InstantDeploy               bool   `json:"instant_deploy"`
+	IsAutoDeployEnabled         bool   `json:"is_auto_deploy_enabled"`
+	IsPreviewDeploymentsEnabled bool   `json:"is_preview_deployments_enabled"`
+}
+
+// CreateGitComposeApplication creates a docker-compose application whose
+// compose file lives in a git repository, then reads it back to confirm the
+// credential was stored. Nothing is built or started until a deploy.
+func CreateGitComposeApplication(ctx context.Context, client *http.Client, cfg Config, token string, req GitComposeApplicationRequest) (Application, error) {
+	if strings.TrimSpace(req.GitRepository) == "" || strings.TrimSpace(req.GitBranch) == "" {
+		return Application{}, fmt.Errorf("a repository and branch are required")
+	}
+	req.DockerComposeLocation = normalizeComposeLocation(req.DockerComposeLocation)
+	req.InstantDeploy = false
+	req.IsAutoDeployEnabled = false
+	req.IsPreviewDeploymentsEnabled = false
+	req.BuildPack = "dockercompose"
+	// Coolify requires an environment and creates a "production" one with every
+	// project, so default to it when the caller names none.
+	if strings.TrimSpace(req.EnvironmentName) == "" && strings.TrimSpace(req.EnvironmentUUID) == "" {
+		req.EnvironmentName = "production"
+	}
+	if strings.TrimSpace(req.GitHTTPSPassword) != "" && strings.TrimSpace(req.GitHTTPSUsername) == "" {
+		req.GitHTTPSUsername = GitHTTPSUsername
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return Application{}, fmt.Errorf("invalid git compose application request")
+	}
+	var wire applicationWire
+	if err := callBody(ctx, client, cfg, token, http.MethodPost, "/applications/public", nil, body, &wire); err != nil {
+		return Application{}, err
+	}
+	// The create endpoint returns only uuid and domains. Re-read the live
+	// application so the caller gets the name and the revision a deployment must
+	// pin; the create response's own revision is computed from absent fields.
+	app := wire.view()
+	if live, lerr := GetApplication(ctx, client, cfg, token, wire.UUID); lerr == nil {
+		app = live
+	}
+	if app.Name == "" {
+		app.Name = strings.TrimSpace(req.Name)
+	}
+	if err := verifyGitCredential(ctx, client, cfg, token, wire.UUID); err != nil {
+		return Application{}, err
+	}
+	return app, nil
+}
+
+// SetApplicationPortsExposes writes the exposed container ports on an existing
+// application. Coolify forces ports_exposes to "80" when it creates a
+// dockercompose application, so the caller sets the real port with a follow-up
+// PATCH. A blank value is a no-op.
+func SetApplicationPortsExposes(ctx context.Context, client *http.Client, cfg Config, token, uuid, portsExposes string) error {
+	seg, err := safeSegment(uuid)
+	if err != nil {
+		return err
+	}
+	portsExposes = strings.TrimSpace(portsExposes)
+	if portsExposes == "" {
+		return nil
+	}
+	body, err := json.Marshal(map[string]string{"ports_exposes": portsExposes})
+	if err != nil {
+		return fmt.Errorf("invalid ports request")
+	}
+	_, err = request(ctx, client, cfg, token, http.MethodPatch, "/applications/"+seg, nil, body)
+	return err
+}
+
+// SetGitHTTPSCredential writes the HTTPS credential on an existing application.
+// It is the reconcile path: Coolify keeps an encrypted copy of the token, so a
+// later plan re-applies the connection's current token to keep the two in step.
+// An empty password clears both fields.
+func SetGitHTTPSCredential(ctx context.Context, client *http.Client, cfg Config, token, uuid, username, password string) error {
+	seg, err := safeSegment(uuid)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(password) != "" && strings.TrimSpace(username) == "" {
+		username = GitHTTPSUsername
+	}
+	body, err := json.Marshal(map[string]string{
+		"git_https_username": username,
+		"git_https_password": password,
+	})
+	if err != nil {
+		return fmt.Errorf("invalid git credential request")
+	}
+	if _, err := request(ctx, client, cfg, token, http.MethodPatch, "/applications/"+seg, nil, body); err != nil {
+		return err
+	}
+	if strings.TrimSpace(password) == "" {
+		return nil
+	}
+	return verifyGitCredential(ctx, client, cfg, token, uuid)
+}
+
+// verifyGitCredential reads an application back and refuses it when the
+// credential or the dockercompose build pack is missing. Coolify never returns
+// the password, so the write-only username is the presence signal.
+func verifyGitCredential(ctx context.Context, client *http.Client, cfg Config, token, uuid string) error {
+	got, err := GetApplicationGitConfig(ctx, client, cfg, token, uuid)
+	if err != nil {
+		return err
+	}
+	if got.GitHTTPSUsername == "" {
+		return fmt.Errorf("%w: application %s has no git_https_username", ErrGitCredentialNotStored, uuid)
+	}
+	if got.BuildPack != "dockercompose" {
+		return fmt.Errorf("%w: application %s is build pack %q, not dockercompose", ErrGitCredentialNotStored, uuid, got.BuildPack)
+	}
+	return nil
 }

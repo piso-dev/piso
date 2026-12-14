@@ -81,7 +81,7 @@ piso attach      # enter the worker, run pi (waits for extension seeding)
 piso attach <dir>  # same, for the worker mounted on that directory
 piso attach --new  # start a fresh session instead of restoring
 piso attach --session <id>  # open a specific session
-piso dashboard   # open http://piso.local
+piso dashboard   # open https://piso.local
 piso expose 5173 --name preview   # reverse-proxy a worker dev server
 ```
 
@@ -378,7 +378,7 @@ piso dashboard
 `install.ps1` builds `piso.exe`, copies it to `%LOCALAPPDATA%\piso\` (`bin\` + `share\piso\`), adds that bin dir to your user PATH, and runs `piso setup --rebuild`. Open a new terminal after the first install so PATH is picked up.
 
 - First `piso up` bakes the Linux worker image (minutes) and may prompt Docker Desktop to share the drive that holds your project.
-- Control port defaults to **8081** on Windows (port 80 is often reserved). Dashboard: `http://piso.local:8081` or `http://127.0.0.1:8081`.
+- Control port defaults to **8081** on Windows (port 80 is often reserved). Dashboard: `https://piso.local` (web TLS port 443). The plain control API stays on `http://127.0.0.1:8081` for the CLI.
 - Writing `C:\Windows\System32\drivers\etc\hosts` needs an elevated terminal (`piso sync`). Without it, `piso up` still starts; use the loopback URL.
 - There is no hosts-sync Windows service yet; re-run elevated `piso sync` when auto-expose adds a route.
 - For `https://*.piso.local` in Edge/Chrome, trust the MITM CA:
@@ -392,10 +392,15 @@ piso dashboard
 
 Use **Hide** on an individual project to remove it from the default stack without stopping its worker. Select **Show → Hidden projects** to find hidden projects and **Restore** them. Visibility is stored in the gateway and shared across browsers; it does not dismiss requests in **Needs you**. Unregistering a worker clears its visibility preference, so a later `piso up` starts visible again.
 
-The dashboard is **http://piso.local** (host port 80 → container 8081). `piso up` adds `127.0.0.1 piso.local` to `/etc/hosts` when it can; otherwise it prints the line to add. If port 80 is taken:
+The dashboard is **https://piso.local** (host port 443 → container 8444, TLS). The plain control API stays on host port 80 → container 8081 for the CLI and health checks. `piso up` adds `127.0.0.1 piso.local` to `/etc/hosts` when it can; otherwise it prints the line to add.
+
+The TLS listener uses the gateway CA, so trust it once or the browser shows a certificate warning. `piso up`/`piso update` prints the exact command for your OS; it is also the same CA used for `https://*.piso.local` ingress.
+
+On a **local** host, if 443 is taken, `piso up` fails and names the port to set. On a **standalone** gateway behind a front proxy, piso moves its own TLS listener to a free port and prints a warning naming the pin. Either way:
 
 ```bash
-piso up --ctrl-port 8081    # then http://piso.local:8081
+piso up --web-tls-port 8443   # then https://piso.local:8443
+piso up --ctrl-port 8081      # plain control API for the CLI only
 ```
 
 `--proxy-port` and `--ingress-port` work the same way. A taken port is a hard error, not a silent remap. Chosen ports are saved in `~/.piso/ports.json`.
@@ -430,6 +435,6 @@ reconciliation by the new instance, not just a PID. Errors are also logged in
 Under healthy local conditions a newly published route should reach the hosts
 file within roughly three seconds. This is not a browser DNS-cache guarantee:
 if the line is present but the browser still cannot resolve it, compare OS
-resolution and HTTP access with `curl --resolve <name>.piso.local:80:127.0.0.1
-http://<name>.piso.local/` (substitute the configured web port). No global DNS
+resolution and HTTP access with `curl --resolve <name>.piso.local:443:127.0.0.1
+https://<name>.piso.local/` (substitute the configured web port). No global DNS
 cache flush is performed automatically.

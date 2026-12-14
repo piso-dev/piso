@@ -12,336 +12,398 @@ import (
 	"piso/gateway/internal/store"
 )
 
-// registerCoolify registers the read-only half of the Coolify adapter.
-//
-// Reads are deliberately the whole first slice. A deployment is a mutation
-// that changes what a server runs, so it belongs behind the same durable
-// proposal and dashboard approval that repository creation uses. Adding a
-// deploy tool here without that would put an unapproved, externally visible
-// change in reach of a worker.
+// registerCoolify registers the read-only Coolify surface: the server summary
+// and the team shared variable names. Plans are authored and executed through
+// the generic multi-connector plan tools.
 func (h *Handler) registerCoolify() {
-	connectionProp := map[string]any{"type": "string", "description": "Optional Coolify connection id. Required only when more than one connection can reach this worker."}
-	uuidProp := map[string]any{"type": "string", "description": "Coolify resource UUID."}
-
-	h.Register(Tool{
-		Name:        "coolify_applications_list",
-		Description: "List the Coolify applications reachable with the connections assigned to this worker. Returns uuid, name, status, domain, repository, branch, commit, build pack, and a revision identifying the observed state. A connection that fails is reported in errors with complete=false; the others are still listed. No API token is returned. Read-only.",
-		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
-		Call:        h.toolCoolifyApplicationsList,
-	})
 	h.Register(Tool{
 		Name:        "coolify_servers_list",
-		Description: "List the Coolify servers reachable with the connections assigned to this worker. Returns uuid, name, address, port, proxy type, and unreachable count. No API token is returned. Read-only.",
+		Description: "Summarise every reachable Coolify server: id, name, the public and wireguard IPs read from host metrics, reachability, roles and capabilities, the host ports in use and free, and the running applications on each. Also lists the projects, so a plan can name an existing one. Read-only.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
 		Call:        h.toolCoolifyServersList,
 	})
 	h.Register(Tool{
-		Name:        "coolify_databases_list",
-		Description: "List the Coolify databases reachable with the connections assigned to this worker. Returns uuid, name, engine, status, and server reachability. Passwords and connection URLs are never returned. Read-only.",
+		Name:        "coolify_global_env_list",
+		Description: "List the team shared variable names, their descriptions and whether they are locked (shown once). Values are never returned. Read-only.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
-		Call:        h.toolCoolifyDatabasesList,
-	})
-	h.Register(Tool{
-		Name:        "coolify_deployments_list",
-		Description: "List the deployments Coolify currently reports for the connections assigned to this worker. Returns deployment uuid, application, server, status, commit, and timestamps. Deployment logs are not included. Read-only.",
-		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
-		Call:        h.toolCoolifyDeploymentsList,
-	})
-	h.Register(Tool{
-		Name:        "coolify_application_get",
-		Description: "Read one Coolify application by UUID, including the revision that identifies its observed state. Read-only.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"uuid":         uuidProp,
-				"connectionId": connectionProp,
-			},
-			"required":             []string{"uuid"},
-			"additionalProperties": false,
-		},
-		Call: h.toolCoolifyApplicationGet,
-	})
-	h.Register(Tool{
-		Name:        "coolify_deployment_get",
-		Description: "Read one Coolify deployment by UUID. Use this to poll a deployment after it has been approved and started. Read-only.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"uuid":         uuidProp,
-				"connectionId": connectionProp,
-			},
-			"required":             []string{"uuid"},
-			"additionalProperties": false,
-		},
-		Call: h.toolCoolifyDeploymentGet,
-	})
-	h.Register(Tool{
-		Name:        "coolify_propose_deploy",
-		Description: "Propose deploying one Coolify application at a pinned commit. This writes a durable proposal a human approves; it makes no Coolify mutation. The gateway reads the application to pin the exact revision and refuses if the application is not configured for the commit you name. Reuse requestId after a lost response: an identical retry reads the stored proposal and never creates a second one.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"requestId":       map[string]any{"type": "string"},
-				"applicationUuid": map[string]any{"type": "string"},
-				"commit":          map[string]any{"type": "string", "description": "The full commit the application is configured for."},
-				"rationale":       map[string]any{"type": "string"},
-				"force":           map[string]any{"type": "boolean"},
-				"connectionId":    connectionProp,
-			},
-			"required":             []string{"requestId", "applicationUuid", "commit", "rationale"},
-			"additionalProperties": false,
-		},
-		Write: true,
-		Call:  h.toolCoolifyProposeDeploy,
-	})
-	h.Register(Tool{
-		Name:        "coolify_propose_restart",
-		Description: "Propose restarting one Coolify application's containers. Writes a durable proposal a human approves; makes no Coolify mutation.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"requestId":       map[string]any{"type": "string"},
-				"applicationUuid": map[string]any{"type": "string"},
-				"rationale":       map[string]any{"type": "string"},
-				"connectionId":    connectionProp,
-			},
-			"required":             []string{"requestId", "applicationUuid", "rationale"},
-			"additionalProperties": false,
-		},
-		Write: true,
-		Call:  h.toolCoolifyProposeRestart,
-	})
-	h.Register(Tool{
-		Name:        "coolify_propose_cancel",
-		Description: "Propose cancelling a running Coolify deployment. Writes a durable proposal a human approves; makes no Coolify mutation.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"requestId":      map[string]any{"type": "string"},
-				"deploymentUuid": map[string]any{"type": "string"},
-				"rationale":      map[string]any{"type": "string"},
-				"connectionId":   connectionProp,
-			},
-			"required":             []string{"requestId", "deploymentUuid", "rationale"},
-			"additionalProperties": false,
-		},
-		Write: true,
-		Call:  h.toolCoolifyProposeCancel,
-	})
-	h.Register(Tool{
-		Name:        "coolify_propose_set_commit",
-		Description: "Propose pointing one Coolify application at a commit and deploying it. Writes a durable proposal a human approves; makes no Coolify mutation. The commit change is durable even if the deployment fails.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"requestId":       map[string]any{"type": "string"},
-				"applicationUuid": map[string]any{"type": "string"},
-				"commit":          map[string]any{"type": "string"},
-				"rationale":       map[string]any{"type": "string"},
-				"connectionId":    connectionProp,
-			},
-			"required":             []string{"requestId", "applicationUuid", "commit", "rationale"},
-			"additionalProperties": false,
-		},
-		Write: true,
-		Call:  h.toolCoolifyProposeSetCommit,
-	})
-	h.Register(Tool{
-		Name:        "coolify_envs_list",
-		Description: "List the environment variable keys of one Coolify application. Values are never returned. Read-only.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"uuid":         map[string]any{"type": "string", "description": "Coolify application UUID."},
-				"connectionId": connectionProp,
-			},
-			"required":             []string{"uuid"},
-			"additionalProperties": false,
-		},
-		Call: h.toolCoolifyEnvsList,
-	})
-	h.Register(Tool{
-		Name:        "coolify_propose_set_env",
-		Description: "Propose creating or updating one environment variable on a Coolify application. Writes a durable proposal a human approves; makes no Coolify mutation. Give either secretRef (a gateway credential resolved at execution) or value (plain); a secret value is never stored in the proposal.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"requestId":       map[string]any{"type": "string"},
-				"applicationUuid": map[string]any{"type": "string"},
-				"key":             map[string]any{"type": "string"},
-				"secretRef":       map[string]any{"type": "string", "description": "Gateway credential id whose value is injected at execution."},
-				"value":           map[string]any{"type": "string", "description": "Plain value. Do not put a secret here."},
-				"isPreview":       map[string]any{"type": "boolean"},
-				"rationale":       map[string]any{"type": "string"},
-				"connectionId":    connectionProp,
-			},
-			"required":             []string{"requestId", "applicationUuid", "key", "rationale"},
-			"additionalProperties": false,
-		},
-		Write: true,
-		Call:  h.toolCoolifyProposeSetEnv,
-	})
-	h.Register(Tool{
-		Name:        "coolify_propose_delete_env",
-		Description: "Propose deleting one environment variable from a Coolify application. Writes a durable proposal a human approves; makes no Coolify mutation.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"requestId":       map[string]any{"type": "string"},
-				"applicationUuid": map[string]any{"type": "string"},
-				"envUuid":         map[string]any{"type": "string"},
-				"key":             map[string]any{"type": "string"},
-				"rationale":       map[string]any{"type": "string"},
-				"connectionId":    connectionProp,
-			},
-			"required":             []string{"requestId", "applicationUuid", "envUuid", "rationale"},
-			"additionalProperties": false,
-		},
-		Write: true,
-		Call:  h.toolCoolifyProposeDeleteEnv,
-	})
-	h.Register(Tool{
-		Name:        "coolify_propose_create_app",
-		Description: "Propose creating a Coolify application from a public repository. Writes a durable proposal a human approves; makes no Coolify mutation. Creation never auto-deploys (instant deploy, auto-deploy and previews are forced off); deploying it is a separate proposal.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"requestId":          map[string]any{"type": "string"},
-				"projectUuid":        map[string]any{"type": "string"},
-				"serverUuid":         map[string]any{"type": "string"},
-				"environmentName":    map[string]any{"type": "string"},
-				"environmentUuid":    map[string]any{"type": "string"},
-				"destinationUuid":    map[string]any{"type": "string"},
-				"gitRepository":      map[string]any{"type": "string"},
-				"gitBranch":          map[string]any{"type": "string"},
-				"buildPack":          map[string]any{"type": "string", "enum": []string{"nixpacks", "railpack", "static", "dockerfile", "dockercompose"}},
-				"baseDirectory":      map[string]any{"type": "string"},
-				"dockerfileLocation": map[string]any{"type": "string"},
-				"portsExposes":       map[string]any{"type": "string"},
-				"domains":            map[string]any{"type": "string"},
-				"name":               map[string]any{"type": "string"},
-				"rationale":          map[string]any{"type": "string"},
-				"connectionId":       connectionProp,
-			},
-			"required":             []string{"requestId", "projectUuid", "serverUuid", "gitRepository", "gitBranch", "buildPack", "rationale"},
-			"additionalProperties": false,
-		},
-		Write: true,
-		Call:  h.toolCoolifyProposeCreateApp,
-	})
-	h.Register(Tool{
-		Name:        "coolify_propose_delete_app",
-		Description: "Propose deleting a Coolify application. Writes a durable proposal a human approves; makes no Coolify mutation. Volumes and their data are only destroyed when deleteVolumes is true.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"requestId":       map[string]any{"type": "string"},
-				"applicationUuid": map[string]any{"type": "string"},
-				"deleteVolumes":   map[string]any{"type": "boolean", "description": "Destroys the application's volumes and their data. Defaults to false."},
-				"rationale":       map[string]any{"type": "string"},
-				"connectionId":    connectionProp,
-			},
-			"required":             []string{"requestId", "applicationUuid", "rationale"},
-			"additionalProperties": false,
-		},
-		Write: true,
-		Call:  h.toolCoolifyProposeDeleteApp,
-	})
-	h.Register(Tool{
-		Name:        "coolify_propose_create_db",
-		Description: "Propose creating a standalone Coolify database. Writes a durable proposal a human approves; makes no Coolify mutation. Coolify generates the credentials and they are never returned to a worker.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"requestId":       map[string]any{"type": "string"},
-				"engine":          map[string]any{"type": "string", "description": "Database engine, such as postgresql, mysql, mariadb, mongodb, redis, keydb, dragonfly, clickhouse."},
-				"projectUuid":     map[string]any{"type": "string"},
-				"serverUuid":      map[string]any{"type": "string"},
-				"name":            map[string]any{"type": "string"},
-				"environmentName": map[string]any{"type": "string"},
-				"environmentUuid": map[string]any{"type": "string"},
-				"image":           map[string]any{"type": "string"},
-				"rationale":       map[string]any{"type": "string"},
-				"connectionId":    connectionProp,
-			},
-			"required":             []string{"requestId", "engine", "projectUuid", "serverUuid", "rationale"},
-			"additionalProperties": false,
-		},
-		Write: true,
-		Call:  h.toolCoolifyProposeCreateDB,
-	})
-	h.Register(Tool{
-		Name:        "coolify_propose_delete_db",
-		Description: "Propose deleting a standalone Coolify database. Writes a durable proposal a human approves; makes no Coolify mutation. Volumes and their data are only destroyed when deleteVolumes is true.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"requestId":     map[string]any{"type": "string"},
-				"databaseUuid":  map[string]any{"type": "string"},
-				"deleteVolumes": map[string]any{"type": "boolean"},
-				"rationale":     map[string]any{"type": "string"},
-				"connectionId":  connectionProp,
-			},
-			"required":             []string{"requestId", "databaseUuid", "rationale"},
-			"additionalProperties": false,
-		},
-		Write: true,
-		Call:  h.toolCoolifyProposeDeleteDB,
-	})
-	h.Register(Tool{
-		Name:        "coolify_deployment_status",
-		Description: "Read the durable state of your own deployment proposal. Cannot approve, retry, or see the token.",
-		InputSchema: map[string]any{
-			"type":                 "object",
-			"properties":           map[string]any{"id": map[string]any{"type": "string"}},
-			"required":             []string{"id"},
-			"additionalProperties": false,
-		},
-		Call: h.toolCoolifyDeploymentStatus,
-	})
-	h.Register(Tool{
-		Name:        "coolify_logs_get",
-		Description: "Read the most recent log lines for one Coolify application. The line count is clamped to 1000. Bearer tokens and obvious password assignments are redacted on a best-effort basis, so the result is not guaranteed free of secrets. Read-only.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"uuid":         map[string]any{"type": "string", "description": "Coolify application UUID."},
-				"lines":        map[string]any{"type": "integer", "description": "Number of log lines to return. Defaults to 100 and is clamped to 1000."},
-				"connectionId": connectionProp,
-			},
-			"required":             []string{"uuid"},
-			"additionalProperties": false,
-		},
-		Call: h.toolCoolifyLogsGet,
+		Call:        h.toolCoolifyGlobalEnvList,
 	})
 }
 
-// CoolifyListing is the list result: one entry per connection, so a resource
-// reachable through two connections is visible as the duplicate it is.
-type CoolifyListing struct {
-	Connections []CoolifyConnection `json:"connections"`
-	Complete    bool                `json:"complete"`
-	Errors      []CoolifyError      `json:"errors"`
+// ---- server summary --------------------------------------------------------
+
+type coolifyServersListing struct {
+	Connections []coolifyConnectionSummary `json:"connections"`
+	Complete    bool                       `json:"complete"`
+	Errors      []coolifyError             `json:"errors"`
+	// Metrics reports the host-metrics read. It is separate from Complete and
+	// Errors: Complete means every Coolify connection was read, while a metrics
+	// problem only means the wireguard IP and the live free-port set may be
+	// missing.
+	Metrics *coolifyMetricsStatus `json:"metrics,omitempty"`
 }
 
-type CoolifyConnection struct {
-	ConnectionID string                `json:"connectionId"`
-	Name         string                `json:"name"`
-	Applications []coolify.Application `json:"applications,omitempty"`
-	Servers      []coolify.Server      `json:"servers,omitempty"`
-	Databases    []coolify.Database    `json:"databases,omitempty"`
-	Deployments  []coolify.Deployment  `json:"deployments,omitempty"`
+type coolifyMetricsStatus struct {
+	ConnectionID string `json:"connectionId,omitempty"`
+	Error        string `json:"error,omitempty"`
 }
 
-type CoolifyError struct {
+type coolifyConnectionSummary struct {
+	ConnectionID string              `json:"connectionId"`
+	Name         string              `json:"name"`
+	Projects     []coolify.Project   `json:"projects,omitempty"`
+	Servers      []coolifyServerView `json:"servers"`
+	Unmapped     []coolifyServerApp  `json:"unmappedApplications,omitempty"`
+}
+
+type coolifyServerView struct {
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	WireguardIP       string `json:"wireguardIp,omitempty"`
+	WireguardIPSource string `json:"wireguardIpSource,omitempty"`
+	// PublicIP is the public IPv4 read from host metrics, the DNS target. It
+	// comes from host_public_ip_info, an external lookup, a different series from
+	// WireguardIP. CoolifyIP is the address Coolify connects over, which may be
+	// internal. WireguardIP above is the internal address a compose writes.
+	// Neither Coolify's settings.public_ipv4 nor its server ip is used: the live
+	// host is the only source.
+	PublicIP       string `json:"publicIp,omitempty"`
+	PublicIPv6     string `json:"publicIpv6,omitempty"`
+	PublicIPSource string `json:"publicIpSource,omitempty"`
+	// PublicHost is a stable public hostname for the server, a CNAME target
+	// when no public IP is available (for example the primary server).
+	PublicHost         string               `json:"publicHost,omitempty"`
+	PublicHostSource   string               `json:"publicHostSource,omitempty"`
+	CoolifyIP          string               `json:"coolifyIp,omitempty"`
+	WildcardDomain     string               `json:"wildcardDomain,omitempty"`
+	IsCloudflareTunnel bool                 `json:"isCloudflareTunnel,omitempty"`
+	Reachable          bool                 `json:"reachable"`
+	Roles              []coolify.RoleConfig `json:"roles,omitempty"`
+	Capabilities       []string             `json:"capabilities,omitempty"`
+	Ports              coolifyServerPorts   `json:"ports"`
+	PortsSource        string               `json:"portsSource,omitempty"`
+	Applications       []coolifyServerApp   `json:"applications,omitempty"`
+}
+
+type coolifyServerPorts struct {
+	Range string            `json:"range,omitempty"`
+	Free  []string          `json:"free,omitempty"`
+	Used  []coolifyUsedPort `json:"used,omitempty"`
+}
+
+type coolifyUsedPort struct {
+	HostPort      int    `json:"hostPort"`
+	ContainerPort int    `json:"containerPort"`
+	Resource      string `json:"resource"`
+}
+
+type coolifyServerApp struct {
+	UUID        string           `json:"uuid"`
+	Name        string           `json:"name"`
+	Description string           `json:"description,omitempty"`
+	Repository  string           `json:"repository,omitempty"`
+	Branch      string           `json:"branch,omitempty"`
+	Commit      string           `json:"commit,omitempty"`
+	Status      string           `json:"status,omitempty"`
+	Domain      string           `json:"domain,omitempty"`
+	Ports       []coolifyAppPort `json:"ports,omitempty"`
+}
+
+type coolifyAppPort struct {
+	ContainerPort int `json:"containerPort"`
+	HostPort      int `json:"hostPort,omitempty"`
+}
+
+type coolifyGlobalEnvView struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Locked      bool   `json:"locked,omitempty"`
+}
+
+type coolifyGlobalEnvListing struct {
+	Connections []coolifyGlobalEnvConnection `json:"connections"`
+	Complete    bool                         `json:"complete"`
+	Errors      []coolifyError               `json:"errors"`
+}
+
+type coolifyGlobalEnvConnection struct {
+	ConnectionID string                 `json:"connectionId"`
+	Name         string                 `json:"name"`
+	Variables    []coolifyGlobalEnvView `json:"variables"`
+}
+
+type coolifyError struct {
 	ConnectionID string `json:"connectionId"`
 	Message      string `json:"message"`
 }
 
-// coolifyConnections returns the Coolify secrets this worker may use. A
-// connection with no visible secret is not an error: it is simply not this
-// worker's to see. The token is gateway-only, so scope is checked without
-// asking whether the worker could be handed a placeholder.
+func (h *Handler) toolCoolifyServersList(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	if err := coolifyNoArgs(args); err != nil {
+		return nil, err
+	}
+	if rpcErr := h.coolifyCaller(caller); rpcErr != nil {
+		return nil, rpcErr
+	}
+	out := &coolifyServersListing{Complete: true, Errors: []coolifyError{}}
+	ctx, cancel := context.WithTimeout(context.Background(), coolify.Timeout)
+	defer cancel()
+	conns := h.coolifyConnections(caller)
+	// Host metrics are best effort. A missing or ambiguous Grafana connection,
+	// or a failed read, degrades only the wireguard IP and the live port set;
+	// the Coolify summary is still returned. Complete means every Coolify
+	// connection was read, so a metrics problem is reported here and never in
+	// Complete.
+	session, metricsConn, metricsNote := h.bestEffortGrafanaSession(caller)
+	if len(conns) > 0 {
+		status := &coolifyMetricsStatus{}
+		if session != nil {
+			status.ConnectionID = metricsConn.ID
+		} else {
+			status.Error = "host metrics unavailable: " + metricsNote
+		}
+		out.Metrics = status
+	}
+	for _, rec := range conns {
+		cfg, err := rec.Coolify.Normalize()
+		if err != nil {
+			out.Complete = false
+			out.Errors = append(out.Errors, coolifyError{rec.ID, err.Error()})
+			continue
+		}
+		conn := coolifyConnectionSummary{ConnectionID: rec.ID, Name: rec.Name}
+		servers, err := coolify.ListServers(ctx, h.CoolifyHTTPClient, cfg, rec.Value)
+		if err != nil {
+			out.Complete = false
+			out.Errors = append(out.Errors, coolifyError{rec.ID, err.Error()})
+			continue
+		}
+		var metrics map[string]hostMetrics
+		metricsRead := false
+		if session != nil {
+			if m, merr := fetchHostMetrics(ctx, session, servers); merr == nil {
+				metrics, metricsRead = m, true
+			} else if out.Metrics != nil && out.Metrics.Error == "" {
+				out.Metrics.Error = "host metrics could not be read: " + merr.Error()
+			}
+		}
+		if projects, perr := coolify.ListProjects(ctx, h.CoolifyHTTPClient, cfg, rec.Value); perr == nil {
+			conn.Projects = projects
+		}
+		// The applications are grouped by their server. The application JSON
+		// exposes only a destination id, not a server id, so the mapping comes
+		// from each server's resource list. An application the reader cannot place
+		// is kept in Unmapped rather than dropped.
+		byServer := map[string][]coolifyServerApp{}
+		unknown := []coolifyServerApp{}
+		appServer := map[string]string{}
+		for _, srv := range servers {
+			resources, rerr := coolify.ListServerResources(ctx, h.CoolifyHTTPClient, cfg, rec.Value, srv.UUID)
+			if rerr != nil {
+				continue
+			}
+			for _, res := range resources {
+				if strings.TrimSpace(res.UUID) != "" {
+					appServer[res.UUID] = srv.UUID
+				}
+			}
+		}
+		if apps, aerr := coolify.ListApplications(ctx, h.CoolifyHTTPClient, cfg, rec.Value); aerr == nil {
+			for _, app := range apps {
+				view := serverAppView(app)
+				if serverID, ok := appServer[app.UUID]; ok {
+					byServer[serverID] = append(byServer[serverID], view)
+					continue
+				}
+				unknown = append(unknown, view)
+			}
+		}
+		for _, srv := range servers {
+			apps := byServer[srv.UUID]
+			sort.Slice(apps, func(i, j int) bool { return apps[i].Name < apps[j].Name })
+			// The public and wireguard addresses are both read from host metrics:
+			// the public one is the DNS target, the wireguard one is the internal
+			// address a worker writes into a compose.
+			view := coolifyServerView{
+				ID: srv.UUID, Name: srv.Name, Reachable: srv.UnreachableCount == 0,
+				CoolifyIP: srv.IP, PublicIPv6: srv.PublicIPv6,
+				WildcardDomain: srv.WildcardDomain, IsCloudflareTunnel: srv.IsCloudflareTunnel,
+			}
+			if topo, ok := cfg.ServerTopology(srv.UUID); ok {
+				view.Roles = topo.Roles
+				view.Capabilities = roleNames(topo.Roles)
+			}
+			if m, ok := metrics[srv.UUID]; ok {
+				view.PortsSource = "metrics"
+				view.Ports.Range = m.Range
+				view.Ports.Free = m.FreeRanges
+				view.Ports.Used = fillUsedFromApps(m.UsedPorts, apps)
+				if m.WireguardIP != "" {
+					view.WireguardIP = m.WireguardIP
+					view.WireguardIPSource = "metrics"
+				} else {
+					view.WireguardIPSource = "absent"
+				}
+				// The public IP is read from host metrics, from a different series
+				// than the wireguard IP: host_public_ip_info, an external lookup.
+				// An absent series means the lookup failed. Coolify's
+				// settings.public_ipv4 and its server ip are deliberately not used,
+				// so a stale setting cannot become a DNS target.
+				if m.PublicIP != "" {
+					view.PublicIP = m.PublicIP
+					view.PublicIPSource = "metrics"
+				} else {
+					view.PublicIPSource = "absent"
+				}
+			} else {
+				if metricsRead {
+					// The query succeeded but the exporter reported nothing for
+					// this server: its addresses are absent, not empty.
+					view.WireguardIPSource = "absent"
+					view.PublicIPSource = "absent"
+				}
+				if topo, ok := cfg.ServerTopology(srv.UUID); ok {
+					// The operator-declared range is the fallback when no host metrics
+					// are available for this server.
+					if lo, hi, rerr := coolify.ParsePortRange(topo.PortRange); rerr == nil {
+						view.PortsSource = "coolify"
+						view.Ports.Range = topo.PortRange
+						used := []int{}
+						seen := map[int]bool{}
+						for i := range apps {
+							for _, p := range apps[i].Ports {
+								if p.HostPort > 0 && !seen[p.HostPort] {
+									seen[p.HostPort] = true
+									used = append(used, p.HostPort)
+								}
+							}
+						}
+						sort.Ints(used)
+						for _, p := range used {
+							host, container := p, 0
+							for _, app := range apps {
+								for _, port := range app.Ports {
+									if port.HostPort == p {
+										container = port.ContainerPort
+									}
+								}
+							}
+							view.Ports.Used = append(view.Ports.Used, coolifyUsedPort{HostPort: host, ContainerPort: container})
+						}
+						view.Ports.Free = coolify.FreePortRanges(lo, hi, used)
+					}
+				}
+			}
+			// A server the metrics report no public IP for may still be reached by
+			// a stable public name, which is a CNAME target.
+			if view.PublicIP == "" {
+				if host := coolify.ServerHost(srv.IP); host != "" {
+					view.PublicHost = host
+					view.PublicHostSource = "serverHost"
+				}
+			}
+			view.Applications = apps
+			conn.Servers = append(conn.Servers, view)
+		}
+		conn.Unmapped = unknown
+		out.Connections = append(out.Connections, conn)
+	}
+	return out, nil
+}
+
+// fillUsedFromApps adds the container port and the resource name to each
+// metrics-used host port when a Coolify application publishes the same host
+// port. The metrics are the source of truth for which ports are taken; the
+// application mapping only supplies the container side.
+func fillUsedFromApps(used []coolifyUsedPort, apps []coolifyServerApp) []coolifyUsedPort {
+	out := make([]coolifyUsedPort, len(used))
+	copy(out, used)
+	for i := range out {
+		for _, app := range apps {
+			matched := false
+			for _, p := range app.Ports {
+				if p.HostPort == out[i].HostPort && p.HostPort != 0 {
+					out[i].ContainerPort = p.ContainerPort
+					out[i].Resource = app.Name
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+	}
+	return out
+}
+
+// serverAppView flattens one application. Published ports come from the
+// mappings; exposed container ports without a mapping are added so a planner
+// sees the container's real listener.
+func serverAppView(app coolify.Application) coolifyServerApp {
+	view := coolifyServerApp{
+		UUID: app.UUID, Name: app.Name, Description: app.Description, Repository: app.GitRepository,
+		Branch: app.GitBranch, Commit: app.GitCommitSHA, Status: app.Status, Domain: app.FQDN,
+	}
+	mapped := map[int]bool{}
+	for _, m := range coolify.ParsePortMappings(app.PortsMappings) {
+		mapped[m.ContainerPort] = true
+		view.Ports = append(view.Ports, coolifyAppPort{ContainerPort: m.ContainerPort, HostPort: m.HostPort})
+	}
+	for _, p := range coolify.ParsePortsExposes(app.PortsExposes) {
+		if !mapped[p] {
+			mapped[p] = true
+			view.Ports = append(view.Ports, coolifyAppPort{ContainerPort: p})
+		}
+	}
+	sort.Slice(view.Ports, func(i, j int) bool { return view.Ports[i].ContainerPort < view.Ports[j].ContainerPort })
+	return view
+}
+
+func roleNames(roles []coolify.RoleConfig) []string {
+	out := []string{}
+	for _, r := range roles {
+		if name := strings.TrimSpace(r.Name); name != "" {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (h *Handler) toolCoolifyGlobalEnvList(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	if err := coolifyNoArgs(args); err != nil {
+		return nil, err
+	}
+	if rpcErr := h.coolifyCaller(caller); rpcErr != nil {
+		return nil, rpcErr
+	}
+	out := &coolifyGlobalEnvListing{Complete: true, Errors: []coolifyError{}}
+	ctx, cancel := context.WithTimeout(context.Background(), coolify.Timeout)
+	defer cancel()
+	for _, rec := range h.coolifyConnections(caller) {
+		cfg, err := rec.Coolify.Normalize()
+		if err != nil {
+			out.Complete = false
+			out.Errors = append(out.Errors, coolifyError{rec.ID, err.Error()})
+			continue
+		}
+		envs, err := coolify.ListTeamEnvs(ctx, h.CoolifyHTTPClient, cfg, rec.Value)
+		if err != nil {
+			out.Complete = false
+			out.Errors = append(out.Errors, coolifyError{rec.ID, err.Error()})
+			continue
+		}
+		conn := coolifyGlobalEnvConnection{ConnectionID: rec.ID, Name: rec.Name, Variables: []coolifyGlobalEnvView{}}
+		for _, e := range envs {
+			conn.Variables = append(conn.Variables, coolifyGlobalEnvView{Name: e.Key, Description: e.Comment, Locked: e.IsShownOnce})
+		}
+		out.Connections = append(out.Connections, conn)
+	}
+	return out, nil
+}
+
+// ---- connection plumbing ---------------------------------------------------
+
 func (h *Handler) coolifyConnections(caller store.WorkerRec) []store.SecretRec {
 	if h.Store == nil {
 		return nil
@@ -360,9 +422,6 @@ func (h *Handler) coolifyConnections(caller store.WorkerRec) []store.SecretRec {
 	return out
 }
 
-// coolifyConnectionFor resolves the connection to use. An explicit id must be
-// one the worker may use; otherwise exactly one connection must be visible,
-// because guessing between two instances would read the wrong infrastructure.
 func (h *Handler) coolifyConnectionFor(caller store.WorkerRec, connectionID string) (store.SecretRec, *rpcError) {
 	conns := h.coolifyConnections(caller)
 	if connectionID != "" {
@@ -383,562 +442,6 @@ func (h *Handler) coolifyConnectionFor(caller store.WorkerRec, connectionID stri
 	}
 }
 
-// coolifyList runs one read across every connection this worker may use. A
-// failing connection is reported and does not hide the others.
-func (h *Handler) coolifyList(caller store.WorkerRec, args json.RawMessage, fill func(context.Context, coolify.Config, string, *CoolifyConnection) error) (*CoolifyListing, *rpcError) {
-	if err := coolifyNoArgs(args); err != nil {
-		return nil, err
-	}
-	if caller.InternetDisabled {
-		return nil, &rpcError{Code: codeServer, Message: "internet access is disabled for this worker"}
-	}
-	if h.Store == nil {
-		return nil, &rpcError{Code: codeInternal, Message: "Coolify access unavailable"}
-	}
-	out := &CoolifyListing{Complete: true, Errors: []CoolifyError{}}
-	ctx, cancel := context.WithTimeout(context.Background(), coolify.Timeout)
-	defer cancel()
-	for _, rec := range h.coolifyConnections(caller) {
-		cfg, err := rec.Coolify.Normalize()
-		if err != nil {
-			out.Complete = false
-			out.Errors = append(out.Errors, CoolifyError{rec.ID, err.Error()})
-			continue
-		}
-		conn := CoolifyConnection{ConnectionID: rec.ID, Name: rec.Name}
-		if err := fill(ctx, cfg, rec.Value, &conn); err != nil {
-			out.Complete = false
-			out.Errors = append(out.Errors, CoolifyError{rec.ID, err.Error()})
-			continue
-		}
-		out.Connections = append(out.Connections, conn)
-	}
-	return out, nil
-}
-
-func (h *Handler) toolCoolifyApplicationsList(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	return h.coolifyList(caller, args, func(ctx context.Context, cfg coolify.Config, token string, conn *CoolifyConnection) error {
-		apps, err := coolify.ListApplications(ctx, h.CoolifyHTTPClient, cfg, token)
-		if err != nil {
-			return err
-		}
-		conn.Applications = apps
-		return nil
-	})
-}
-
-func (h *Handler) toolCoolifyServersList(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	return h.coolifyList(caller, args, func(ctx context.Context, cfg coolify.Config, token string, conn *CoolifyConnection) error {
-		servers, err := coolify.ListServers(ctx, h.CoolifyHTTPClient, cfg, token)
-		if err != nil {
-			return err
-		}
-		conn.Servers = servers
-		return nil
-	})
-}
-
-func (h *Handler) toolCoolifyDatabasesList(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	return h.coolifyList(caller, args, func(ctx context.Context, cfg coolify.Config, token string, conn *CoolifyConnection) error {
-		databases, err := coolify.ListDatabases(ctx, h.CoolifyHTTPClient, cfg, token)
-		if err != nil {
-			return err
-		}
-		conn.Databases = databases
-		return nil
-	})
-}
-
-func (h *Handler) toolCoolifyDeploymentsList(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	return h.coolifyList(caller, args, func(ctx context.Context, cfg coolify.Config, token string, conn *CoolifyConnection) error {
-		deployments, err := coolify.ListDeployments(ctx, h.CoolifyHTTPClient, cfg, token)
-		if err != nil {
-			return err
-		}
-		conn.Deployments = deployments
-		return nil
-	})
-}
-
-func (h *Handler) toolCoolifyApplicationGet(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	var in struct {
-		UUID         string `json:"uuid"`
-		ConnectionID string `json:"connectionId"`
-	}
-	if err := coolifyArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(in.UUID) == "" {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "uuid is required"}
-	}
-	if rpcErr := h.coolifyCaller(caller); rpcErr != nil {
-		return nil, rpcErr
-	}
-	rec, rpcErr := h.coolifyConnectionFor(caller, in.ConnectionID)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
-	cfg, err := rec.Coolify.Normalize()
-	if err != nil {
-		return nil, &rpcError{Code: codeServer, Message: err.Error()}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), coolify.Timeout)
-	defer cancel()
-	app, err := coolify.GetApplication(ctx, h.CoolifyHTTPClient, cfg, rec.Value, in.UUID)
-	if err != nil {
-		return nil, &rpcError{Code: codeServer, Message: err.Error()}
-	}
-	return app, nil
-}
-
-func (h *Handler) toolCoolifyDeploymentGet(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	var in struct {
-		UUID         string `json:"uuid"`
-		ConnectionID string `json:"connectionId"`
-	}
-	if err := coolifyArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(in.UUID) == "" {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "uuid is required"}
-	}
-	if rpcErr := h.coolifyCaller(caller); rpcErr != nil {
-		return nil, rpcErr
-	}
-	rec, rpcErr := h.coolifyConnectionFor(caller, in.ConnectionID)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
-	cfg, err := rec.Coolify.Normalize()
-	if err != nil {
-		return nil, &rpcError{Code: codeServer, Message: err.Error()}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), coolify.Timeout)
-	defer cancel()
-	deployment, err := coolify.GetDeployment(ctx, h.CoolifyHTTPClient, cfg, rec.Value, in.UUID)
-	if err != nil {
-		return nil, &rpcError{Code: codeServer, Message: err.Error()}
-	}
-	return deployment, nil
-}
-
-func (h *Handler) toolCoolifyLogsGet(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	var in struct {
-		UUID         string `json:"uuid"`
-		Lines        int    `json:"lines"`
-		ConnectionID string `json:"connectionId"`
-	}
-	if err := coolifyArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(in.UUID) == "" {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "uuid is required"}
-	}
-	if rpcErr := h.coolifyCaller(caller); rpcErr != nil {
-		return nil, rpcErr
-	}
-	rec, rpcErr := h.coolifyConnectionFor(caller, in.ConnectionID)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
-	cfg, err := rec.Coolify.Normalize()
-	if err != nil {
-		return nil, &rpcError{Code: codeServer, Message: err.Error()}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), coolify.Timeout)
-	defer cancel()
-	logs, err := coolify.ApplicationLogs(ctx, h.CoolifyHTTPClient, cfg, rec.Value, in.UUID, in.Lines)
-	if err != nil {
-		return nil, &rpcError{Code: codeServer, Message: err.Error()}
-	}
-	return logs, nil
-}
-
-func (h *Handler) toolCoolifyProposeDeploy(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	var in struct {
-		RequestID       string `json:"requestId"`
-		ApplicationUUID string `json:"applicationUuid"`
-		Commit          string `json:"commit"`
-		Rationale       string `json:"rationale"`
-		Force           bool   `json:"force"`
-		ConnectionID    string `json:"connectionId"`
-	}
-	if err := coolifyArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(in.ApplicationUUID) == "" || strings.TrimSpace(in.Commit) == "" {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "applicationUuid and commit are required"}
-	}
-	if rpcErr := h.coolifyCaller(caller); rpcErr != nil {
-		return nil, rpcErr
-	}
-	rec, rpcErr := h.coolifyConnectionFor(caller, in.ConnectionID)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
-	cfg, err := rec.Coolify.Normalize()
-	if err != nil {
-		return nil, &rpcError{Code: codeServer, Message: err.Error()}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), coolify.Timeout)
-	defer cancel()
-	// Read the application so the proposal pins verified state, not a
-	// worker-supplied revision.
-	app, err := coolify.GetApplication(ctx, h.CoolifyHTTPClient, cfg, rec.Value, in.ApplicationUUID)
-	if err != nil {
-		return nil, &rpcError{Code: codeServer, Message: err.Error()}
-	}
-	if !strings.EqualFold(app.GitCommitSHA, strings.TrimSpace(in.Commit)) {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "the application is configured for a different commit; propose the deployed commit or set it first"}
-	}
-	target, err := json.Marshal(map[string]any{
-		"applicationUuid": app.UUID,
-		"commit":          app.GitCommitSHA,
-		"revision":        app.Revision,
-		"force":           in.Force,
-	})
-	if err != nil {
-		return nil, &rpcError{Code: codeInternal, Message: "could not build the deployment proposal"}
-	}
-	proposal, created, err := h.Store.ProposeExternalAction(caller, store.ProviderCoolify, store.ActionDeploy, in.RequestID, rec.ID, target, in.Rationale)
-	if err != nil {
-		return nil, &rpcError{Code: codeServer, Message: err.Error()}
-	}
-	_ = created
-	return coolifyDeploymentView(proposal), nil
-}
-
-func (h *Handler) toolCoolifyDeploymentStatus(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	var in struct {
-		ID string `json:"id"`
-	}
-	if err := coolifyArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if h.Store == nil {
-		return nil, &rpcError{Code: codeInternal, Message: "Coolify access unavailable"}
-	}
-	rec, ok := h.Store.ExternalAction(in.ID)
-	if !ok || rec.Worker != caller.Name || rec.Provider != store.ProviderCoolify {
-		return nil, &rpcError{Code: codeServer, Message: "deployment request not found"}
-	}
-	return coolifyDeploymentView(rec), nil
-}
-
-func (h *Handler) toolCoolifyProposeRestart(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	var in struct {
-		RequestID       string `json:"requestId"`
-		ApplicationUUID string `json:"applicationUuid"`
-		Rationale       string `json:"rationale"`
-		ConnectionID    string `json:"connectionId"`
-	}
-	if err := coolifyArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(in.ApplicationUUID) == "" {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "applicationUuid is required"}
-	}
-	return h.proposeCoolifyAction(caller, store.ActionRestart, in.RequestID, in.ConnectionID, in.Rationale, func(app coolify.Application) (map[string]any, error) {
-		return map[string]any{"applicationUuid": app.UUID}, nil
-	}, in.ApplicationUUID)
-}
-
-func (h *Handler) toolCoolifyProposeCancel(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	var in struct {
-		RequestID      string `json:"requestId"`
-		DeploymentUUID string `json:"deploymentUuid"`
-		Rationale      string `json:"rationale"`
-		ConnectionID   string `json:"connectionId"`
-	}
-	if err := coolifyArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(in.DeploymentUUID) == "" {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "deploymentUuid is required"}
-	}
-	return h.proposeCoolifyAction(caller, store.ActionCancel, in.RequestID, in.ConnectionID, in.Rationale, func(coolify.Application) (map[string]any, error) {
-		return map[string]any{"deploymentUuid": in.DeploymentUUID}, nil
-	}, "")
-}
-
-func (h *Handler) toolCoolifyProposeSetCommit(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	var in struct {
-		RequestID       string `json:"requestId"`
-		ApplicationUUID string `json:"applicationUuid"`
-		Commit          string `json:"commit"`
-		Rationale       string `json:"rationale"`
-		ConnectionID    string `json:"connectionId"`
-	}
-	if err := coolifyArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(in.ApplicationUUID) == "" || strings.TrimSpace(in.Commit) == "" {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "applicationUuid and commit are required"}
-	}
-	return h.proposeCoolifyAction(caller, store.ActionSetCommit, in.RequestID, in.ConnectionID, in.Rationale, func(app coolify.Application) (map[string]any, error) {
-		return map[string]any{"applicationUuid": app.UUID, "commit": strings.TrimSpace(in.Commit)}, nil
-	}, in.ApplicationUUID)
-}
-
-// proposeCoolifyAction resolves the connection, optionally reads the
-// application to pin verified state, builds the provider target, and stores a
-// proposal. It performs no mutation.
-func (h *Handler) proposeCoolifyAction(caller store.WorkerRec, action, requestID, connectionID, rationale string, target func(coolify.Application) (map[string]any, error), applicationUUID string) (any, *rpcError) {
-	if rpcErr := h.coolifyCaller(caller); rpcErr != nil {
-		return nil, rpcErr
-	}
-	rec, rpcErr := h.coolifyConnectionFor(caller, connectionID)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
-	cfg, err := rec.Coolify.Normalize()
-	if err != nil {
-		return nil, &rpcError{Code: codeServer, Message: err.Error()}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), coolify.Timeout)
-	defer cancel()
-	app := coolify.Application{}
-	if strings.TrimSpace(applicationUUID) != "" {
-		app, err = coolify.GetApplication(ctx, h.CoolifyHTTPClient, cfg, rec.Value, applicationUUID)
-		if err != nil {
-			return nil, &rpcError{Code: codeServer, Message: err.Error()}
-		}
-	}
-	fields, err := target(app)
-	if err != nil {
-		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
-	}
-	body, err := json.Marshal(fields)
-	if err != nil {
-		return nil, &rpcError{Code: codeInternal, Message: "could not build the proposal"}
-	}
-	proposal, _, err := h.Store.ProposeExternalAction(caller, store.ProviderCoolify, action, requestID, rec.ID, body, rationale)
-	if err != nil {
-		return nil, &rpcError{Code: codeServer, Message: err.Error()}
-	}
-	return coolifyDeploymentView(proposal), nil
-}
-
-func (h *Handler) toolCoolifyEnvsList(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	var in struct {
-		UUID         string `json:"uuid"`
-		ConnectionID string `json:"connectionId"`
-	}
-	if err := coolifyArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(in.UUID) == "" {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "uuid is required"}
-	}
-	if rpcErr := h.coolifyCaller(caller); rpcErr != nil {
-		return nil, rpcErr
-	}
-	rec, rpcErr := h.coolifyConnectionFor(caller, in.ConnectionID)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
-	cfg, err := rec.Coolify.Normalize()
-	if err != nil {
-		return nil, &rpcError{Code: codeServer, Message: err.Error()}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), coolify.Timeout)
-	defer cancel()
-	envs, err := coolify.ListEnvs(ctx, h.CoolifyHTTPClient, cfg, rec.Value, in.UUID)
-	if err != nil {
-		return nil, &rpcError{Code: codeServer, Message: err.Error()}
-	}
-	return map[string]any{"connectionId": rec.ID, "applicationUuid": in.UUID, "variables": envs}, nil
-}
-
-func (h *Handler) toolCoolifyProposeSetEnv(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	var in struct {
-		RequestID       string `json:"requestId"`
-		ApplicationUUID string `json:"applicationUuid"`
-		Key             string `json:"key"`
-		SecretRef       string `json:"secretRef"`
-		Value           string `json:"value"`
-		IsPreview       bool   `json:"isPreview"`
-		Rationale       string `json:"rationale"`
-		ConnectionID    string `json:"connectionId"`
-	}
-	if err := coolifyArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(in.ApplicationUUID) == "" || strings.TrimSpace(in.Key) == "" {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "applicationUuid and key are required"}
-	}
-	// A referenced secret must be one this worker is already allowed to use, so
-	// it cannot name an unrelated credential and have the gateway inject it.
-	if ref := strings.TrimSpace(in.SecretRef); ref != "" {
-		if h.Store == nil {
-			return nil, &rpcError{Code: codeInternal, Message: "secret reference unavailable"}
-		}
-		secret, ok := h.Store.SecretByID(ref)
-		if !ok || !h.Store.SecretAssignedToWorker(secret, caller.Slug) {
-			return nil, &rpcError{Code: codeInvalidParams, Message: "the referenced secret is not available to this worker"}
-		}
-	}
-	return h.proposeCoolifyAction(caller, store.ActionSetEnv, in.RequestID, in.ConnectionID, in.Rationale, func(app coolify.Application) (map[string]any, error) {
-		return map[string]any{"applicationUuid": app.UUID, "key": in.Key, "secretRef": in.SecretRef, "value": in.Value, "isPreview": in.IsPreview}, nil
-	}, in.ApplicationUUID)
-}
-
-func (h *Handler) toolCoolifyProposeDeleteEnv(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	var in struct {
-		RequestID       string `json:"requestId"`
-		ApplicationUUID string `json:"applicationUuid"`
-		EnvUUID         string `json:"envUuid"`
-		Key             string `json:"key"`
-		Rationale       string `json:"rationale"`
-		ConnectionID    string `json:"connectionId"`
-	}
-	if err := coolifyArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(in.ApplicationUUID) == "" || strings.TrimSpace(in.EnvUUID) == "" {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "applicationUuid and envUuid are required"}
-	}
-	return h.proposeCoolifyAction(caller, store.ActionDeleteEnv, in.RequestID, in.ConnectionID, in.Rationale, func(app coolify.Application) (map[string]any, error) {
-		return map[string]any{"applicationUuid": app.UUID, "envUuid": in.EnvUUID, "key": in.Key}, nil
-	}, in.ApplicationUUID)
-}
-
-func (h *Handler) toolCoolifyProposeCreateApp(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	var in struct {
-		RequestID          string `json:"requestId"`
-		ProjectUUID        string `json:"projectUuid"`
-		ServerUUID         string `json:"serverUuid"`
-		EnvironmentName    string `json:"environmentName"`
-		EnvironmentUUID    string `json:"environmentUuid"`
-		DestinationUUID    string `json:"destinationUuid"`
-		GitRepository      string `json:"gitRepository"`
-		GitBranch          string `json:"gitBranch"`
-		BuildPack          string `json:"buildPack"`
-		BaseDirectory      string `json:"baseDirectory"`
-		DockerfileLocation string `json:"dockerfileLocation"`
-		PortsExposes       string `json:"portsExposes"`
-		Domains            string `json:"domains"`
-		Name               string `json:"name"`
-		Rationale          string `json:"rationale"`
-		ConnectionID       string `json:"connectionId"`
-	}
-	if err := coolifyArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(in.ProjectUUID) == "" || strings.TrimSpace(in.ServerUUID) == "" ||
-		strings.TrimSpace(in.GitRepository) == "" || strings.TrimSpace(in.GitBranch) == "" || strings.TrimSpace(in.BuildPack) == "" {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "projectUuid, serverUuid, gitRepository, gitBranch and buildPack are required"}
-	}
-	return h.proposeCoolifyAction(caller, store.ActionCreateApp, in.RequestID, in.ConnectionID, in.Rationale, func(coolify.Application) (map[string]any, error) {
-		return map[string]any{
-			"projectUuid": in.ProjectUUID, "serverUuid": in.ServerUUID, "environmentName": in.EnvironmentName,
-			"environmentUuid": in.EnvironmentUUID, "destinationUuid": in.DestinationUUID,
-			"gitRepository": in.GitRepository, "gitBranch": in.GitBranch, "buildPack": in.BuildPack,
-			"baseDirectory": in.BaseDirectory, "dockerfileLocation": in.DockerfileLocation,
-			"portsExposes": in.PortsExposes, "domains": in.Domains, "name": in.Name,
-		}, nil
-	}, "")
-}
-
-func (h *Handler) toolCoolifyProposeDeleteApp(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	var in struct {
-		RequestID       string `json:"requestId"`
-		ApplicationUUID string `json:"applicationUuid"`
-		DeleteVolumes   bool   `json:"deleteVolumes"`
-		Rationale       string `json:"rationale"`
-		ConnectionID    string `json:"connectionId"`
-	}
-	if err := coolifyArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(in.ApplicationUUID) == "" {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "applicationUuid is required"}
-	}
-	return h.proposeCoolifyAction(caller, store.ActionDeleteApp, in.RequestID, in.ConnectionID, in.Rationale, func(app coolify.Application) (map[string]any, error) {
-		return map[string]any{"applicationUuid": app.UUID, "deleteVolumes": in.DeleteVolumes}, nil
-	}, in.ApplicationUUID)
-}
-
-func (h *Handler) toolCoolifyProposeCreateDB(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	var in struct {
-		RequestID       string `json:"requestId"`
-		Engine          string `json:"engine"`
-		ProjectUUID     string `json:"projectUuid"`
-		ServerUUID      string `json:"serverUuid"`
-		Name            string `json:"name"`
-		EnvironmentName string `json:"environmentName"`
-		EnvironmentUUID string `json:"environmentUuid"`
-		Image           string `json:"image"`
-		Rationale       string `json:"rationale"`
-		ConnectionID    string `json:"connectionId"`
-	}
-	if err := coolifyArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(in.Engine) == "" || strings.TrimSpace(in.ProjectUUID) == "" || strings.TrimSpace(in.ServerUUID) == "" {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "engine, projectUuid and serverUuid are required"}
-	}
-	return h.proposeCoolifyAction(caller, store.ActionCreateDB, in.RequestID, in.ConnectionID, in.Rationale, func(coolify.Application) (map[string]any, error) {
-		return map[string]any{
-			"engine": in.Engine, "projectUuid": in.ProjectUUID, "serverUuid": in.ServerUUID,
-			"name": in.Name, "environmentName": in.EnvironmentName, "environmentUuid": in.EnvironmentUUID, "image": in.Image,
-		}, nil
-	}, "")
-}
-
-func (h *Handler) toolCoolifyProposeDeleteDB(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
-	var in struct {
-		RequestID     string `json:"requestId"`
-		DatabaseUUID  string `json:"databaseUuid"`
-		DeleteVolumes bool   `json:"deleteVolumes"`
-		Rationale     string `json:"rationale"`
-		ConnectionID  string `json:"connectionId"`
-	}
-	if err := coolifyArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(in.DatabaseUUID) == "" {
-		return nil, &rpcError{Code: codeInvalidParams, Message: "databaseUuid is required"}
-	}
-	return h.proposeCoolifyAction(caller, store.ActionDeleteDB, in.RequestID, in.ConnectionID, in.Rationale, func(coolify.Application) (map[string]any, error) {
-		return map[string]any{"databaseUuid": in.DatabaseUUID, "deleteVolumes": in.DeleteVolumes}, nil
-	}, "")
-}
-
-// coolifyDeploymentView is the worker-facing shape of a deployment proposal:
-// the pinned target, its state, and the provider result. No token, no raw
-// provider object.
-func coolifyDeploymentView(rec store.ExternalActionRec) map[string]any {
-	var target struct {
-		ApplicationUUID string `json:"applicationUuid"`
-		Commit          string `json:"commit"`
-		Revision        string `json:"revision"`
-		DeploymentUUID  string `json:"deploymentUuid"`
-	}
-	_ = json.Unmarshal(rec.Target, &target)
-	var result struct {
-		DeploymentUUID string `json:"deploymentUuid"`
-	}
-	_ = json.Unmarshal(rec.Result, &result)
-	if result.DeploymentUUID == "" {
-		result.DeploymentUUID = target.DeploymentUUID
-	}
-	return map[string]any{
-		"id":              rec.ID,
-		"action":          rec.Action,
-		"status":          rec.Status,
-		"applicationUuid": target.ApplicationUUID,
-		"commit":          target.Commit,
-		"revision":        target.Revision,
-		"deploymentUuid":  result.DeploymentUUID,
-		"retryable":       rec.Retryable,
-		"error":           rec.Error,
-		"createdAt":       rec.CreatedAt,
-		"updatedAt":       rec.UpdatedAt,
-	}
-}
-
-// coolifyCaller applies the checks every single-resource Coolify tool needs.
 func (h *Handler) coolifyCaller(caller store.WorkerRec) *rpcError {
 	if caller.InternetDisabled {
 		return &rpcError{Code: codeServer, Message: "internet access is disabled for this worker"}
@@ -949,8 +452,6 @@ func (h *Handler) coolifyCaller(caller store.WorkerRec) *rpcError {
 	return nil
 }
 
-// coolifyNoArgs rejects arguments on a tool that takes none. A silently
-// ignored field is a typo the caller would never learn about.
 func coolifyNoArgs(raw json.RawMessage) *rpcError {
 	if len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return nil
@@ -962,8 +463,6 @@ func coolifyNoArgs(raw json.RawMessage) *rpcError {
 	return nil
 }
 
-// coolifyArgs decodes tool arguments strictly: an unknown field is a typo, and
-// silently ignoring it would drop a uuid or a connection id.
 func coolifyArgs(raw json.RawMessage, out any) *rpcError {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()

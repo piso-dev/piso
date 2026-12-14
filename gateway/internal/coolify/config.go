@@ -36,6 +36,35 @@ type Config struct {
 	BaseURL string `json:"baseURL"`
 	// Hints are operator-provided capability notes, unverified by piso.
 	Hints map[string]string `json:"hints,omitempty"`
+	// Servers is the operator-declared topology for this connection: the roles
+	// each server plays, each with the operator's explanation, and the name of
+	// the team shared variable that carries its internal IP. Neither exists at
+	// Coolify, so they ride with the connection bundle and reach every gateway.
+	// The variable's value lives at Coolify; only its name is recorded here.
+	Servers []ServerConfig `json:"servers,omitempty"`
+}
+
+// ServerConfig is the Piso-side view of one Coolify server's place in the
+// deployment topology. UUID identifies the Coolify server; Roles and PortRange
+// are Piso metadata that Coolify does not model. The internal IP is not stored
+// here: the server summary reads it from host metrics.
+type ServerConfig struct {
+	UUID  string       `json:"uuid"`
+	Roles []RoleConfig `json:"roles,omitempty"`
+	// PortRange is the operator-declared range of host ports this server may
+	// use, for example "8000-8999" or "9000". It is Piso metadata, not a
+	// Coolify field, and it is the fallback the server summary uses when host
+	// metrics are not available. Empty means no range is declared and free
+	// ports are not reported.
+	PortRange string `json:"portRange,omitempty"`
+}
+
+// RoleConfig is one role a server plays, with the operator's explanation of
+// what it means. There is no shared vocabulary: the explanation lives with the
+// server, so a worker reading the server list sees why the role is there.
+type RoleConfig struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
 }
 
 // Normalize validates the configuration without contacting the instance.
@@ -88,7 +117,50 @@ func (c Config) Normalize() (Config, error) {
 		hints[key] = value
 	}
 	c.Hints = hints
+	c.Servers = normalizeServers(c.Servers)
 	return c, nil
+}
+
+// normalizeServers trims and de-duplicates the topology so a saved connection
+// has one entry per server with no blank roles. A role keeps the first
+// explanation seen for its name. Order is preserved: it is the operator's, not
+// a map iteration's.
+func normalizeServers(in []ServerConfig) []ServerConfig {
+	out := make([]ServerConfig, 0, len(in))
+	seen := map[string]bool{}
+	for _, s := range in {
+		uuid := strings.TrimSpace(s.UUID)
+		if uuid == "" || seen[uuid] {
+			continue
+		}
+		seen[uuid] = true
+		entry := ServerConfig{
+			UUID:      uuid,
+			PortRange: strings.TrimSpace(s.PortRange),
+		}
+		roleSeen := map[string]bool{}
+		for _, r := range s.Roles {
+			name := strings.TrimSpace(r.Name)
+			if name == "" || roleSeen[name] {
+				continue
+			}
+			roleSeen[name] = true
+			entry.Roles = append(entry.Roles, RoleConfig{Name: name, Description: strings.TrimSpace(r.Description)})
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// ServerTopology returns the stored topology for one server, if any.
+func (c Config) ServerTopology(uuid string) (ServerConfig, bool) {
+	uuid = strings.TrimSpace(uuid)
+	for _, s := range c.Servers {
+		if s.UUID == uuid {
+			return s, true
+		}
+	}
+	return ServerConfig{}, false
 }
 
 // Endpoint is the versioned API base this configuration pins to. Paths are

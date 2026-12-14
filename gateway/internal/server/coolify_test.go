@@ -192,6 +192,60 @@ func TestCoolifyProbeValidatesTheInstance(t *testing.T) {
 	}
 }
 
+func TestCoolifyServerTopologyStoresRolesWithDescriptions(t *testing.T) {
+	s := testServer(t)
+	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
+	w := doJSON(t, s.ControlHandler(), "PUT", "/api/v1/coolify/"+connection.ID+"/servers", map[string]any{
+		"servers": []map[string]any{{
+			"uuid":  "srv-1",
+			"roles": []map[string]any{{"name": "database", "description": " primary DB "}, {"name": "database", "description": "dup"}},
+		}},
+	})
+	if w.Code != 200 {
+		t.Fatalf("topology: %d %s", w.Code, w.Body.String())
+	}
+	rec, _ := s.Store.SecretByID(connection.ID)
+	topo, ok := rec.Coolify.ServerTopology("srv-1")
+	if !ok || len(topo.Roles) != 1 || topo.Roles[0].Name != "database" || topo.Roles[0].Description != "primary DB" {
+		t.Fatalf("topology not stored: %+v", rec.Coolify.Servers)
+	}
+	// A role with no name is a mistake, not an empty role.
+	w = doJSON(t, s.ControlHandler(), "PUT", "/api/v1/coolify/"+connection.ID+"/servers", map[string]any{
+		"servers": []map[string]any{{"uuid": "srv-1", "roles": []map[string]any{{"name": "  "}}}},
+	})
+	if w.Code != 400 {
+		t.Fatalf("a nameless role must be refused: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestCoolifyEditPreservesTopology(t *testing.T) {
+	s := testServer(t)
+	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
+	doJSON(t, s.ControlHandler(), "PUT", "/api/v1/coolify/"+connection.ID+"/servers", map[string]any{
+		"servers": []map[string]any{{"uuid": "srv-1", "roles": []map[string]any{{"name": "database", "description": "primary"}}}},
+	})
+	// The connection wizard sends only the URL and hints. A token rotation
+	// must not erase the topology that has its own section.
+	w := doJSON(t, s.ControlHandler(), "PUT", "/api/v1/coolify/"+connection.ID, map[string]any{
+		"name": "Coolify", "token": "rotated", "confirmHost": true,
+		"config": coolify.Config{BaseURL: "https://coolify.example.com"},
+	})
+	if w.Code != 200 {
+		t.Fatalf("edit: %d %s", w.Code, w.Body.String())
+	}
+	rec, _ := s.Store.SecretByID(connection.ID)
+	if rec.Value != "rotated" {
+		t.Fatal("token was not rotated")
+	}
+	if len(rec.Coolify.Servers) != 1 || rec.Coolify.Servers[0].Roles[0].Description != "primary" {
+		t.Fatalf("topology lost on token rotation: %+v", rec.Coolify)
+	}
+}
+
+func jsonHTTP(code int, body string) *http.Response {
+	return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}
+}
+
 func TestCoolifyProbeRejectsABadURL(t *testing.T) {
 	s := testServer(t)
 	for _, bad := range []string{"", "http://coolify.example.com", "https://user:pass@coolify.example.com", "https://coolify.example.com/webhooks"} {

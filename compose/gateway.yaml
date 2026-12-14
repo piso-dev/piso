@@ -38,6 +38,11 @@ services:
       - "[::1]:${PISO_CTRL_PORT:-80}:8081"
       - "127.0.0.1:${PISO_INGRESS_PORT:-8082}:8082"
       - "[::1]:${PISO_INGRESS_PORT:-8082}:8082"
+      # Dashboard + ingress over TLS. A browser needs this secure context for
+      # NIP-07 signers and the __Host- session cookie. Default host port 443
+      # keeps https://piso.local portless.
+      - "127.0.0.1:${PISO_WEB_TLS_PORT:-443}:8444"
+      - "[::1]:${PISO_WEB_TLS_PORT:-443}:8444"
       # Remote-worker TLS mux. Loopback unless the gateway has --url (then 0.0.0.0).
       - "${PISO_PUBLIC_BIND:-127.0.0.1}:${PISO_PUBLIC_PORT:-8443}:8443"
     volumes:
@@ -58,6 +63,7 @@ services:
       PISO_CTRL_LISTEN: :8081
       PISO_WORKER_LISTEN: :8083
       PISO_PUBLIC_LISTEN: :8443
+      PISO_WEB_TLS_LISTEN: :8444
       PISO_INGRESS_LISTEN: :8082
       # Application DNS for egress sidecars: an egress service's `dns:`
       # points here (see compose/examples/transparent-egress.yaml) because

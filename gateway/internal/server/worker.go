@@ -50,6 +50,8 @@ func (s *Server) WorkerHandler() http.Handler {
 	mux.HandleFunc("POST /api/v1/worker/messages/ack", s.handleWorkerAckMessages)
 	mux.HandleFunc("POST /api/v1/worker/reply", s.handleWorkerReply)
 	mux.HandleFunc("POST /api/v1/worker/status", s.handleWorkerStatus)
+	mux.HandleFunc("GET /api/v1/worker/nudges", s.handleWorkerGetNudges)
+	mux.HandleFunc("POST /api/v1/worker/nudges/ack", s.handleWorkerAckNudges)
 	s.mountMCP(mux)
 	return mux
 }
@@ -68,6 +70,7 @@ func (s *Server) mcpHandler() *mcp.Handler {
 	h.CoolifyHTTPClient = s.httpClient()
 	h.ObservabilityHTTPClient = s.httpClient()
 	h.NamecheapHTTPClient = s.httpClient()
+	h.CloudflareHTTPClient = s.httpClient()
 	h.BoostList = func(ctx context.Context, query, cursor string) (aiboost.Page, error) {
 		client, err := s.boostClient()
 		if err != nil {

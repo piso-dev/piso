@@ -5,6 +5,7 @@ import (
 	"log"
 	"math/rand"
 	"os"
+	"sync"
 	"time"
 
 	"piso/gateway/internal/store"
@@ -48,6 +49,46 @@ func (r *Reconciler) Nudge() {
 	case r.nudge <- struct{}{}:
 	default:
 	}
+}
+
+// nudgeHook is the process-wide handle a dashboard handler uses to ask the
+// reconcile loop for an immediate pass. It exists because the loop is started
+// before the HTTP server is built and the Server has no other route to it. A
+// nil hook (tests, or a gateway whose loop never started) makes Nudge a no-op,
+// so a missing wire degrades to the 45 s timer rather than a panic.
+var (
+	nudgeMu   sync.Mutex
+	nudgeHook func()
+)
+
+// SetNudgeHook installs the reconcile trigger. Called once by Run.
+func SetNudgeHook(fn func()) {
+	nudgeMu.Lock()
+	defer nudgeMu.Unlock()
+	nudgeHook = fn
+}
+
+// Nudge requests a reconcile pass now. Dashboard writes call it so an edit is
+// published in seconds instead of at the next timer tick: with a 45 s interval,
+// a topology edit could otherwise sit local long enough to look lost.
+func Nudge() {
+	nudgeMu.Lock()
+	fn := nudgeHook
+	nudgeMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// StartReconciler creates the reconcile loop, installs the process-wide nudge
+// hook, and starts the loop. Call it before the HTTP servers so a dashboard
+// write can never arrive before the hook is installed: a nudge with no hook is
+// a safe no-op, and that window would silently delay the pass to the next tick.
+func StartReconciler(st *store.Store, dataDir string) *Reconciler {
+	rec := newReconciler(st, dataDir)
+	SetNudgeHook(rec.Nudge)
+	go rec.loop()
+	return rec
 }
 
 func (r *Reconciler) loop() {

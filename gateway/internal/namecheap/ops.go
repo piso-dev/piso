@@ -60,31 +60,40 @@ func recordKey(r Record) string {
 	return strings.ToLower(hostName(r.Name)) + "\x1f" + strings.ToUpper(strings.TrimSpace(r.Type))
 }
 
-// ApplyOps returns the record set that results from applying ops to live, plus
-// the diff for the approval card.
-func ApplyOps(live []Record, ops []Op) ([]Record, []Diff, error) {
+// ValidateOps checks each op's shape without a live zone, so a plan step or a
+// proposal can be refused before any read.
+func ValidateOps(ops []Op) error {
 	if len(ops) == 0 {
-		return nil, nil, fmt.Errorf("at least one op is required")
+		return fmt.Errorf("at least one op is required")
 	}
 	if len(ops) > 2*MaxRecords {
-		return nil, nil, fmt.Errorf("too many ops")
+		return fmt.Errorf("too many ops")
 	}
 	for i, op := range ops {
 		at := fmt.Sprintf("op %d", i+1)
 		switch opKind(op) {
 		case "add", "set", "remove":
 		default:
-			return nil, nil, fmt.Errorf("%s: op must be add, set or remove", at)
+			return fmt.Errorf("%s: op must be add, set or remove", at)
 		}
 		if strings.TrimSpace(op.Name) == "" {
-			return nil, nil, fmt.Errorf("%s: name is required", at)
+			return fmt.Errorf("%s: name is required", at)
 		}
 		if strings.TrimSpace(op.Type) == "" {
-			return nil, nil, fmt.Errorf("%s: type is required", at)
+			return fmt.Errorf("%s: type is required", at)
 		}
 		if opKind(op) != "remove" && opAddress(op) == "" {
-			return nil, nil, fmt.Errorf("%s: address is required for %s", at, opKind(op))
+			return fmt.Errorf("%s: address is required for %s", at, opKind(op))
 		}
+	}
+	return nil
+}
+
+// ApplyOps returns the record set that results from applying ops to live, plus
+// the diff for the approval card.
+func ApplyOps(live []Record, ops []Op) ([]Record, []Diff, error) {
+	if err := ValidateOps(ops); err != nil {
+		return nil, nil, err
 	}
 
 	out := append([]Record{}, live...)

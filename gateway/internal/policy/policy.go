@@ -388,16 +388,20 @@ func regexMatch(pattern, s string) bool {
 // isInternal reports whether host is an internal/link-local/metadata target.
 func isInternal(host string, ip net.IP) bool {
 	if ip == nil {
-		// hostname: exempt control-plane + container-network DNS names.
-		if strings.HasSuffix(host, InternalSuffix) {
-			return false // .piso.local hosts are the gateway's own, allowed
+		// The egress proxy dials from the gateway's own namespace, where the
+		// control plane and the container network are reachable. Names that
+		// point at the gateway's own plane are internal here. A worker reaches
+		// the control API on GATEWAY_URL with NO_PROXY, not through this proxy.
+		h := strings.ToLower(strings.TrimSuffix(host, "."))
+		if strings.HasSuffix(h, InternalSuffix) {
+			return true
 		}
-		// localhost-style names
-		h := strings.ToLower(host)
 		if h == "localhost" || h == "gateway" || h == "worker" || strings.HasPrefix(h, "worker-") {
-			return false
+			return true
 		}
-		// Unknown hostnames resolve through the gateway's DNS; treat as external.
+		// Unknown hostnames resolve through the gateway's DNS. The dialer
+		// checks every answer, so an external-looking name that resolves
+		// internal is still refused at connect time.
 		return false
 	}
 	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate() || ip.IsUnspecified() {

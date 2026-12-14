@@ -174,7 +174,7 @@ test('Namecheap rows separate metadata and actions and open capability hints in 
  assert.equal(h.sandbox.dialog.title, 'Capability hints');
  const body = new JSDOM(h.sandbox.dialog.html);
  t.after(() => body.window.close());
- assert.equal(body.window.document.querySelectorAll('.git-capabilities-list > div').length, 3);
+ assert.equal(body.window.document.querySelectorAll('.git-capabilities-list > div').length, 4);
  assert.match(body.window.document.body.textContent, /not verified or enforced by Piso/);
 });
 test('Namecheap hints default to unknown, the sandbox is marked and an empty scope means all workers', (t) => {
@@ -184,7 +184,7 @@ test('Namecheap hints default to unknown, the sandbox is marked and an empty sco
  assert.equal(h.dom.window.document.querySelector('.git-record-workers').textContent, 'All workers');
  assert.match(h.dom.window.document.querySelector('.git-record-head').textContent, /Sandbox/);
  h.run('namecheapShowCapabilities("nc-1")');
- assert.equal((h.sandbox.dialog.html.match(/<dd>Unknown<\/dd>/g) || []).length, 3);
+ assert.equal((h.sandbox.dialog.html.match(/<dd>Unknown<\/dd>/g) || []).length, 4);
  assert.match(h.sandbox.dialog.html, /api\.sandbox\.namecheap\.com/);
 });
 test('Namecheap connection test shows loading, failure and success', (t) => {

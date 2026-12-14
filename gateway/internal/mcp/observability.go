@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"piso/gateway/internal/coolify"
 	"piso/gateway/internal/observability"
 	"piso/gateway/internal/store"
 )
@@ -791,6 +792,9 @@ func (h *Handler) toolGrafanaDashboards(caller store.WorkerRec, args json.RawMes
 	return map[string]any{"connectionId": rec.ID, "kind": "search", "dashboards": dashboards, "count": len(dashboards)}, nil
 }
 
+// toolDeploymentsList reads the Coolify connector, not the observability
+// adapter, so the same connection that lists servers also lists applications
+// and their deployment history.
 func (h *Handler) toolDeploymentsList(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
 	var in struct {
 		Application  string `json:"application"`
@@ -802,22 +806,44 @@ func (h *Handler) toolDeploymentsList(caller store.WorkerRec, args json.RawMessa
 	if err := observabilityArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if rpcErr := h.observabilityReady(caller); rpcErr != nil {
+	if rpcErr := h.coolifyCaller(caller); rpcErr != nil {
 		return nil, rpcErr
 	}
-	session, rec, rpcErr := h.observabilitySession(caller, observability.ProviderCoolify, in.ConnectionID)
+	rec, rpcErr := h.coolifyConnectionFor(caller, in.ConnectionID)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), observability.DefaultTimeout)
+	cfg, err := rec.Coolify.Normalize()
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), coolify.Timeout)
 	defer cancel()
+	apps, err := coolify.ListApplications(ctx, h.CoolifyHTTPClient, cfg, rec.Value)
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
 	if strings.TrimSpace(in.Application) == "" {
-		limit := observability.ClampLimit(in.Limit, observability.DefaultLimit, observability.MaxLimit)
-		apps, err := session.Applications(ctx, limit)
-		if err != nil {
-			return nil, &rpcError{Code: codeServer, Message: err.Error()}
+		limit := in.Limit
+		if limit <= 0 {
+			limit = 100
+		}
+		if limit > 1000 {
+			limit = 1000
+		}
+		if len(apps) > limit {
+			apps = apps[:limit]
 		}
 		return map[string]any{"connectionId": rec.ID, "kind": "applications", "applications": apps, "count": len(apps)}, nil
+	}
+	// A friendly name is resolved to a uuid from the application list; a value
+	// that matches no name is passed through as a uuid.
+	uuid := strings.TrimSpace(in.Application)
+	for _, a := range apps {
+		if strings.EqualFold(a.Name, uuid) {
+			uuid = a.UUID
+			break
+		}
 	}
 	take := in.Take
 	if take <= 0 {
@@ -827,7 +853,7 @@ func (h *Handler) toolDeploymentsList(caller store.WorkerRec, args json.RawMessa
 	if skip < 0 {
 		skip = 0
 	}
-	deployments, err := session.Deployments(ctx, in.Application, skip, take)
+	deployments, err := coolify.ApplicationDeployments(ctx, h.CoolifyHTTPClient, cfg, rec.Value, uuid, skip, take)
 	if err != nil {
 		return nil, &rpcError{Code: codeServer, Message: err.Error()}
 	}
@@ -845,16 +871,20 @@ func (h *Handler) toolDeploymentsGet(caller store.WorkerRec, args json.RawMessag
 	if strings.TrimSpace(in.UUID) == "" {
 		return nil, &rpcError{Code: codeInvalidParams, Message: "uuid is required"}
 	}
-	if rpcErr := h.observabilityReady(caller); rpcErr != nil {
+	if rpcErr := h.coolifyCaller(caller); rpcErr != nil {
 		return nil, rpcErr
 	}
-	session, rec, rpcErr := h.observabilitySession(caller, observability.ProviderCoolify, in.ConnectionID)
+	rec, rpcErr := h.coolifyConnectionFor(caller, in.ConnectionID)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), observability.DefaultTimeout)
+	cfg, err := rec.Coolify.Normalize()
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), coolify.Timeout)
 	defer cancel()
-	deployment, err := session.Deployment(ctx, in.UUID)
+	deployment, err := coolify.GetDeployment(ctx, h.CoolifyHTTPClient, cfg, rec.Value, strings.TrimSpace(in.UUID))
 	if err != nil {
 		return nil, &rpcError{Code: codeServer, Message: err.Error()}
 	}

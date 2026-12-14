@@ -140,7 +140,7 @@ func cmdAsk(args []string) error {
 
 func fetchAsks() ([]hostAsk, error) {
 	url := pisoconfig.GatewayURL() + "/api/v1/asks"
-	resp, err := http.Get(url)
+	resp, err := controlClient.Get(url)
 	if err != nil {
 		return nil, err
 	}
@@ -859,7 +859,7 @@ func resolveAsk(id string, body []byte) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := controlClient.Do(req)
 	if err != nil {
 		return err
 	}

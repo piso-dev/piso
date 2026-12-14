@@ -29,6 +29,9 @@ type dnsSetHostsTarget struct {
 	Host         string             `json:"host"`
 	Records      []namecheap.Record `json:"records"`
 	Changes      []namecheap.Diff   `json:"changes,omitempty"`
+	// Ops is the delta form: the caller names only the changes and the gateway
+	// reads the zone and applies them. It is exclusive with Records.
+	Ops []namecheap.Op `json:"ops,omitempty"`
 }
 
 // dnsSetHostsResult is what a successful write leaves behind.
@@ -60,6 +63,9 @@ func (dnsSetHostsProvider) Validate(target json.RawMessage) error {
 	}
 	if t.Host == "" {
 		return fmt.Errorf("the connection host was not pinned")
+	}
+	if len(t.Ops) > 0 {
+		return namecheap.ValidateOps(t.Ops)
 	}
 	return namecheap.ValidateRecords(t.Records)
 }
@@ -101,7 +107,27 @@ func (dnsSetHostsProvider) Execute(ctx context.Context, client *http.Client, sec
 	if err != nil {
 		return nil, err
 	}
-	set, applyErr := namecheap.ApplyHosts(ctx, client, cfg, secret.Value, t.Domain, t.BaseRevision, t.Records)
+	base := t.BaseRevision
+	records := t.Records
+	if len(t.Ops) > 0 {
+		live, gerr := namecheap.GetHosts(ctx, client, cfg, secret.Value, t.Domain)
+		if gerr != nil {
+			return nil, gerr
+		}
+		if namecheap.HasDDNS(live.Records) {
+			return nil, &ActionError{Retryable: false, Err: fmt.Errorf("the zone has a Dynamic DNS record; Namecheap cannot preserve it through a whole-set write")}
+		}
+		if base != "" && live.Revision != base {
+			return nil, &ActionError{Retryable: false, Err: fmt.Errorf("the zone's records changed after the proposal was made; propose the change again")}
+		}
+		desired, _, aerr := namecheap.ApplyOps(live.Records, t.Ops)
+		if aerr != nil {
+			return nil, &ActionError{Retryable: false, Err: aerr}
+		}
+		records = desired
+		base = live.Revision
+	}
+	set, applyErr := namecheap.ApplyHosts(ctx, client, cfg, secret.Value, t.Domain, base, records)
 	if applyErr != nil {
 		// A drifted zone, an over-full host list, or one carrying a Dynamic DNS
 		// record is not transient: retrying the same record set would overwrite
@@ -112,6 +138,38 @@ func (dnsSetHostsProvider) Execute(ctx context.Context, client *http.Client, sec
 		return nil, &ActionError{Retryable: !drift, Err: applyErr}
 	}
 	return json.Marshal(dnsSetHostsResult{Set: set})
+}
+
+// ExpandTarget turns a delta into the full host set at authoring time, so the
+// pinned target and its base revision come from one read.
+func (dnsSetHostsProvider) ExpandTarget(ctx context.Context, client *http.Client, secret SecretRec, target json.RawMessage) (json.RawMessage, error) {
+	t, err := decodeDNSTarget(target)
+	if err != nil {
+		return nil, err
+	}
+	if len(t.Ops) == 0 {
+		return target, nil
+	}
+	cfg, err := secret.Namecheap.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	live, err := namecheap.GetHosts(ctx, client, cfg, secret.Value, t.Domain)
+	if err != nil {
+		return nil, err
+	}
+	if namecheap.HasDDNS(live.Records) {
+		return nil, fmt.Errorf("the zone has a Dynamic DNS record; Namecheap cannot preserve it through a whole-set write")
+	}
+	desired, changes, err := namecheap.ApplyOps(live.Records, t.Ops)
+	if err != nil {
+		return nil, err
+	}
+	t.Records = desired
+	t.BaseRevision = live.Revision
+	t.Changes = changes
+	t.Ops = nil
+	return json.Marshal(t)
 }
 
 func init() { registerActionProvider(dnsSetHostsProvider{}) }

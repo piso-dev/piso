@@ -25,6 +25,15 @@ type coolifyDeployTarget struct {
 	Commit          string `json:"commit"`
 	Revision        string `json:"revision"`
 	Force           bool   `json:"force,omitempty"`
+	// Optional release health gate. When a probe URL can be built (an explicit
+	// healthUrl, or the application's routed FQDN plus healthPath) the deploy
+	// only succeeds after the endpoint reports the expected tag and a stability
+	// window. When no URL is routable, Coolify's deployment status is the gate.
+	HealthURL            string `json:"healthUrl,omitempty"`
+	HealthPath           string `json:"healthPath,omitempty"`
+	Tag                  string `json:"tag,omitempty"`
+	StabilitySeconds     int    `json:"stabilitySeconds,omitempty"`
+	HealthTimeoutSeconds int    `json:"healthTimeoutSeconds,omitempty"`
 }
 
 // coolifyDeployProvider runs an approved deployment through the gateway. It is
@@ -54,6 +63,12 @@ func (coolifyDeployProvider) Validate(target json.RawMessage) error {
 	}
 	if strings.TrimSpace(t.Revision) == "" {
 		return fmt.Errorf("revision is required; read the application before proposing a deployment")
+	}
+	if u := strings.TrimSpace(t.HealthURL); u != "" && !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+		return fmt.Errorf("healthUrl must be an http or https URL")
+	}
+	if t.StabilitySeconds < 0 || t.HealthTimeoutSeconds < 0 {
+		return fmt.Errorf("stabilitySeconds and healthTimeoutSeconds must not be negative")
 	}
 	return nil
 }
@@ -113,12 +128,80 @@ func (p coolifyDeployProvider) Poll(ctx context.Context, client *http.Client, se
 	}
 	done, failed := coolify.DeploymentTerminal(d.Status)
 	if !done {
-		return PollState{Running: true}, nil
+		return PollState{Running: true, Detail: d.Status}, nil
 	}
 	if failed {
 		return PollState{Failed: true, Detail: fmt.Sprintf("deployment %s", d.Status)}, nil
 	}
-	return PollState{Detail: d.Status}, nil
+	// The deployment finished. When a health URL can be built, verify the
+	// release; otherwise Coolify's status is the whole gate. A missing URL is
+	// recorded in the result, never treated as a failure.
+	var t coolifyDeployTarget
+	if err := json.Unmarshal(rec.Target, &t); err != nil {
+		return PollState{}, err
+	}
+	healthURL, skip := coolify.ApplicationHealthURL(ctx, client, cfg, secret.Value, t.ApplicationUUID, t.HealthURL, t.HealthPath)
+	if healthURL == "" {
+		return PollState{Detail: d.Status, Result: healthResultJSON(d.Status, false, skip, nil)}, nil
+	}
+	health, herr := coolify.ProbeApplicationHealth(ctx, client, healthURL)
+	if herr != nil {
+		if healthDeadlinePassed(d, t) {
+			return PollState{Failed: true, Detail: fmt.Sprintf("health check did not pass: %v", herr)}, nil
+		}
+		return PollState{Running: true, Detail: fmt.Sprintf("%s; waiting for health", d.Status)}, nil
+	}
+	if t.Tag != "" && health.Tag != "" && health.Tag != t.Tag {
+		return PollState{Failed: true, Detail: fmt.Sprintf("health tag %q does not match %q", health.Tag, t.Tag)}, nil
+	}
+	if t.StabilitySeconds > 0 && health.UptimeSeconds < t.StabilitySeconds {
+		if healthDeadlinePassed(d, t) {
+			return PollState{Failed: true, Detail: fmt.Sprintf("uptime %ds did not reach %ds", health.UptimeSeconds, t.StabilitySeconds)}, nil
+		}
+		return PollState{Running: true, Detail: fmt.Sprintf("%s; waiting for stability (%ds/%ds)", d.Status, health.UptimeSeconds, t.StabilitySeconds)}, nil
+	}
+	return PollState{Detail: d.Status, Result: healthResultJSON(d.Status, true, "", &health)}, nil
+}
+
+// healthResultJSON is the step result for a finished deployment. It records
+// which gate applied, so a plan can tell a verified release from one gated only
+// on Coolify's status.
+func healthResultJSON(status string, probed bool, skip string, health *coolify.AppHealth) json.RawMessage {
+	out := map[string]any{"deploymentStatus": status, "healthProbed": probed}
+	if skip != "" {
+		out["healthSkipReason"] = skip
+	}
+	if health != nil {
+		out["healthTag"] = health.Tag
+		out["uptimeSeconds"] = health.UptimeSeconds
+	}
+	b, _ := json.Marshal(out)
+	return b
+}
+
+// healthDeadlinePassed bounds the health wait, so a never-healthy release fails
+// instead of polling until the store's stuck-action bound. The wait starts when
+// the deployment finished, read from its updated_at; an unreadable timestamp
+// leaves the store's bound as the only limit.
+func healthDeadlinePassed(d coolify.Deployment, t coolifyDeployTarget) bool {
+	timeout := t.HealthTimeoutSeconds
+	if timeout <= 0 {
+		timeout = 120
+	}
+	finished, ok := deploymentFinishedAt(d)
+	if !ok {
+		return false
+	}
+	return time.Now().After(finished.Add(time.Duration(timeout) * time.Second))
+}
+
+func deploymentFinishedAt(d coolify.Deployment) (time.Time, bool) {
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05"} {
+		if ts, err := time.Parse(layout, strings.TrimSpace(d.UpdatedAt)); err == nil {
+			return ts, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // Execute submits and polls in one call. The executor uses Submit and Poll
@@ -150,6 +233,7 @@ func (p coolifyDeployProvider) Execute(ctx context.Context, client *http.Client,
 
 func init() {
 	registerActionProvider(coolifyDeployProvider{})
+	registerActionProvider(coolifyRedeployProvider{})
 	registerActionProvider(coolifyRestartProvider{})
 	registerActionProvider(coolifyCancelProvider{})
 	registerActionProvider(coolifySetCommitProvider{})
@@ -272,6 +356,166 @@ func decodeCoolifyCancelTarget(target json.RawMessage) (coolifyCancelTarget, err
 	var t coolifyCancelTarget
 	if err := json.Unmarshal(target, &t); err != nil {
 		return t, fmt.Errorf("invalid cancel target")
+	}
+	return t, nil
+}
+
+// ---- redeploy (set config, then deploy) ------------------------------------
+
+// coolifyRedeployTarget is the combined release step. It applies the approved
+// environment variables and an optional commit, reads the application back,
+// and deploys the revision it just read. It is the one-step form of the
+// set_env + read_app + deploy sequence, so a worker never handles the
+// intermediate revision. Because the read happens inside the same provider run
+// as the writes, the pinned revision is exactly the approved configuration.
+type coolifyRedeployTarget struct {
+	ApplicationUUID string               `json:"applicationUuid"`
+	Envs            []coolifyRedeployEnv `json:"envs,omitempty"`
+	Commit          string               `json:"commit,omitempty"`
+	Force           bool                 `json:"force,omitempty"`
+	IsPreview       bool                 `json:"isPreview,omitempty"`
+	// The optional release health gate is the same one coolify/deploy accepts,
+	// with the same JSON names, so the shared poller reads it unchanged.
+	HealthURL            string `json:"healthUrl,omitempty"`
+	HealthPath           string `json:"healthPath,omitempty"`
+	Tag                  string `json:"tag,omitempty"`
+	StabilitySeconds     int    `json:"stabilitySeconds,omitempty"`
+	HealthTimeoutSeconds int    `json:"healthTimeoutSeconds,omitempty"`
+}
+
+type coolifyRedeployEnv struct {
+	Key   string `json:"key"`
+	Value string `json:"value,omitempty"`
+}
+
+type coolifyRedeployProvider struct{}
+
+func (coolifyRedeployProvider) Kind() string               { return coolifyActionKind }
+func (coolifyRedeployProvider) Action() string             { return ActionRedeploy }
+func (coolifyRedeployProvider) ConnectionKind() string     { return coolify.Kind }
+func (coolifyRedeployProvider) Inline() bool               { return false }
+func (coolifyRedeployProvider) Automatic(SecretRec) bool   { return false }
+func (coolifyRedeployProvider) InProgressStatus() string   { return "deploying" }
+func (coolifyRedeployProvider) MaxDuration() time.Duration { return 45 * time.Minute }
+func (coolifyRedeployProvider) SuccessStatus() string      { return "succeeded" }
+
+func (coolifyRedeployProvider) Validate(target json.RawMessage) error {
+	t, err := decodeCoolifyRedeployTarget(target)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(t.ApplicationUUID) == "" {
+		return fmt.Errorf("applicationUuid is required")
+	}
+	seen := map[string]bool{}
+	for _, e := range t.Envs {
+		key := strings.TrimSpace(e.Key)
+		if key == "" {
+			return fmt.Errorf("an environment variable needs a key")
+		}
+		if seen[key] {
+			return fmt.Errorf("%s is declared more than once", key)
+		}
+		seen[key] = true
+	}
+	if u := strings.TrimSpace(t.HealthURL); u != "" && !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+		return fmt.Errorf("healthUrl must be an http or https URL")
+	}
+	if t.StabilitySeconds < 0 || t.HealthTimeoutSeconds < 0 {
+		return fmt.Errorf("stabilitySeconds and healthTimeoutSeconds must not be negative")
+	}
+	return nil
+}
+
+func (coolifyRedeployProvider) Revalidate(secret SecretRec, rec ExternalActionRec, human bool) error {
+	if secret.Kind != coolify.Kind || secret.Coolify == nil {
+		return fmt.Errorf("Coolify connection is unavailable")
+	}
+	if _, err := secret.Coolify.Normalize(); err != nil {
+		return err
+	}
+	if !rec.Approved && !human {
+		return fmt.Errorf("a deployment requires a human approval")
+	}
+	return nil
+}
+
+func (p coolifyRedeployProvider) Submit(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec) (json.RawMessage, error) {
+	t, err := decodeCoolifyRedeployTarget(rec.Target)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := secret.Coolify.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	if len(t.Envs) > 0 {
+		vars := make([]coolify.EnvVar, 0, len(t.Envs))
+		for _, e := range t.Envs {
+			vars = append(vars, coolify.EnvVar{Key: e.Key, Value: e.Value})
+		}
+		// The bulk write is an idempotent upsert, so a failure here changed
+		// nothing and a repeated attempt is safe.
+		if err := coolify.SetEnvs(ctx, client, cfg, secret.Value, t.ApplicationUUID, vars, t.IsPreview); err != nil {
+			return nil, err
+		}
+	}
+	if strings.TrimSpace(t.Commit) != "" {
+		if err := coolify.SetCommit(ctx, client, cfg, secret.Value, t.ApplicationUUID, t.Commit); err != nil {
+			return nil, &ActionError{Retryable: false, Err: fmt.Errorf("the environment was set, but the commit could not be set: %w", err)}
+		}
+	}
+	// Read after the writes so the deploy pins the configuration this step just
+	// authored, not a revision from before the change.
+	app, err := coolify.GetApplication(ctx, client, cfg, secret.Value, t.ApplicationUUID)
+	if err != nil {
+		return nil, &ActionError{Retryable: false, Err: fmt.Errorf("the configuration was set, but the application could not be read: %w", err)}
+	}
+	handle, err := coolify.Deploy(ctx, client, cfg, secret.Value, app.UUID, app.Revision, t.Force)
+	if err != nil {
+		if errors.Is(err, coolify.ErrRevisionConflict) {
+			return nil, &ActionError{Retryable: false, Err: err}
+		}
+		return nil, &ActionError{Retryable: false, Err: fmt.Errorf("the configuration was set, but the deployment was not started: %w", err)}
+	}
+	return json.Marshal(handle)
+}
+
+// Poll reuses the deployment poller, including its health gate, because the
+// two targets share the fields it reads.
+func (p coolifyRedeployProvider) Poll(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, handle json.RawMessage) (PollState, error) {
+	return coolifyDeployProvider{}.Poll(ctx, client, secret, rec, handle)
+}
+
+func (p coolifyRedeployProvider) Execute(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, _ func(string) (string, bool)) (json.RawMessage, error) {
+	handle, err := p.Submit(ctx, client, secret, rec)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+		state, err := p.Poll(ctx, client, secret, rec, handle)
+		if err != nil {
+			continue
+		}
+		if state.Running {
+			continue
+		}
+		if state.Failed {
+			return nil, &ActionError{Retryable: false, Err: fmt.Errorf("%s", state.Detail)}
+		}
+		return handle, nil
+	}
+}
+
+func decodeCoolifyRedeployTarget(target json.RawMessage) (coolifyRedeployTarget, error) {
+	var t coolifyRedeployTarget
+	if err := json.Unmarshal(target, &t); err != nil {
+		return t, fmt.Errorf("invalid redeploy target")
 	}
 	return t, nil
 }

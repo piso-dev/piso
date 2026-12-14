@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"strings"
 
@@ -60,7 +59,7 @@ func postTechnocore(path string, body any) error {
 		return errors.New("local gateway is not up (run `piso up`)")
 	}
 	raw, _ := json.Marshal(body)
-	resp, err := http.Post(gw+path, "application/json", bytes.NewReader(raw))
+	resp, err := controlClient.Post(gw+path, "application/json", bytes.NewReader(raw))
 	if err != nil {
 		return err
 	}

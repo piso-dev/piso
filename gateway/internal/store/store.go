@@ -9,12 +9,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"piso/gateway/internal/cloudflare"
 	"piso/gateway/internal/coolify"
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/model"
@@ -43,14 +45,21 @@ type State struct {
 	Routes           []RouteRec          `json:"routes"`
 	RepoCreations    []RepoCreationRec   `json:"repoCreations,omitempty"` // legacy: migrated into ExternalActions on load
 	ExternalActions  []ExternalActionRec `json:"externalActions,omitempty"`
-	IngressRequests  []IngressRequestRec `json:"ingressRequests,omitempty"`
-	Workers          []WorkerRec         `json:"workers,omitempty"`
+	// Plans are generic multi-connector plans. A step is an ExternalActionRec
+	// whose PlanID names the plan.
+	Plans           []PlanRec           `json:"plans,omitempty"`
+	IngressRequests []IngressRequestRec `json:"ingressRequests,omitempty"`
+	Workers         []WorkerRec         `json:"workers,omitempty"`
 	// SecretLinks holds user-confirmed cross-gateway secret shares; see
 	// SecretLink. Synced copies never carry links: they are confirmed locally.
 	SecretLinks   []SecretLink         `json:"secretLinks,omitempty"`
 	Contexts      []WorkerCtx          `json:"contexts,omitempty"`
 	ModelCatalogs []WorkerModelCatalog `json:"workerModelCatalogs,omitempty"`
 	McpServers    []McpServerRec       `json:"mcpServers,omitempty"`
+	// RepairSealedAt records when the operator ran the sealed-connection repair.
+	// It is a one-shot marker: a later run reports that it already ran instead of
+	// silently repeating a destructive pass.
+	RepairSealedAt string `json:"repairSealedAt,omitempty"`
 	// Telegram is the gateway's Telegram front door: which bot the allow-list
 	// belongs to, the update cursor, and the accounts allowed to talk to it.
 	Telegram   TelegramLink   `json:"telegram,omitempty"`
@@ -63,6 +72,10 @@ type State struct {
 	// is the durable queue between the poller and a worker that may be absent or
 	// busy; only an ack removes a message.
 	Mailbox []MailMessage `json:"mailbox,omitempty"`
+	// Nudges holds messages addressed to a pi session rather than a chat, so a
+	// gateway event can wake the agent that produced it. Same handshake as the
+	// mailbox: hand-out, ack, visibility timeout.
+	Nudges []Nudge `json:"nudges,omitempty"`
 	// PiProvider is the legacy single shared pi models.json pointer. It is
 	// migrated into PiProviders on load and never written again.
 	PiProvider *PiProviderRec `json:"piProvider,omitempty"`
@@ -206,6 +219,9 @@ type SecretRec struct {
 	// account, the allowlisted egress address, and the endpoint choice. The
 	// API key stays in Value.
 	Namecheap *namecheap.Config `json:"namecheap,omitempty"`
+	// Cloudflare is the non-secret half of a Cloudflare API connection: the
+	// account id and the allowed operations. The API token stays in Value.
+	Cloudflare *cloudflare.Config `json:"cloudflare,omitempty"`
 	// Observability is the non-secret half of a read-only observability
 	// connection (metrics, logs, errors, dashboards, deployments).
 	Observability *observability.Config `json:"observability,omitempty"`
@@ -247,6 +263,11 @@ type SecretRec struct {
 	// only treated as an unpublished rename once the coordinator has answered
 	// at least once.
 	PublishedEnvKey string `json:"publishedEnvKey,omitempty"`
+	// PublishFailures counts consecutive publication attempts the coordinator
+	// refused for this row, and PublishError is the most recent reason. Without
+	// them an unpublishable edit looked exactly like a published one on disk.
+	PublishFailures int    `json:"publishFailures,omitempty"`
+	PublishError    string `json:"publishError,omitempty"`
 }
 
 type RuleRec struct {
@@ -369,6 +390,11 @@ type Store struct {
 	logPath      string // request log path
 	patternsPath string // patterns file path
 
+	// planInputs holds human-supplied values for a running plan. It is memory
+	// only: values are never persisted, so a restart clears them and the plan
+	// blocks until they are supplied again.
+	planInputs map[string]map[string]string
+
 	// activity DB (SQLite; out-of-band from state.json)
 	activitiesDB *sql.DB
 
@@ -395,6 +421,10 @@ type Store struct {
 
 	// onMailbox wakes a worker's long-poll when a Telegram message is enqueued.
 	onMailbox chan struct{}
+
+	// onNudge wakes the session-addressed long-poll. It is separate from
+	// onMailbox so the two queues never wake each other's readers.
+	onNudge chan struct{}
 
 	// onTelegram wakes the Telegram poller when the coordinator says the front
 	// door moved (a claim, a revocation), so the holder refetches the allow-list
@@ -467,6 +497,7 @@ func New(path, logPath, patternsPath, activitiesPath string, maxLog int) (*Store
 	s := &Store{
 		path: path, logPath: logPath, patternsPath: patternsPath, maxLog: maxLog,
 		onMailbox:   make(chan struct{}, 8),
+		onNudge:     make(chan struct{}, 8),
 		onTelegram:  make(chan struct{}, 8),
 		unreachable: map[string][]UnreachablePort{},
 	}
@@ -707,10 +738,12 @@ func (s *Store) RevokeSecret(id string, version int) error {
 			continue
 		}
 		rec := s.state.Secrets[i]
+		old := rec.ContentVersion
 		rec.Value = ""
 		rec.Revoked = true
 		rec.ContentVersion = version
 		s.state.Secrets[i] = rec
+		log.Printf("store: version tombstone resource=%s name=%q old=%d new=%d reason=revoke", rec.ID, rec.Name, old, version)
 		found = true
 	}
 	if !found {
@@ -729,7 +762,7 @@ func (s *Store) SecretByID(id string) (SecretRec, bool) {
 	defer s.mu.RUnlock()
 	for _, rec := range s.state.Secrets {
 		if rec.ID == id {
-			return rec, true
+			return cloneSecretRec(rec), true
 		}
 	}
 	return SecretRec{}, false
@@ -741,7 +774,7 @@ func (s *Store) SecretByEnvKey(envKey string) (SecretRec, bool) {
 	defer s.mu.RUnlock()
 	for _, rec := range s.state.Secrets {
 		if rec.EnvKey != "" && rec.EnvKey == envKey {
-			return rec, true
+			return cloneSecretRec(rec), true
 		}
 	}
 	return SecretRec{}, false
@@ -753,7 +786,7 @@ func (s *Store) SecretByPlaceholder(placeholder string) (SecretRec, bool) {
 	defer s.mu.RUnlock()
 	for _, rec := range s.state.Secrets {
 		if rec.Placeholder == placeholder {
-			return rec, true
+			return cloneSecretRec(rec), true
 		}
 	}
 	return SecretRec{}, false
@@ -767,7 +800,7 @@ func (s *Store) SecretPlaceholderTaken(placeholder string) (SecretRec, bool) {
 	defer s.mu.RUnlock()
 	for _, rec := range s.state.Secrets {
 		if rec.Placeholder == placeholder {
-			return rec, true
+			return cloneSecretRec(rec), true
 		}
 	}
 	return SecretRec{}, false
@@ -783,7 +816,7 @@ func (s *Store) SecretByTechnocoreID(id string) (SecretRec, bool) {
 	defer s.mu.RUnlock()
 	for _, rec := range s.state.Secrets {
 		if rec.TechnocoreID == id {
-			return rec, true
+			return cloneSecretRec(rec), true
 		}
 	}
 	return SecretRec{}, false
@@ -804,6 +837,44 @@ func (s *Store) SetEnvKey(id, envKey string) error {
 		return s.writePlaceholdersEnvLocked()
 	}
 	return fmt.Errorf("secret %s not found", id)
+}
+
+// MarkPublishFailed records that the coordinator refused this row's publication.
+// The count is what makes a permanently losing write visible: without it an
+// unpublishable edit looked exactly like a published one on disk.
+func (s *Store) MarkPublishFailed(id, reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, rec := range s.state.Secrets {
+		if rec.ID != id {
+			continue
+		}
+		s.state.Secrets[i].PublishFailures++
+		s.state.Secrets[i].PublishError = reason
+		// Failures are diagnostic, not an authorization decision, so a write
+		// failure here must never block the reconcile pass that recorded it.
+		_ = s.save()
+		return
+	}
+}
+
+// ClearPublishFailed forgets a recorded publication failure after the
+// coordinator accepts the row again.
+func (s *Store) ClearPublishFailed(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, rec := range s.state.Secrets {
+		if rec.ID != id {
+			continue
+		}
+		if rec.PublishFailures == 0 && rec.PublishError == "" {
+			return
+		}
+		s.state.Secrets[i].PublishFailures = 0
+		s.state.Secrets[i].PublishError = ""
+		_ = s.save()
+		return
+	}
 }
 
 // defaultPiProviderID is the provider key used for the pre-stack single
@@ -1851,9 +1922,85 @@ func recordOnlyPattern(r Record, patternID string) bool {
 
 // ---- copy helpers (defensive: callers can't mutate store state) ----
 
+// cloneSecretRec returns a deep copy of one vault row.
+//
+// Every accessor returns a clone. The rows are handed to handlers that edit them
+// in place -- the Coolify topology editor sets roles on the row it read -- and a
+// shallow copy shares the *Config pointer and the Servers backing
+// array with live state. Such an edit therefore wrote through to the store
+// before the handler's conflict check ran, so ReplaceSecretIfUnchanged compared a
+// slice the caller had already mutated: reflect.DeepEqual always saw the two as
+// equal and no concurrent write was ever detected. copyRecs had the same problem
+// one level down, so Secrets() handed out shared slices too, including to the
+// publish pass that iterates it.
+func cloneSecretRec(rec SecretRec) SecretRec {
+	out := rec
+	out.AllowedHosts = append([]string(nil), rec.AllowedHosts...)
+	out.Workers = append([]string(nil), rec.Workers...)
+	out.PublishedRecipients = append([]string(nil), rec.PublishedRecipients...)
+	if rec.Git != nil {
+		cfg := *rec.Git
+		cfg.Hints = cloneStringMap(rec.Git.Hints)
+		out.Git = &cfg
+	}
+	if rec.Coolify != nil {
+		cfg := *rec.Coolify
+		cfg.Hints = cloneStringMap(rec.Coolify.Hints)
+		cfg.Servers = make([]coolify.ServerConfig, len(rec.Coolify.Servers))
+		for i, srv := range rec.Coolify.Servers {
+			entry := srv
+			entry.Roles = append([]coolify.RoleConfig(nil), srv.Roles...)
+			cfg.Servers[i] = entry
+		}
+		out.Coolify = &cfg
+	}
+	if rec.Namecheap != nil {
+		cfg := *rec.Namecheap
+		cfg.Allow = append([]string(nil), rec.Namecheap.Allow...)
+		cfg.Hints = cloneStringMap(rec.Namecheap.Hints)
+		if rec.Namecheap.Registrant != nil {
+			contact := *rec.Namecheap.Registrant
+			cfg.Registrant = &contact
+		}
+		out.Namecheap = &cfg
+	}
+	if rec.Observability != nil {
+		cfg := *rec.Observability
+		cfg.Services = cloneStringMap(rec.Observability.Services)
+		cfg.Hints = cloneStringMap(rec.Observability.Hints)
+		out.Observability = &cfg
+	}
+	if rec.Cloudflare != nil {
+		cfg := *rec.Cloudflare
+		cfg.Allow = append([]string(nil), rec.Cloudflare.Allow...)
+		cfg.Hints = cloneStringMap(rec.Cloudflare.Hints)
+		if rec.Cloudflare.Registrant != nil {
+			contact := *rec.Cloudflare.Registrant
+			cfg.Registrant = &contact
+		}
+		out.Cloudflare = &cfg
+	}
+	return out
+}
+
+// cloneStringMap copies a map, preserving nil so a nil field does not become an
+// empty one (which would change the encoded bundle bytes and mint a version).
+func cloneStringMap(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
 func copyRecs(in []SecretRec) []SecretRec {
 	out := make([]SecretRec, len(in))
-	copy(out, in)
+	for i, rec := range in {
+		out[i] = cloneSecretRec(rec)
+	}
 	return out
 }
 func copyRuleRecs(in []RuleRec) []RuleRec { out := make([]RuleRec, len(in)); copy(out, in); return out }

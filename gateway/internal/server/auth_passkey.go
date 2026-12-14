@@ -107,6 +107,18 @@ func isLoopbackHost(host string) bool {
 	return host == "localhost" || strings.HasPrefix(host, "127.") || host == "::1"
 }
 
+// passkeyRefusedLocally reports that passkeys are unavailable on a local
+// dashboard, where the origin is piso.local or an IP. It writes the refusal.
+func (s *Server) passkeyRefusedLocally(w http.ResponseWriter, r *http.Request) bool {
+	if !localRequest(r) {
+		return false
+	}
+	writeJSON(w, http.StatusForbidden, map[string]string{
+		"error": "passkeys are not available locally; use a nostr signer",
+	})
+	return true
+}
+
 // jsonBody decodes a small JSON body, tolerating an empty one.
 func jsonBody(r *http.Request, dst any) error {
 	if r.Body == nil {
@@ -149,6 +161,9 @@ func (s *Server) storePasskey(cred *webauthn.Credential, label string, replaceID
 
 // POST /auth/passkey/login/begin -> assertion options
 func (s *Server) handlePasskeyLoginBegin(w http.ResponseWriter, r *http.Request) {
+	if s.passkeyRefusedLocally(w, r) {
+		return
+	}
 	if !sameOrigin(r) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
 		return
@@ -176,7 +191,7 @@ func (s *Server) handlePasskeyLoginBegin(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	data, _ := json.Marshal(session)
-	if err := s.setCeremony(w, ceremony{Purpose: "passkey-login", Data: data}); err != nil {
+	if err := s.setCeremony(w, r, ceremony{Purpose: "passkey-login", Data: data}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -185,6 +200,9 @@ func (s *Server) handlePasskeyLoginBegin(w http.ResponseWriter, r *http.Request)
 
 // POST /auth/passkey/login/finish -> session cookie
 func (s *Server) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request) {
+	if s.passkeyRefusedLocally(w, r) {
+		return
+	}
 	if !sameOrigin(r) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
 		return
@@ -225,7 +243,7 @@ func (s *Server) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	s.issueSession(w, rec.ID, store.CredentialPasskey)
+	s.issueSession(w, r, rec.ID, store.CredentialPasskey)
 	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "kind": store.CredentialPasskey})
 }
 
@@ -296,7 +314,7 @@ func (s *Server) passkeyRegisterBegin(w http.ResponseWriter, r *http.Request, pu
 		return
 	}
 	data, _ := json.Marshal(session)
-	if err := s.setCeremony(w, ceremony{Purpose: purpose, Link: link, StepUp: stepUp, Data: data}); err != nil {
+	if err := s.setCeremony(w, r, ceremony{Purpose: purpose, Link: link, StepUp: stepUp, Data: data}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -331,7 +349,7 @@ func (s *Server) finishPasskeyRegistration(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	s.issueSession(w, rec.ID, store.CredentialPasskey)
+	s.issueSession(w, r, rec.ID, store.CredentialPasskey)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"registered": true,
 		"id":         rec.ID,
@@ -342,6 +360,9 @@ func (s *Server) finishPasskeyRegistration(w http.ResponseWriter, r *http.Reques
 
 // POST /auth/passkey/register/begin -> creation options
 func (s *Server) handlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Request) {
+	if s.passkeyRefusedLocally(w, r) {
+		return
+	}
 	if !sameOrigin(r) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
 		return
@@ -365,6 +386,9 @@ func (s *Server) handlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Reque
 
 // POST /auth/passkey/register/finish -> credential stored + session cookie
 func (s *Server) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Request) {
+	if s.passkeyRefusedLocally(w, r) {
+		return
+	}
 	if !sameOrigin(r) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
 		return
@@ -396,6 +420,9 @@ func (s *Server) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Requ
 // POST /api/v1/auth/passkey/add/begin -> creation options for a signed-in
 // operator who has just re-authenticated with an existing credential.
 func (s *Server) handlePasskeyAddBegin(w http.ResponseWriter, r *http.Request) {
+	if s.passkeyRefusedLocally(w, r) {
+		return
+	}
 	if !sameOrigin(r) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
 		return
@@ -416,6 +443,9 @@ func (s *Server) handlePasskeyAddBegin(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/auth/passkey/add/finish -> credential stored + session cookie
 func (s *Server) handlePasskeyAddFinish(w http.ResponseWriter, r *http.Request) {
+	if s.passkeyRefusedLocally(w, r) {
+		return
+	}
 	if !sameOrigin(r) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
 		return
@@ -439,6 +469,9 @@ func (s *Server) handlePasskeyAddFinish(w http.ResponseWriter, r *http.Request) 
 
 // POST /api/v1/auth/stepup/passkey/begin -> assertion options
 func (s *Server) handleStepUpPasskeyBegin(w http.ResponseWriter, r *http.Request) {
+	if s.passkeyRefusedLocally(w, r) {
+		return
+	}
 	if !sameOrigin(r) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
 		return
@@ -469,7 +502,7 @@ func (s *Server) handleStepUpPasskeyBegin(w http.ResponseWriter, r *http.Request
 		return
 	}
 	data, _ := json.Marshal(session)
-	if err := s.setCeremony(w, ceremony{Purpose: "stepup-passkey", Data: data}); err != nil {
+	if err := s.setCeremony(w, r, ceremony{Purpose: "stepup-passkey", Data: data}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -478,6 +511,9 @@ func (s *Server) handleStepUpPasskeyBegin(w http.ResponseWriter, r *http.Request
 
 // POST /api/v1/auth/stepup/passkey/finish -> step-up cookie
 func (s *Server) handleStepUpPasskeyFinish(w http.ResponseWriter, r *http.Request) {
+	if s.passkeyRefusedLocally(w, r) {
+		return
+	}
 	if !sameOrigin(r) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
 		return
@@ -522,7 +558,7 @@ func (s *Server) handleStepUpPasskeyFinish(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := s.setStepUp(w, sess.Cred); err != nil {
+	if err := s.setStepUp(w, r, sess.Cred); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}

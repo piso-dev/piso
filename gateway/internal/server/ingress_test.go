@@ -18,6 +18,10 @@ import (
 
 func testServer(t *testing.T) *Server {
 	t.Helper()
+	// Most dashboard tests exercise features that now sit behind the login
+	// gate. Disable the gate here; the auth tests set PISO_DASHBOARD_AUTH
+	// explicitly to test it.
+	t.Setenv("PISO_DASHBOARD_AUTH", "off")
 	dir := t.TempDir()
 	st, err := store.New(filepath.Join(dir, "state.json"), filepath.Join(dir, "log.jsonl"), filepath.Join(dir, "patterns.json"), filepath.Join(dir, "activities.db"), 20)
 	if err != nil {
@@ -333,11 +337,11 @@ func TestApexRouteRedirectsToSubdomain(t *testing.T) {
 
 func TestIngressPublicURLUsesEnvPort(t *testing.T) {
 	t.Setenv("PISO_INGRESS_PORT", "8443")
-	if got := ingressPublicURL("plan-demo"); got != "http://piso.local:8443/?route=plan-demo" {
+	if got := ingressPublicURL("plan-demo"); got != "https://piso.local:8443/?route=plan-demo" {
 		t.Fatalf("got %q", got)
 	}
 	t.Setenv("PISO_INGRESS_PORT", "80")
-	if got := ingressPublicURL("plan-demo"); got != "http://piso.local/?route=plan-demo" {
+	if got := ingressPublicURL("plan-demo"); got != "https://piso.local/?route=plan-demo" {
 		t.Fatalf("got %q", got)
 	}
 }

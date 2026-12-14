@@ -73,6 +73,12 @@ func remoteIP(r *http.Request) string {
 }
 
 func main() {
+	// repair-sealed is an operator command, not part of the server. It runs in
+	// this process so it uses the same store code; stop the gateway first, or a
+	// running gateway will overwrite the state it writes.
+	if len(os.Args) > 1 && os.Args[1] == "repair-sealed" {
+		os.Exit(repairSealedCmd(os.Args[2:]))
+	}
 	var (
 		statePath      = flag.String("state", envOr("PISO_STATE_FILE", ".piso/state.json"), "state file (secrets/rules/domains/exceptions/routes)")
 		patternsPath   = flag.String("patterns", envOr("PISO_PATTERNS_FILE", ".piso/patterns.json"), "credential pattern library file")
@@ -84,6 +90,7 @@ func main() {
 		ctrlAddr       = flag.String("ctrl-listen", envOr("PISO_CTRL_LISTEN", ":8081"), "control plane (UI+API) listen addr")
 		workerAddr     = flag.String("worker-listen", envOr("PISO_WORKER_LISTEN", ":8083"), "worker API listen addr (vpc only)")
 		publicAddr     = flag.String("public-listen", envOr("PISO_PUBLIC_LISTEN", ":8443"), "TLS mux for remote workers (CONNECT + worker API)")
+		webTLSAddr     = flag.String("web-tls-listen", envOr("PISO_WEB_TLS_LISTEN", ":8444"), "TLS web (dashboard + ingress) listen addr")
 		ingressAddr    = flag.String("ingress-listen", envOr("PISO_INGRESS_LISTEN", ":8082"), "ingress reverse proxy listen addr")
 		dnsAddr        = flag.String("dns-listen", envOr("PISO_DNS_LISTEN", ":53"), "application DNS resolver listen addr (piso_dns / internal networks only)")
 		maxLog         = flag.Int("max-log", 5000, "max in-memory log records")
@@ -120,7 +127,12 @@ func main() {
 	// long poll and to own the allow-list, and the coordinator client needs the
 	// data directory, so the clients are attached after DataDir is known.
 	srv.AttachCoordinator()
-	go technocore.Run(st, srv.DataDir)
+	// Install the reconcile trigger before any HTTP server starts, so a dashboard
+	// write can never arrive before the nudge hook exists. A nudge with no hook
+	// is a safe no-op, but that window would silently delay the pass to the next
+	// 45 s tick.
+	reconciler := technocore.StartReconciler(st, srv.DataDir)
+	go technocore.Run(st, srv.DataDir, reconciler)
 	go srv.RunAIBoostSharing(context.Background())
 	go srv.RunProviderPricing(context.Background())
 	go srv.RunExternalActions(context.Background())
@@ -137,6 +149,11 @@ func main() {
 	go serve("worker-api", *workerAddr, srv.WorkerHandler())
 	go serve("ingress", *ingressAddr, srv.IngressHandler())
 	go serve("egress-proxy", *proxyAddr, h)
+	// The dashboard and ingress over TLS, so a browser gets a secure context.
+	// NIP-07 signers refuse to inject on an insecure origin, and a secure
+	// context also allows the __Host- session cookie. The plain control
+	// listener stays for the CLI and health checks.
+	go servePublicTLS("web-tls", *webTLSAddr, "piso.local", ca, srv.WebHandler())
 	// Application DNS: egress sidecars point their Compose `dns:` at the
 	// gateway (see compose/examples/transparent-egress.yaml), because the
 	// sidecar namespace allows no other upstream. An allowed name maps to a

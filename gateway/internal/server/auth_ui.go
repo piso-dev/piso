@@ -27,6 +27,10 @@ button:hover:not(:disabled){background:#222c37;border-color:#3a4757}
 button:disabled{opacity:.45;cursor:not-allowed}
 button.primary{background:#2f6f4f;border-color:#3d8a63;color:#eafff3}
 button.primary:hover:not(:disabled){background:#37805b}
+/* While a sign-in is in flight the button itself shows the progress and turns
+   amber, so no separate loading line is drawn below the form. */
+button.loading{background:#4a3a1c;border-color:#a9823f;color:#f6c98a;opacity:1;cursor:progress}
+button.loading:hover:not(:disabled){background:#4a3a1c}
 hr{border:0;border-top:1px solid #232d38;margin:18px 0}
 code{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:#0b0f14;
   border:1px solid #222c36;border-radius:6px;padding:1px 5px;color:#b7c6d4}
@@ -39,19 +43,35 @@ input{width:100%;padding:10px 12px;margin:0 0 10px;border-radius:9px;
 
 // authPageHTML renders the login or enroll page. The link parameters are passed
 // through untouched so the enroll flow can re-verify them on every step.
-func authPageHTML(mode, enrollQuery string) string {
+func authPageHTML(mode, enrollQuery string, local bool) string {
+	// A passkey is bound to one origin and unreliable on piso.local or an IP,
+	// so local login offers only the nostr signer.
+	passkeyEnroll := `<button id="passkey" class="primary">Register a passkey</button>
+`
+	passkeyLogin := `<button id="passkey" class="primary">Sign in with a passkey</button>
+`
+	if local {
+		passkeyEnroll, passkeyLogin = "", ""
+	}
 	var body strings.Builder
 	switch mode {
 	case "enroll":
-		body.WriteString(`<h1>Add a credential</h1>
+		if local {
+			body.WriteString(`<h1>Add a credential</h1>
+<p>This link is single use and expires in ten minutes. Add the nostr key your
+signer holds.</p>` + passkeyEnroll + `<button id="nostr" class="primary">Add this nostr signer</button>
+<input id="label" placeholder="device label (optional)">
+<div id="msg"></div>
+<p class="note">Local login uses nostr only.</p>`)
+		} else {
+			body.WriteString(`<h1>Add a credential</h1>
 <p>This link is single use and expires in ten minutes. Register a passkey or
-add the nostr key your signer holds.</p>
-<button id="passkey" class="primary">Register a passkey</button>
-<button id="nostr">Add this nostr signer</button>
+add the nostr key your signer holds.</p>` + passkeyEnroll + `<button id="nostr">Add this nostr signer</button>
 <input id="label" placeholder="device label (optional)">
 <div id="msg"></div>
 <p class="note">Whichever you add first becomes the dashboard login. Add the
 other later with <code>piso gateway auth enroll</code>.</p>`)
+		}
 	case "denied":
 		body.WriteString(`<h1>Link not valid</h1>
 <p>This enrollment link is expired, already used, or was not minted for this
@@ -59,13 +79,19 @@ gateway. Mint a new one on the host:</p>
 <button id="copy" class="primary">Show the command</button>
 <div id="msg"></div>`)
 	default:
-		body.WriteString(`<h1>piso gateway</h1>
-<p>Sign in to reach the dashboard.</p>
-<button id="passkey" class="primary">Sign in with a passkey</button>
-<button id="nostr">Sign in with nostr</button>
+		if local {
+			body.WriteString(`<h1>piso gateway</h1>
+<p>Sign in to reach the dashboard.</p>` + passkeyLogin + `<button id="nostr" class="primary">Sign in with nostr</button>
+<div id="msg"></div>
+<p class="note">Local login uses your nostr signer. No credential yet? Run
+<code>piso gateway auth add-nostr &lt;npub&gt;</code> on the gateway host.</p>`)
+		} else {
+			body.WriteString(`<h1>piso gateway</h1>
+<p>Sign in to reach the dashboard.</p>` + passkeyLogin + `<button id="nostr">Sign in with nostr</button>
 <div id="msg"></div>
 <p class="note">No credential yet? Run <code>piso gateway auth enroll</code> on
 the gateway host.</p>`)
+		}
 	}
 	return fmt.Sprintf(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -151,13 +177,30 @@ function labelValue() {
 }
 
 // --- nostr -----------------------------------------------------------------
-function requireSigner() {
-  if (!window.nostr) throw new Error('no nostr signer in this browser (install a NIP-07 extension)');
-  return window.nostr;
+// requireSigner waits briefly for a NIP-07 provider, then checks the method it
+// actually needs. Some extensions inject window.nostr after load, and another
+// extension can define window.nostr without signEvent; both used to fail with
+// the opaque "nostr.signEvent is not a function".
+async function requireSigner() {
+  for (let i = 0; i < 20; i++) {
+    let s = window.nostr;
+    // Some bridges publish a promise that resolves to the real provider.
+    if (s && typeof s.then === 'function') {
+      try { s = await s; } catch (e) { s = null; }
+    }
+    if (s && typeof s.signEvent === 'function') return s;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const s = window.nostr;
+  if (!s) throw new Error('No nostr signer found. Install a NIP-07 extension (Alby, nos2x, Nostore) and allow it on this page.');
+  const names = (o) => { try { return Object.getOwnPropertyNames(o).join(', ') || '(none)'; } catch (e) { return '(unreadable)'; } };
+  let proto = '(none)';
+  try { proto = names(Object.getPrototypeOf(s) || {}); } catch (e) {}
+  throw new Error('window.nostr has no signEvent method. type=' + typeof s + ' thenable=' + (typeof s.then === 'function') + ' own=[' + names(s) + '] proto=[' + proto + '].');
 }
 
 async function signedEvent(purpose) {
-  const nostr = requireSigner();
+  const nostr = await requireSigner();
   const ch = await (await fetch('/auth/nostr/challenge?purpose=' + purpose, { credentials: 'same-origin' })).json();
   const event = {
     kind: ch.kind, created_at: Math.floor(Date.now() / 1000), content: '',
@@ -179,13 +222,21 @@ async function nostrEnroll() {
 }
 
 // --- wiring ----------------------------------------------------------------
-const on = (id, fn) => {
+const on = (id, fn, busy) => {
   const el = document.getElementById(id);
   if (!el) return;
   el.addEventListener('click', async () => {
+    const original = el.textContent;
+    // Clear the previous result, then show progress on the button itself so no
+    // separate loading line appears.
+    msg('');
     el.disabled = true;
+    el.classList.add('loading');
+    if (busy) el.textContent = busy;
     try { await fn(); }
     catch (e) {
+      el.classList.remove('loading');
+      el.textContent = original;
       msg(e.message || String(e));
       el.disabled = false;
     }
@@ -193,13 +244,11 @@ const on = (id, fn) => {
 };
 
 on('passkey', async () => {
-  msg('waiting for your authenticator…');
   if (MODE === 'enroll') await passkeyRegister(); else await passkeyLogin();
-});
+}, 'Waiting for your authenticator…');
 on('nostr', async () => {
-  msg('waiting for your signer…');
   if (MODE === 'enroll') await nostrEnroll(); else await nostrLogin();
-});
+}, 'Waiting for your signer…');
 on('copy', async () => {
   const cmd = 'piso gateway auth enroll';
   try { await navigator.clipboard.writeText(cmd); msg('copied: ' + cmd, true); }
@@ -233,22 +282,22 @@ func jsString(s string) string {
 	return b.String()
 }
 
-func (s *Server) writeAuthPage(w http.ResponseWriter, mode, enrollQuery string) {
+func (s *Server) writeAuthPage(w http.ResponseWriter, r *http.Request, mode, enrollQuery string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(authPageHTML(mode, enrollQuery)))
+	_, _ = w.Write([]byte(authPageHTML(mode, enrollQuery, localRequest(r))))
 }
 
 // serveLoginPage renders the login page for an unauthenticated navigation.
 func (s *Server) serveLoginPage(w http.ResponseWriter, r *http.Request) {
-	s.writeAuthPage(w, "login", "")
+	s.writeAuthPage(w, r, "login", "")
 }
 
 // serveAuthPage renders the enroll or denied page, carrying the link through.
 func (s *Server) serveAuthPage(w http.ResponseWriter, r *http.Request, mode string) {
-	s.writeAuthPage(w, mode, r.URL.RawQuery)
+	s.writeAuthPage(w, r, mode, r.URL.RawQuery)
 }

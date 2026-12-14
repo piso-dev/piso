@@ -381,11 +381,14 @@ func TestInternalTargetPolicy(t *testing.T) {
 	}
 }
 
-func TestControlPlaneHostAllowed(t *testing.T) {
+func TestControlPlaneHostBlockedOnEgress(t *testing.T) {
+	// The egress proxy dials from the gateway's namespace, where .piso.local is
+	// the gateway itself. The worker reaches the control API on GATEWAY_URL
+	// with NO_PROXY, never through this proxy, so egress must refuse it.
 	in := Input{Host: "gateway.piso.local", Path: "/api/v1/secrets", Scan: scanner.Result{}}
 	d := Decide(in)
-	if d.Action != model.ActionAllow {
-		t.Fatalf("control plane must be reachable from worker: %q %+v", d.Action, d.Reasons)
+	if d.Action != model.ActionBlock {
+		t.Fatalf("control-plane host must block on egress, got %q %+v", d.Action, d.Reasons)
 	}
 }
 

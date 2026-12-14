@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"log"
+	"slices"
+	"strings"
 
 	"piso/gateway/internal/store"
 )
@@ -48,6 +50,39 @@ func (s *Server) saveSecret(ctx context.Context, rec store.SecretRec) ([]RetryRe
 		return nil, err
 	}
 	return s.seedSecretRules(ctx, rec)
+}
+
+// secretScopeChanging reports whether a PUT would change a secret's destination
+// binding, worker scope, or gateway-only flag. Those are the fields an SSRF
+// rewrites to exfiltrate a value, so they need a fresh step-up.
+func secretScopeChanging(existing store.SecretRec, allowedHosts []string, workers *[]string, gatewayOnly *bool) bool {
+	if !sameStringSet(store.CanonicalRuleHosts(existing.AllowedHosts), store.CanonicalRuleHosts(allowedHosts)) {
+		return true
+	}
+	if workers != nil && !sameStringSet(existing.Workers, *workers) {
+		return true
+	}
+	if gatewayOnly != nil && existing.GatewayOnly != *gatewayOnly {
+		return true
+	}
+	return false
+}
+
+// sameStringSet compares two string lists as case-insensitive sets.
+func sameStringSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	as := append([]string(nil), a...)
+	bs := append([]string(nil), b...)
+	slices.Sort(as)
+	slices.Sort(bs)
+	for i := range as {
+		if !strings.EqualFold(as[i], bs[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // secretHostWarnings surfaces a wildcard destination binding. "*" disables

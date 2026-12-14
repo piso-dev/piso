@@ -3,12 +3,14 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
 
 	"piso/gateway/internal/coolify"
 	"piso/gateway/internal/store"
+	"piso/gateway/internal/technocore"
 )
 
 // A Coolify connection is the same shape as a Git connection: a secret whose
@@ -28,6 +30,25 @@ type coolifyConnection struct {
 
 func coolifyView(rec store.SecretRec) coolifyConnection {
 	return coolifyConnection{rec.ID, rec.Name, *rec.Coolify, rec.Workers}
+}
+
+// coolifyConnection resolves a visible Coolify connection by id.
+func (s *Server) coolifyConnection(id string) (store.SecretRec, bool) {
+	rec, ok := s.Store.SecretByID(id)
+	if !ok || rec.Kind != coolify.Kind || rec.Coolify == nil || rec.Revoked || !s.Store.SecretVisibleOnGateway(rec) {
+		return store.SecretRec{}, false
+	}
+	return rec, true
+}
+
+// coolifyServerView is one server plus its Piso topology, for the dashboard's
+// topology editor. The internal IP is not shown here: the server summary reads
+// it from host metrics.
+type coolifyServerView struct {
+	UUID  string               `json:"uuid"`
+	Name  string               `json:"name"`
+	Port  int                  `json:"port,omitempty"`
+	Roles []coolify.RoleConfig `json:"roles,omitempty"`
 }
 
 func (s *Server) registerCoolify(mux *http.ServeMux) {
@@ -113,6 +134,91 @@ func (s *Server) registerCoolify(mux *http.ServeMux) {
 			return
 		}
 		w.WriteHeader(204)
+	})
+
+	// Topology. Roles and the declared port range are Piso metadata that Coolify
+	// does not model. They ride the connection bundle, so every enrolled gateway
+	// sees the same topology.
+	mux.HandleFunc("GET /api/v1/coolify/{id}/servers", func(w http.ResponseWriter, r *http.Request) {
+		rec, ok := s.coolifyConnection(r.PathValue("id"))
+		if !ok {
+			writeJSON(w, 404, map[string]string{"error": "Coolify connection not found"})
+			return
+		}
+		cfg, err := rec.Coolify.Normalize()
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), coolify.Timeout)
+		defer cancel()
+		servers, err := coolify.ListServers(ctx, s.httpClient(), cfg, rec.Value)
+		if err != nil {
+			writeJSON(w, 502, map[string]string{"error": err.Error()})
+			return
+		}
+		out := make([]coolifyServerView, 0, len(servers))
+		for _, srv := range servers {
+			view := coolifyServerView{UUID: srv.UUID, Name: srv.Name, Port: srv.Port}
+			if topo, ok := cfg.ServerTopology(srv.UUID); ok {
+				view.Roles = topo.Roles
+			}
+			out = append(out, view)
+		}
+		writeJSON(w, 200, map[string]any{"servers": out})
+	})
+	mux.HandleFunc("PUT /api/v1/coolify/{id}/servers", func(w http.ResponseWriter, r *http.Request) {
+		rec, ok := s.coolifyConnection(r.PathValue("id"))
+		if !ok {
+			writeJSON(w, 404, map[string]string{"error": "Coolify connection not found"})
+			return
+		}
+		var in struct {
+			Servers []coolify.ServerConfig `json:"servers"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&in) != nil {
+			writeJSON(w, 400, map[string]string{"error": "invalid server topology"})
+			return
+		}
+		// A role with no name is a mistake, not an empty role.
+		for _, srv := range in.Servers {
+			for _, role := range srv.Roles {
+				if strings.TrimSpace(role.Name) == "" {
+					writeJSON(w, 400, map[string]string{"error": "a role needs a name"})
+					return
+				}
+			}
+		}
+		cfg := *rec.Coolify
+		cfg.Servers = in.Servers
+		normalized, err := cfg.Normalize()
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		next := rec
+		next.Coolify = &normalized
+		// No HTTP happens in this handler, so the window for a concurrent write
+		// is the gap between reading the row and writing it back. It is narrow
+		// but real: a reconcile pull can land a token rotation there, and an
+		// unconditional write would resurrect the bundle that was read. The
+		// accessor returns a deep copy, so the comparison here is against a
+		// pristine snapshot rather than a slice this handler already edited.
+		if err := s.Store.ReplaceSecretIfUnchanged(rec, next); err != nil {
+			status := 500
+			if errors.Is(err, store.ErrSecretConflict) {
+				status = 409
+			}
+			writeJSON(w, status, map[string]string{"error": "could not save the server topology"})
+			return
+		}
+		// A topology edit lives inside the sealed bundle, so the reconcile pass
+		// is what gets it to the coordinator. Waiting for the timer left a long
+		// window in which the next pull replaced the edit with the old bundle.
+		technocore.Nudge()
+		writeJSON(w, 200, map[string]any{"servers": normalized.Servers})
 	})
 
 	// Deployment proposals. These are the human control plane only: a worker
@@ -253,6 +359,13 @@ func (s *Server) handleSaveCoolify(w http.ResponseWriter, r *http.Request) {
 		rec.ID = "sec_" + randID()
 		rec.CreatedAt = time.Now().UTC()
 	}
+	// The connection wizard edits the token, URL and hints. The topology has
+	// its own section and must survive a token rotation, so an edit that omits
+	// it keeps what is stored. A new connection inherits the vocabulary so the
+	// set stays single across the tab.
+	if editing && rec.Coolify != nil && len(config.Servers) == 0 {
+		config.Servers = rec.Coolify.Servers
+	}
 	if in.Token != "" {
 		rec.Value = in.Token
 	}
@@ -279,6 +392,7 @@ func (s *Server) handleSaveCoolify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]string{"error": "could not save Coolify connection"})
 		return
 	}
+	technocore.Nudge()
 	status := 201
 	if editing {
 		status = 200

@@ -342,6 +342,11 @@ type SecretSummary struct {
 	// TechnocoreID is the coordinator resource UUID, when this secret has been
 	// shared. The pi provider dropdown stores this, not the local sec_ id.
 	TechnocoreID string `json:"technocoreId,omitempty"`
+	// PublishFailures and PublishError report that a local edit never reached
+	// the coordinator: the reconcile pass was refused. Without them the change
+	// looked saved and silently reverted on the next pull.
+	PublishFailures int    `json:"publishFailures,omitempty"`
+	PublishError    string `json:"publishError,omitempty"`
 }
 
 // ToSummary strips the real value.

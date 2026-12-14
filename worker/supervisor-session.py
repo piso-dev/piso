@@ -25,6 +25,14 @@ Three things make a chat feel like the text box rather than a remote control:
   * each chat gets its own pi process started with a stable ``--session-id``,
     so a worker restart resumes the conversation instead of restarting it, and
     two people talking to the bot never share a context.
+
+A gateway event that must continue an agent — a plan that finished, an operator
+message — uses the same long-poll machinery but a separate queue. A *nudge*
+names one pi session (``tg-<chat>``, ``wn-<hash>``, ``ctl-<name>``) and carries
+the text to resume it with. A nudge for a session this process does not hold
+spawns pi with that ``--session-id``, so a finished turn, a restarted worker and
+a replaced container all continue the same transcript. Nothing is enqueued on
+behalf of the plan runner yet; the queue and this receiver are the capability.
 """
 import json
 import os
@@ -57,6 +65,12 @@ RENEW_SECS = int(os.environ.get("PISO_SUPERVISOR_RENEW_SECS", "40"))
 RETRY_SECS = int(os.environ.get("PISO_SUPERVISOR_RETRY_SECS", "20"))
 POLL_WAIT = int(os.environ.get("PISO_SUPERVISOR_WAIT", "25"))
 REPLY_MAX = 4096
+# Which session-addressed queues this process serves. The pi session id carries
+# its channel prefix, and a session must be served by the process that owns its
+# prompt (the Telegram prompt and the White Noise prompt differ). The Telegram
+# process also takes `ctl-` sessions, so a worker with a plan or an operator
+# message but no chat still has one place to resume it.
+NUDGE_CHANNELS = ("telegram", "ctl") if CHANNEL == "telegram" else ("whitenoise",)
 
 # Budget UTF-8 bytes conservatively, including balanced HTML and notices.
 CHUNK_MAX = max(256, min(3800, int(os.environ.get("PISO_SUPERVISOR_CHUNK", "3800"))))
@@ -226,18 +240,22 @@ def session_id(chat_id):
     return "tg-m%d" % abs(chat_id) if chat_id < 0 else "tg-%d" % chat_id
 
 
-def pi_argv(chat_id=None):
+def pi_argv(chat_id=None, session=None):
     # PISO_PI_CMD is a full-command override for tests and local harnesses; the
-    # default runs the real pi in RPC mode.
+    # default runs the real pi in RPC mode. `session` names the session id
+    # directly, for a nudge that addresses a session this process does not (yet)
+    # hold; --session-id then resumes that transcript or creates it.
     override = os.environ.get("PISO_PI_CMD", "").strip()
     if override:
         return shlex.split(override)
+    sid = session or (session_id(chat_id) if chat_id is not None else "")
+    whitenoise = isinstance(chat_id, tuple) or sid.startswith("wn-")
     binary = os.environ.get("PISO_PI_BIN", "pi")
     argv = [binary, "--mode", "rpc", "--name", "piso-supervisor",
             "--append-system-prompt", (os.path.join(os.path.dirname(TELEGRAM_PROMPT), "whitenoise-prompt.md")
-                                       if isinstance(chat_id, tuple) else TELEGRAM_PROMPT)]
-    if chat_id is not None:
-        argv += ["--session-id", session_id(chat_id)]
+                                       if whitenoise else TELEGRAM_PROMPT)]
+    if sid:
+        argv += ["--session-id", sid]
     extra = os.environ.get("PISO_PI_ARGS", "")
     if extra:
         argv.extend(shlex.split(extra))
@@ -305,6 +323,22 @@ class Gateway:
     def ack(self, ids):
         return self._request(
             "POST", "/api/v1/worker/messages/ack",
+            {"worker": self.worker, "ids": list(ids)},
+        )
+
+    def nudges(self, wait, channels=()):
+        """Long-poll the session-addressed queue for the channels this process
+        owns. A nudge is not a chat, so this is a separate queue and a separate
+        poll; only the ack decides that it was delivered."""
+        pairs = [("worker", self.worker), ("wait", wait)]
+        pairs += [("channel", c) for c in channels]
+        return self._request(
+            "GET", "/api/v1/worker/nudges?" + urllib.parse.urlencode(pairs), timeout=wait + 10,
+        )
+
+    def ack_nudges(self, ids):
+        return self._request(
+            "POST", "/api/v1/worker/nudges/ack",
             {"worker": self.worker, "ids": list(ids)},
         )
 
@@ -428,15 +462,19 @@ class PiRpc:
 
 
 class Session:
-    """One chat's pi process and the state of its current turn.
+    """One pi session's process and the state of its current turn.
 
-    The buffer, the activity line and the busy flag are per chat because a chat
-    is a conversation: sharing them would make two people talk over each other
-    and would answer in whichever chat spoke last.
+    The buffer, the activity line and the busy flag are per session because a
+    session is a conversation: sharing them would make two people talk over
+    each other and would answer in whichever chat spoke last. A nudge-only
+    session has no chat (``chat_id`` is None) and so no reply target.
     """
 
-    def __init__(self, chat_id):
+    def __init__(self, chat_id, session=""):
         self.chat_id = chat_id
+        # The pi session id. A chat session derives it from the chat; a
+        # nudge-only session is named by it and has no chat to answer into.
+        self.session = session or (session_id(chat_id) if chat_id is not None else "")
         self.rpc = None
         self.busy = False
         self.started = 0.0
@@ -508,11 +546,13 @@ class Session:
 
 
 class Supervisor:
-    """Owns the lease, the mailbox poll, and one pi session per chat."""
+    """Owns the lease, the mailbox poll, the nudge poll, and one pi session per
+    chat (plus session-addressed ones that have no chat)."""
 
-    def __init__(self, gateway, spawn_pi=None, wait=POLL_WAIT):
+    def __init__(self, gateway, spawn_pi=None, wait=POLL_WAIT, spawn_session=None):
         self.gateway = gateway
         self.spawn_pi = spawn_pi or default_spawn
+        self.spawn_session = spawn_session or default_spawn_session
         self.wait = wait
         self.sessions = {}
         self.status_ok = True
@@ -578,11 +618,41 @@ class Supervisor:
             return sess
 
     def start_pi(self, sess):
+        if sess.chat_id is None:
+            # A nudge-only session has no chat to address, so it is spawned by
+            # its pi session id. --session-id resumes that transcript or
+            # creates it, which is what "continue from the result" needs.
+            sess.rpc = self.spawn_session(
+                sess.session,
+                lambda rec, s=sess: self.on_event(s, rec),
+                lambda rec, handled=False, s=sess: self.on_response(s, rec, handled),
+            )
+            return
         sess.rpc = self.spawn_pi(
             sess.chat_id,
             lambda rec, s=sess: self.on_event(s, rec),
             lambda rec, handled=False, s=sess: self.on_response(s, rec, handled),
         )
+
+    def session_for(self, session):
+        """The session a nudge names, started on first use.
+
+        A live chat session is matched by its pi session id, so a nudge for
+        `tg-<chat>` steers the pi process that chat already owns instead of
+        starting a second process on the same transcript. Anything else is a
+        chat-less session keyed by the id itself.
+        """
+        with self._sessions_lock:
+            for sess in self.sessions.values():
+                if sess.session == session:
+                    sess.last_used = time.time()
+                    return sess
+            sess = Session(None, session)
+            self.sessions[("session", session)] = sess
+            self.start_pi(sess)
+            self._evict_locked()
+            log("started pi session %s for a nudge" % session)
+            return sess
 
     def _evict_locked(self):
         while len(self.sessions) > MAX_SESSIONS:
@@ -625,7 +695,10 @@ class Supervisor:
 
     def flush(self, sess, force=False):
         """Push the session's activity line, throttled. Telegram rate-limits
-        edits and a chat does not need to see every delta."""
+        edits and a chat does not need to see every delta. A nudge-only session
+        has no chat, so it has no activity line."""
+        if sess.chat_id is None:
+            return
         if not self.status_ok:
             return
         with sess.lock:
@@ -847,6 +920,11 @@ class Supervisor:
     # ---- chat commands ----
 
     def tell(self, sess, text, final=False):
+        if sess.chat_id is None:
+            # A chat-less session has no reply target; its answer stays in the
+            # transcript, which the session id already addresses.
+            log("session %s has no chat to answer into" % sess.session)
+            return
         plain = isinstance(sess.chat_id, tuple)
         rendered = text if plain else tg.markdown(text)
         parts = chunk_text(rendered, CHUNK_MAX // 4) if plain else tg.chunks(rendered, limit=CHUNK_MAX)
@@ -892,7 +970,7 @@ class Supervisor:
         else:
             self.prompt(sess, text)
 
-    def prompt(self, sess, text):
+    def prompt(self, sess, text, handler=None):
         """While a turn runs a message steers it (delivered after the current
         tool calls); when idle it starts a turn."""
         with sess.lock:
@@ -908,7 +986,7 @@ class Supervisor:
                 sess.status_at = 0.0
                 sess.pending = None
         cmd = {"type": "steer", "message": text} if busy else {"type": "prompt", "message": text}
-        self.request(sess, cmd)
+        return self.request(sess, cmd, handler)
 
     def interrupt(self, sess):
         with sess.lock:
@@ -982,12 +1060,80 @@ class Supervisor:
                 log("ack failed for %s: %s" % (message.get("id"), exc))
         return len(messages)
 
+    # ---- session-addressed nudges ----
+
+    def ack_nudge(self, nudge_id):
+        try:
+            self.gateway.ack_nudges([nudge_id])
+        except Exception as exc:
+            log("nudge ack failed for %s: %s" % (nudge_id, exc))
+
+    def deliver_nudge(self, item):
+        """Feed one nudge into the session it names.
+
+        The ack is what ends a delivery. A prompt is acked when pi answers its
+        id, so a write that never reached pi is redelivered instead of lost; an
+        abort or a new session has no answer to wait for and is acked on send.
+        """
+        nudge_id = item.get("id")
+        session = (item.get("session") or "").strip()
+        kind = (item.get("kind") or "prompt").strip()
+        text = (item.get("text") or "").strip()
+        if not session or (kind not in ("abort", "new") and not text):
+            log("dropping unusable nudge %s" % nudge_id)
+            self.ack_nudge(nudge_id)
+            return False
+        sess = self.session_for(session)
+        if kind == "abort":
+            self.interrupt(sess)
+            self.ack_nudge(nudge_id)
+            return True
+        if kind == "new":
+            self.new_session(sess)
+            self.ack_nudge(nudge_id)
+            return True
+        # "steer" and "prompt" share one path: the session decides, because only
+        # it knows whether a turn is running. A steer on an idle session is a
+        # prompt, which is the useful reading of both.
+        if self.prompt(sess, text, lambda _rec: self.ack_nudge(nudge_id)) is None:
+            return False
+        return True
+
+    def drain_nudges(self):
+        """One nudge poll. Returns the number handed out.
+
+        Restarting a dead session is the mailbox loop's job (`revive`), which
+        runs on every poll of this process. Doing it here as well would let two
+        threads spawn pi for the same session at once, and a nudge that lands on
+        a just-dead session is redelivered by the visibility window anyway.
+        """
+        result = self.gateway.nudges(self.wait, NUDGE_CHANNELS)
+        items = result.get("nudges") or []
+        for item in items:
+            try:
+                self.deliver_nudge(item)
+            except Exception as exc:
+                log("nudge %s failed: %s" % (item.get("id"), exc))
+        return len(items)
+
+    def nudge_loop(self):
+        """Serve session-addressed nudges. Deliberately not gated on the
+        supervisor lease: a plan completion is not a chat, and a worker that
+        serves no bot must still be able to continue its own session."""
+        while not self._stop.is_set():
+            try:
+                self.drain_nudges()
+            except Exception as exc:
+                log("nudge poll failed: %s" % exc)
+                self._stop.wait(RETRY_SECS)
+
     def run(self):
         # Take the lease once before polling, so the very first mailbox poll is
         # not refused just because the background renewal has not run yet.
         self.lease_once()
         threading.Thread(target=self.lease_loop, daemon=True).start()
         threading.Thread(target=self.status_loop, daemon=True).start()
+        threading.Thread(target=self.nudge_loop, daemon=True).start()
         while not self._stop.is_set():
             try:
                 self.drain_once()
@@ -1011,7 +1157,10 @@ class WhiteNoiseGateway(Gateway):
     """Separate routes and plaintext replies; no Telegram HTML or live previews."""
 
     def _request(self, method, path, *args, **kwargs):
-        path = path.replace("/api/v1/worker/", "/api/v1/worker/whitenoise/", 1)
+        if "/nudges" not in path:
+            # The nudge queue is one route for every channel; only the
+            # chat-shaped routes have a per-channel twin.
+            path = path.replace("/api/v1/worker/", "/api/v1/worker/whitenoise/", 1)
         return super()._request(method, path, *args, **kwargs)
 
     def reply(self, chat_id, text):
@@ -1028,6 +1177,12 @@ class WhiteNoiseGateway(Gateway):
 def default_spawn(chat_id, on_event, on_response):
     """One `pi --mode rpc` process for one chat, resumed by its session id."""
     return PiRpc(pi_argv(chat_id), on_event, on_response)
+
+
+def default_spawn_session(session, on_event, on_response):
+    """One `pi --mode rpc` process for a chat-less nudge session, named by its
+    pi session id. --session-id resumes that transcript or creates it."""
+    return PiRpc(pi_argv(session=session), on_event, on_response)
 
 
 def main():

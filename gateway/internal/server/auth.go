@@ -45,14 +45,70 @@ const (
 	envDashboardAuth = "PISO_DASHBOARD_AUTH"
 	envDashboardHost = "PISO_DASHBOARD_HOST"
 
-	sessionCookie  = "__Host-piso_sess"
-	ceremonyCookie = "__Host-piso_ceremony"
-	stepUpCookie   = "__Host-piso_stepup"
+	// Cookie base names. A __Host- prefix is added only on HTTPS, because the
+	// prefix requires Secure and a browser drops a Secure cookie on plain HTTP.
+	// The dashboard is served over https://piso.local, so browser sessions get
+	// the stronger prefix; the bare name remains for plain-HTTP loopback
+	// requests (the CLI and health checks on the control port).
+	sessionCookieBase  = "piso_sess"
+	ceremonyCookieBase = "piso_ceremony"
+	stepUpCookieBase   = "piso_stepup"
 
-	sessionTTL  = 12 * time.Hour
+	// sessionTTL is the idle window. Background polling does not refresh it;
+	// only POST /auth/touch does, so an idle browser is logged out after this.
+	sessionTTL  = time.Hour
 	ceremonyTTL = 5 * time.Minute
 	stepUpTTL   = 5 * time.Minute
 )
+
+// secureRequest reports whether the browser connection is HTTPS, directly or
+// through a trusted TLS terminator. The __Host- prefix requires it.
+func secureRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+// cookieNames returns the preferred name first, then the fallback, so a reader
+// accepts a cookie set under either scheme.
+func cookieNames(base string, secure bool) []string {
+	if secure {
+		return []string{"__Host-" + base, base}
+	}
+	return []string{base, "__Host-" + base}
+}
+
+func readCookie(r *http.Request, base string) (*http.Cookie, error) {
+	for _, name := range cookieNames(base, secureRequest(r)) {
+		if c, err := r.Cookie(name); err == nil {
+			return c, nil
+		}
+	}
+	return nil, http.ErrNoCookie
+}
+
+func setCookie(w http.ResponseWriter, r *http.Request, base, value string, maxAge int) {
+	secure := secureRequest(r)
+	name := base
+	if secure {
+		name = "__Host-" + base
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: name, Value: value, Path: "/",
+		HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: maxAge,
+	})
+}
+
+// clearCookie clears both names, so a scheme change cannot strand a cookie.
+func clearCookie(w http.ResponseWriter, base string) {
+	for _, name := range []string{base, "__Host-" + base} {
+		http.SetCookie(w, &http.Cookie{
+			Name: name, Value: "", Path: "/",
+			HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: -1,
+		})
+	}
+}
 
 // ctxSessionKey carries the authenticated dashboard session to handlers.
 type ctxSessionKey struct{}
@@ -98,14 +154,10 @@ func (d dashSession) expired(now time.Time) bool { return now.Unix() >= d.Exp }
 // reason is user-visible (a 401 header and `piso gateway auth status`) so it
 // says which rule fired.
 //
-// Precedence:
-//  1. PISO_DASHBOARD_AUTH — the operator's explicit choice, both directions.
-//  2. the public dashboard hostname — a request addressed to it came from off-host.
-//  3. a peer inside the front-proxy subnet (PISO_TRUSTED_PEER_CIDRS) — the only
-//     way Caddy's traffic can be told apart from the host's own CLI. The host
-//     itself is exempt: a published port masquerades host-originated requests
-//     to the bridge address, which sits inside that same subnet, so the address
-//     alone cannot mean "off-host" (see peerIsThisHost).
+// The dashboard is gated everywhere, loopback included: the egress proxy dials
+// from the gateway's own namespace and could otherwise reach the control plane.
+// PISO_DASHBOARD_AUTH is the operator's explicit escape hatch in both
+// directions. The CLI is not exempt by address; it signs with hostauth.
 func (s *Server) authRequiredFor(r *http.Request) (bool, string) {
 	if on, set := dashboardAuthOverride(); set {
 		if on {
@@ -113,13 +165,10 @@ func (s *Server) authRequiredFor(r *http.Request) (bool, string) {
 		}
 		return false, envDashboardAuth + "=off"
 	}
-	if host := s.dashboardHost(); host != "" && hostOnly(r.Host) == host {
-		return true, "request addressed to the public dashboard host " + host
-	}
-	if ip := parseRemoteIP(r.RemoteAddr); ip != nil && !ip.IsLoopback() && peerTrusted(ip) && !peerIsThisHost(ip) {
-		return true, "request arrived from the trusted front-proxy subnet"
-	}
-	return false, ""
+	// The dashboard is gated everywhere, including loopback. A local browser
+	// signs in with nostr; the CLI proves host possession with hostauth. This
+	// is what keeps the egress proxy from reaching the control plane.
+	return true, "dashboard login required"
 }
 
 // dashboardAuthOverride reads PISO_DASHBOARD_AUTH. When the operator sets it,
@@ -137,7 +186,7 @@ func dashboardAuthOverride() (on, set bool) {
 
 // dashboardPolicy reports whether this gateway needs a dashboard login at all,
 // independent of who is asking. It exists so `piso gateway auth status` can
-// answer the question from loopback, where the gate itself stays open.
+// answer the question without a request context.
 func (s *Server) dashboardPolicy() (bool, string) {
 	if on, set := dashboardAuthOverride(); set {
 		if on {
@@ -145,13 +194,7 @@ func (s *Server) dashboardPolicy() (bool, string) {
 		}
 		return false, envDashboardAuth + "=off"
 	}
-	if host := s.dashboardHost(); host != "" {
-		return true, "public dashboard host " + host
-	}
-	if nets := trustedPeerCIDRs(); len(nets) > 0 {
-		return true, "requests from the front-proxy subnet are gated"
-	}
-	return false, ""
+	return true, "dashboard login required"
 }
 
 // dashboardHost is the public name browsers use, when one is configured.
@@ -347,7 +390,7 @@ func (s *Server) open(kind, value string, dst any) error {
 // readSession returns the request's session when it verifies, has not expired,
 // and was issued before the last logout-all.
 func (s *Server) readSession(r *http.Request) (dashSession, bool) {
-	c, err := r.Cookie(sessionCookie)
+	c, err := readCookie(r, sessionCookieBase)
 	if err != nil || c.Value == "" {
 		return dashSession{}, false
 	}
@@ -369,7 +412,7 @@ func (s *Server) readSession(r *http.Request) (dashSession, bool) {
 }
 
 // issueSession sets the session cookie for a freshly authenticated request.
-func (s *Server) issueSession(w http.ResponseWriter, credID, kind string) {
+func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, credID, kind string) {
 	now := time.Now()
 	sess := dashSession{
 		Cred:  credID,
@@ -382,28 +425,12 @@ func (s *Server) issueSession(w http.ResponseWriter, credID, kind string) {
 	if err != nil {
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookie,
-		Value:    value,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(sessionTTL.Seconds()),
-	})
+	setCookie(w, r, sessionCookieBase, value, int(sessionTTL.Seconds()))
 }
 
 // clearSession drops the session cookie.
 func (s *Server) clearSession(w http.ResponseWriter) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookie,
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   -1,
-	})
+	clearCookie(w, sessionCookieBase)
 }
 
 // sessionFromRequest returns the session the gate attached, or a valid session
@@ -442,7 +469,7 @@ type stepUp struct {
 }
 
 // setStepUp seals a fresh proof bound to the session's credential.
-func (s *Server) setStepUp(w http.ResponseWriter, cred string) error {
+func (s *Server) setStepUp(w http.ResponseWriter, r *http.Request, cred string) error {
 	jti, err := randomURLToken(16)
 	if err != nil {
 		return err
@@ -452,23 +479,12 @@ func (s *Server) setStepUp(w http.ResponseWriter, cred string) error {
 	if err != nil {
 		return err
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     stepUpCookie,
-		Value:    value,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(stepUpTTL.Seconds()),
-	})
+	setCookie(w, r, stepUpCookieBase, value, int(stepUpTTL.Seconds()))
 	return nil
 }
 
 func (s *Server) clearStepUp(w http.ResponseWriter) {
-	http.SetCookie(w, &http.Cookie{
-		Name: stepUpCookie, Value: "", Path: "/",
-		HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: -1,
-	})
+	clearCookie(w, stepUpCookieBase)
 }
 
 // takeStepUp verifies and consumes a proof. It is single-use: the cookie is
@@ -476,7 +492,7 @@ func (s *Server) clearStepUp(w http.ResponseWriter) {
 // one change. A proof is bound to the session that minted it, and the epoch
 // check means a logout-all invalidates any pending proof too.
 func (s *Server) takeStepUp(w http.ResponseWriter, r *http.Request, sess dashSession) (stepUp, bool) {
-	c, err := r.Cookie(stepUpCookie)
+	c, err := readCookie(r, stepUpCookieBase)
 	if err != nil || c.Value == "" {
 		return stepUp{}, false
 	}
@@ -505,6 +521,12 @@ func (s *Server) takeStepUp(w http.ResponseWriter, r *http.Request, sess dashSes
 // credential. The session alone is not enough.
 func (s *Server) requireHostOrStepUp(w http.ResponseWriter, r *http.Request) bool {
 	if hostAuthedFromContext(r.Context()) || s.hostAuthed(r) {
+		return true
+	}
+	// If the operator explicitly disabled the dashboard login there is no
+	// session to step up from, and the whole surface is already open by their
+	// choice. The step-up gate only makes sense with the login gate on.
+	if on, set := dashboardAuthOverride(); set && !on {
 		return true
 	}
 	sess, ok := s.requireSession(w, r)
@@ -541,30 +563,21 @@ type enrollLink struct {
 
 func (l enrollLink) empty() bool { return l.Nonce == "" && l.Sig == "" }
 
-func (s *Server) setCeremony(w http.ResponseWriter, c ceremony) error {
+func (s *Server) setCeremony(w http.ResponseWriter, r *http.Request, c ceremony) error {
 	c.Exp = time.Now().Add(ceremonyTTL).Unix()
 	value, err := s.seal("ceremony", c)
 	if err != nil {
 		return err
 	}
 	// Path is / because the same ceremony serves both the public /auth/ flow
-	// and the session-gated /api/v1/auth/ flow. It is also required: a __Host-
-	// cookie is only stored when Path=/ , and a /auth/-scoped one would be
-	// dropped by the browser.
-	http.SetCookie(w, &http.Cookie{
-		Name:     ceremonyCookie,
-		Value:    value,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(ceremonyTTL.Seconds()),
-	})
+	// and the session-gated /api/v1/auth/ flow. Path=/ is also required for a
+	// __Host- cookie to be stored at all.
+	setCookie(w, r, ceremonyCookieBase, value, int(ceremonyTTL.Seconds()))
 	return nil
 }
 
 func (s *Server) takeCeremony(w http.ResponseWriter, r *http.Request, purpose string) (ceremony, bool) {
-	c, err := r.Cookie(ceremonyCookie)
+	c, err := readCookie(r, ceremonyCookieBase)
 	if err != nil || c.Value == "" {
 		return ceremony{}, false
 	}
@@ -573,10 +586,7 @@ func (s *Server) takeCeremony(w http.ResponseWriter, r *http.Request, purpose st
 		return ceremony{}, false
 	}
 	// Single use: clear before the caller acts on it.
-	http.SetCookie(w, &http.Cookie{
-		Name: ceremonyCookie, Value: "", Path: "/",
-		HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode, MaxAge: -1,
-	})
+	clearCookie(w, ceremonyCookieBase)
 	if ce.Purpose != purpose || time.Now().Unix() >= ce.Exp {
 		return ceremony{}, false
 	}
@@ -756,6 +766,7 @@ func (s *Server) handleAuthCredentials(w http.ResponseWriter, r *http.Request) {
 		"required":    required,
 		"reason":      reason,
 		"host":        s.dashboardHost(),
+		"local":       localRequest(r),
 		"credentials": out,
 	}
 	if sessionOK {
@@ -801,6 +812,7 @@ func (s *Server) authPublicRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /auth/link", s.handleEnrollPage)
 	mux.HandleFunc("GET /auth/session", s.handleAuthSessionInfo)
 	mux.HandleFunc("POST /auth/logout", s.handleLogout)
+	mux.HandleFunc("POST /auth/touch", s.handleAuthTouch)
 
 	mux.HandleFunc("POST /auth/passkey/login/begin", s.handlePasskeyLoginBegin)
 	mux.HandleFunc("POST /auth/passkey/login/finish", s.handlePasskeyLoginFinish)
@@ -815,7 +827,10 @@ func (s *Server) authPublicRoutes(mux *http.ServeMux) {
 func (s *Server) handleAuthSessionInfo(w http.ResponseWriter, r *http.Request) {
 	required, reason := s.dashboardPolicy()
 	sess, ok := s.readSession(r)
-	out := map[string]any{"required": required, "reason": reason, "authenticated": ok}
+	out := map[string]any{
+		"required": required, "reason": reason, "authenticated": ok,
+		"local": localRequest(r), "idleSeconds": int(sessionTTL.Seconds()),
+	}
 	if ok {
 		out["kind"] = sess.Kind
 		out["expires"] = sess.Exp
@@ -830,6 +845,41 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	s.clearSession(w)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "signed out"})
+}
+
+// handleAuthTouch extends an idle session. Background polling must not call
+// it: only real user activity keeps a session alive, so an idle browser is
+// logged out after sessionTTL.
+func (s *Server) handleAuthTouch(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request refused"})
+		return
+	}
+	sess, ok := s.readSession(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "session expired"})
+		return
+	}
+	s.issueSession(w, r, sess.Cred, sess.Kind)
+	writeJSON(w, http.StatusOK, map[string]any{"expires": time.Now().Add(sessionTTL).Unix()})
+}
+
+// localRequest reports a dashboard request made over a local name or from the
+// loopback peer. Local login is nostr-only: a passkey is bound to one origin
+// and is unreliable on piso.local or an IP.
+func localRequest(r *http.Request) bool {
+	raw := strings.ToLower(strings.TrimSpace(r.Host))
+	if strings.HasPrefix(raw, "[::1]") {
+		return true
+	}
+	host := hostOnly(r.Host)
+	if host != "" && (isLoopbackHost(host) || host == "piso.local" || strings.HasSuffix(host, ".piso.local")) {
+		return true
+	}
+	if ip := parseRemoteIP(r.RemoteAddr); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
 }
 
 // decodeEnrollLink pulls the link out of a query string or a JSON body.

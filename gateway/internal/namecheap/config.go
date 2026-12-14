@@ -38,13 +38,14 @@ const Kind = "namecheap"
 const (
 	OpRead     = "read"
 	OpDNSWrite = "dnsWrite"
+	OpNSWrite  = "nsWrite"
 	OpRegister = "register"
 )
 
 // Operations is the complete vocabulary, in the order the dashboard offers it.
 // The list is enforcement, not a hint: an operation a connection does not grant
 // cannot even be proposed, whatever the API key itself would allow.
-var Operations = []string{OpRead, OpDNSWrite, OpRegister}
+var Operations = []string{OpRead, OpDNSWrite, OpNSWrite, OpRegister}
 
 const (
 	prodEndpoint    = "https://api.namecheap.com/xml.response"
