@@ -7,9 +7,24 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"piso/gateway/internal/store"
 )
+
+// waitFor polls a condition until it holds or the deadline passes. A run is
+// asynchronous, so a test must wait for the background step to finish.
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("condition was not met before the deadline")
+}
 
 // The plan page shows a step's authored payload, so the view must carry the
 // target. A literal value under a sensitive key is shown as authored; a compose
@@ -121,11 +136,22 @@ func TestFailedPlanStepShowsRetryAndResumesRunAll(t *testing.T) {
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
 	})}
 	w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/plans/"+plan.ID+"/step/"+step.ID+"/run", map[string]any{})
-	if w.Code != 200 {
+	if w.Code != 202 {
 		t.Fatalf("retry: %d %s", w.Code, w.Body.String())
 	}
-	if !strings.Contains(w.Body.String(), `"status":"running"`) {
-		t.Fatalf("a Run-all plan must resume after a successful retry: %s", w.Body.String())
+	// The run is asynchronous; wait for the step to succeed, then the plan
+	// resumes.
+	waitFor(t, func() bool {
+		for _, st := range s.Store.ExternalActionsForPlan(plan.ID) {
+			if st.ID == step.ID && store.StepSucceeded(st) {
+				return true
+			}
+		}
+		return false
+	})
+	resumed := doJSON(t, s.ControlHandler(), "GET", "/api/v1/plans/"+plan.ID, nil)
+	if !strings.Contains(resumed.Body.String(), `"status":"running"`) {
+		t.Fatalf("a Run-all plan must resume after a successful retry: %s", resumed.Body.String())
 	}
 }
 
@@ -151,9 +177,11 @@ func TestManualStepFailureNudgesThePlanSession(t *testing.T) {
 		return &http.Response{StatusCode: 500, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"message":"boom"}`))}, nil
 	})}
 	w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/plans/"+plan.ID+"/step/"+step.ID+"/run", map[string]any{})
-	if w.Code != 200 {
+	if w.Code != 202 {
 		t.Fatalf("run: %d %s", w.Code, w.Body.String())
 	}
+	// The run is asynchronous; wait for the failure nudge.
+	waitFor(t, func() bool { return len(s.Store.Nudges("piso-worker-demo")) == 1 })
 	nudges := s.Store.Nudges("piso-worker-demo")
 	if len(nudges) != 1 {
 		t.Fatalf("a terminal manual failure must nudge the author: %+v", nudges)

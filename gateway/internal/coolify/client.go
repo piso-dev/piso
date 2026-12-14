@@ -245,6 +245,30 @@ func ListApplications(ctx context.Context, client *http.Client, cfg Config, toke
 	return out, nil
 }
 
+// ServerResource is one resource defined on a server, from
+// GET /servers/{uuid}/resources. Only identity and status are whitelisted.
+type ServerResource struct {
+	UUID   string `json:"uuid"`
+	Name   string `json:"name"`
+	Type   string `json:"type"`
+	Status string `json:"status"`
+}
+
+// ListServerResources reads the resources defined on one server. It is how the
+// summary maps an application to the server it runs on, because the application
+// JSON exposes only a destination id, not a server id.
+func ListServerResources(ctx context.Context, client *http.Client, cfg Config, token, serverUUID string) ([]ServerResource, error) {
+	seg, err := safeSegment(serverUUID)
+	if err != nil {
+		return nil, err
+	}
+	var wire []ServerResource
+	if err := call(ctx, client, cfg, token, http.MethodGet, "/servers/"+seg+"/resources", nil, &wire); err != nil {
+		return nil, err
+	}
+	return wire, nil
+}
+
 // GetApplication reads one application.
 func GetApplication(ctx context.Context, client *http.Client, cfg Config, token, uuid string) (Application, error) {
 	seg, err := safeSegment(uuid)
@@ -1036,6 +1060,27 @@ func CreateGitComposeApplication(ctx context.Context, client *http.Client, cfg C
 		return Application{}, err
 	}
 	return app, nil
+}
+
+// SetApplicationPortsExposes writes the exposed container ports on an existing
+// application. Coolify forces ports_exposes to "80" when it creates a
+// dockercompose application, so the caller sets the real port with a follow-up
+// PATCH. A blank value is a no-op.
+func SetApplicationPortsExposes(ctx context.Context, client *http.Client, cfg Config, token, uuid, portsExposes string) error {
+	seg, err := safeSegment(uuid)
+	if err != nil {
+		return err
+	}
+	portsExposes = strings.TrimSpace(portsExposes)
+	if portsExposes == "" {
+		return nil
+	}
+	body, err := json.Marshal(map[string]string{"ports_exposes": portsExposes})
+	if err != nil {
+		return fmt.Errorf("invalid ports request")
+	}
+	_, err = request(ctx, client, cfg, token, http.MethodPatch, "/applications/"+seg, nil, body)
+	return err
 }
 
 // SetGitHTTPSCredential writes the HTTPS credential on an existing application.

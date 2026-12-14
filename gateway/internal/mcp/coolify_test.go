@@ -106,9 +106,10 @@ func TestCoolifyServersListSummarisesTopologyAndPorts(t *testing.T) {
 	h := New(st, nil, t.TempDir())
 	var seen []string
 	h.CoolifyHTTPClient = coolifyTransport(t, map[string]string{
-		"/api/v1/servers":      `[{"uuid":"srv-app","name":"application-1","ip":"10.0.0.3","settings":{"public_ipv4":"203.0.113.9"}}]`,
-		"/api/v1/projects":     `[{"uuid":"proj-1","name":"acme"}]`,
-		"/api/v1/applications": `[{"uuid":"app1","name":"api","server_id":"srv-app","ports_mappings":"8000:8080","ports_exposes":"8080","description":"storefront API","git_repository":"https://github.com/acme/shop"}]`,
+		"/api/v1/servers":                   `[{"uuid":"srv-app","name":"application-1","ip":"10.0.0.3","settings":{"public_ipv4":"203.0.113.9"}}]`,
+		"/api/v1/servers/srv-app/resources": `[{"uuid":"app1","name":"api","type":"application","status":"running"}]`,
+		"/api/v1/projects":                  `[{"uuid":"proj-1","name":"acme"}]`,
+		"/api/v1/applications":              `[{"uuid":"app1","name":"api","server_id":"srv-app","ports_mappings":"8000:8080","ports_exposes":"8080","description":"storefront API","git_repository":"https://github.com/acme/shop"}]`,
 	}, &seen)
 
 	result, rpcErr := h.tools["coolify_servers_list"].Call(store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}, json.RawMessage(`{}`))

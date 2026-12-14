@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"piso/gateway/internal/store"
 )
@@ -30,12 +31,15 @@ type planView struct {
 }
 
 type planStepView struct {
-	ID        string                 `json:"id"`
-	Provider  string                 `json:"provider"`
-	Action    string                 `json:"action"`
-	Title     string                 `json:"title"`
-	Order     int                    `json:"order"`
-	State     string                 `json:"state"`
+	ID       string `json:"id"`
+	Provider string `json:"provider"`
+	Action   string `json:"action"`
+	Title    string `json:"title"`
+	Order    int    `json:"order"`
+	State    string `json:"state"`
+	// Phase is the provider's own status label (creating_compose, deploying, …)
+	// so the page can show what is happening, not just "running".
+	Phase     string                 `json:"phase,omitempty"`
 	Reason    string                 `json:"reason,omitempty"`
 	Error     string                 `json:"error,omitempty"`
 	Retryable bool                   `json:"retryable,omitempty"`
@@ -67,7 +71,7 @@ func (s *Server) planView(plan store.PlanRec) planView {
 			st.Status == store.ActionStatusFailed)
 		view.Steps = append(view.Steps, planStepView{
 			ID: st.ID, Provider: st.Provider, Action: st.Action, Title: st.StepTitle,
-			Order: st.PlanOrder, State: state, Reason: reason, Error: st.Error,
+			Order: st.PlanOrder, State: state, Phase: st.Status, Reason: reason, Error: st.Error,
 			Retryable: st.Retryable, CanRun: canRun,
 			Inputs: st.StepInputs, Outputs: st.StepOutputs,
 			Target: store.RedactStepTarget(st.Target, store.StepSecretNames(st)), Result: store.RedactStepResult(st.Result),
@@ -211,30 +215,36 @@ func (s *Server) handlePlanRunStep(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 409, map[string]string{"error": reason})
 		return
 	}
-	approved, err := s.Store.ApproveExternalAction(r.Context(), s.httpClient(), step.ID, step.Revision)
-	if err != nil {
-		writeJSON(w, 400, map[string]string{"error": err.Error()})
-		return
-	}
-	// Retrying a step in a Run-all plan resumes it so the remaining steps
-	// continue. A step-by-step plan is left where it is. A retry that fails
-	// again (an inline provider that returns to failed) does not resume.
-	updated, _ := s.Store.Plan(id)
-	if approved.Status != store.ActionStatusFailed && plan.RunAll && updated.Status == store.PlanStatusFailed {
-		if resumed, err := s.Store.PlanSetResumed(id); err == nil {
-			updated = resumed
+	// Run asynchronously and return 202, so the page polls for progress instead
+	// of holding the request open for the whole step. The store marks the step
+	// in progress before the side effect, so a poll sees the running state.
+	runStep := step
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		approved, err := s.Store.ApproveExternalAction(ctx, s.httpClient(), runStep.ID, runStep.Revision)
+		if err != nil {
+			log.Printf("plan %s step %s: run: %v", id, runStep.ID, err)
+			return
 		}
-	}
-	// A terminal failure on a manual run wakes the authoring session, the same
-	// as the background runner does for a Run-all plan. The key is the step
-	// revision, so a later runner nudge for the same outcome is deduped.
-	switch {
-	case approved.Status == store.ActionStatusUnknown:
-		s.nudgePlanFailure(plan, approved, "the outcome is unknown: "+approved.Error)
-	case approved.Status == store.ActionStatusFailed && !approved.Retryable:
-		s.nudgePlanFailure(plan, approved, approved.Error)
-	}
-	writeJSON(w, 200, s.planView(updated))
+		// Retrying a step in a Run-all plan resumes it so the remaining steps
+		// continue. A step-by-step plan is left where it is. A retry that fails
+		// again (an inline provider that returns to failed) does not resume.
+		updated, _ := s.Store.Plan(id)
+		if approved.Status != store.ActionStatusFailed && plan.RunAll && updated.Status == store.PlanStatusFailed {
+			if resumed, err := s.Store.PlanSetResumed(id); err == nil {
+				updated = resumed
+			}
+		}
+		// A terminal failure on a manual run wakes the authoring session.
+		switch {
+		case approved.Status == store.ActionStatusUnknown:
+			s.nudgePlanFailure(plan, approved, "the outcome is unknown: "+approved.Error)
+		case approved.Status == store.ActionStatusFailed && !approved.Retryable:
+			s.nudgePlanFailure(plan, approved, approved.Error)
+		}
+	}()
+	writeJSON(w, 202, s.planView(plan))
 }
 
 func (s *Server) handlePlanComplete(w http.ResponseWriter, r *http.Request) {

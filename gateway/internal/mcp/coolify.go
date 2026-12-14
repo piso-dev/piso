@@ -98,6 +98,7 @@ type coolifyUsedPort struct {
 }
 
 type coolifyServerApp struct {
+	UUID        string           `json:"uuid"`
 	Name        string           `json:"name"`
 	Description string           `json:"description,omitempty"`
 	Repository  string           `json:"repository,omitempty"`
@@ -188,19 +189,32 @@ func (h *Handler) toolCoolifyServersList(caller store.WorkerRec, args json.RawMe
 		if projects, perr := coolify.ListProjects(ctx, h.CoolifyHTTPClient, cfg, rec.Value); perr == nil {
 			conn.Projects = projects
 		}
-		// The applications are grouped by their server. An application whose
-		// server the reader does not name is kept in Unmapped rather than
-		// dropped, so nothing is silently missing from the summary.
+		// The applications are grouped by their server. The application JSON
+		// exposes only a destination id, not a server id, so the mapping comes
+		// from each server's resource list. An application the reader cannot place
+		// is kept in Unmapped rather than dropped.
 		byServer := map[string][]coolifyServerApp{}
 		unknown := []coolifyServerApp{}
+		appServer := map[string]string{}
+		for _, srv := range servers {
+			resources, rerr := coolify.ListServerResources(ctx, h.CoolifyHTTPClient, cfg, rec.Value, srv.UUID)
+			if rerr != nil {
+				continue
+			}
+			for _, res := range resources {
+				if strings.TrimSpace(res.UUID) != "" {
+					appServer[res.UUID] = srv.UUID
+				}
+			}
+		}
 		if apps, aerr := coolify.ListApplications(ctx, h.CoolifyHTTPClient, cfg, rec.Value); aerr == nil {
 			for _, app := range apps {
 				view := serverAppView(app)
-				if app.ServerUUID == "" {
-					unknown = append(unknown, view)
+				if serverID, ok := appServer[app.UUID]; ok {
+					byServer[serverID] = append(byServer[serverID], view)
 					continue
 				}
-				byServer[app.ServerUUID] = append(byServer[app.ServerUUID], view)
+				unknown = append(unknown, view)
 			}
 		}
 		for _, srv := range servers {
@@ -327,7 +341,7 @@ func fillUsedFromApps(used []coolifyUsedPort, apps []coolifyServerApp) []coolify
 // sees the container's real listener.
 func serverAppView(app coolify.Application) coolifyServerApp {
 	view := coolifyServerApp{
-		Name: app.Name, Description: app.Description, Repository: app.GitRepository,
+		UUID: app.UUID, Name: app.Name, Description: app.Description, Repository: app.GitRepository,
 		Branch: app.GitBranch, Commit: app.GitCommitSHA, Status: app.Status, Domain: app.FQDN,
 	}
 	mapped := map[int]bool{}

@@ -88,12 +88,17 @@ type coolifyComposeCreateTarget struct {
 	GitRepository         string `json:"gitRepository"`
 	GitBranch             string `json:"gitBranch"`
 	DockerComposeLocation string `json:"dockerComposeLocation,omitempty"`
+	// PortsExposes is the real exposed container port (or comma-separated
+	// list). Coolify forces "80" on a dockercompose create, so the provider
+	// PATCHes it after create; blank leaves Coolify's default.
+	PortsExposes string `json:"portsExposes,omitempty"`
 	// The underscored spellings are accepted too, so a worker that copies
 	// Coolify's field names is not silently ignored.
 	GitConnectionIDSnake       string `json:"git_connection_id,omitempty"`
 	GitRepositorySnake         string `json:"git_repository,omitempty"`
 	GitBranchSnake             string `json:"git_branch,omitempty"`
 	DockerComposeLocationSnake string `json:"docker_compose_location,omitempty"`
+	PortsExposesSnake          string `json:"ports_exposes,omitempty"`
 }
 
 type coolifyComposeCreateProvider struct{}
@@ -167,6 +172,7 @@ func (coolifyComposeCreateProvider) ExecuteWithGitCredential(ctx context.Context
 	branch := firstNonEmpty(t.GitBranch, t.GitBranchSnake)
 	connectionID := firstNonEmpty(t.GitConnectionID, t.GitConnectionIDSnake)
 	location := firstNonEmpty(t.DockerComposeLocation, t.DockerComposeLocationSnake)
+	portsExposes := firstNonEmpty(t.PortsExposes, t.PortsExposesSnake)
 	token, ok := resolveGit(connectionID, repo)
 	if !ok {
 		// The connection is missing, out of scope, or does not cover this host.
@@ -200,6 +206,9 @@ func (coolifyComposeCreateProvider) ExecuteWithGitCredential(ctx context.Context
 				}
 				return nil, err
 			}
+			if err := coolify.SetApplicationPortsExposes(ctx, client, cfg, secret.Value, app.UUID, portsExposes); err != nil {
+				return nil, err
+			}
 			return json.Marshal(app)
 		}
 	}
@@ -220,6 +229,9 @@ func (coolifyComposeCreateProvider) ExecuteWithGitCredential(ctx context.Context
 		if errors.Is(err, coolify.ErrGitCredentialNotStored) {
 			return nil, &ActionError{Retryable: true, Err: err}
 		}
+		return nil, err
+	}
+	if err := coolify.SetApplicationPortsExposes(ctx, client, cfg, secret.Value, app.UUID, portsExposes); err != nil {
 		return nil, err
 	}
 	return json.Marshal(app)

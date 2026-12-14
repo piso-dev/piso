@@ -1915,6 +1915,23 @@
       .plan-step-name {
         overflow-wrap: anywhere;
       }
+      /* A step that is running shows a spinner beside its badge, so progress is
+         visible while the client polls. */
+      .plan-spinner {
+        display: inline-block;
+        width: 12px;
+        height: 12px;
+        margin-right: 6px;
+        border: 2px solid var(--line);
+        border-top-color: var(--muted);
+        border-radius: 50%;
+        animation: plan-spin .8s linear infinite;
+        vertical-align: -1px;
+      }
+      @keyframes plan-spin { to { transform: rotate(360deg); } }
+      @media (prefers-reduced-motion: reduce) {
+        .plan-spinner { animation: none; }
+      }
       .plan-field {
         display: grid;
         gap: 4px;
@@ -4815,6 +4832,9 @@
           <div class="card-actions">${verbs}</div></article>`;
       }
       const planStatusLabels = { draft: "Draft", submitted: "Submitted", running: "Running", blocked: "Waiting", failed: "Failed", complete: "Complete", rejected: "Rejected" };
+      // The provider's own phase, so a running step says what it is doing.
+      const planPhaseLabels = { creating_project: "Creating project", project_created: "Project created", creating_compose: "Creating compose", compose_created: "Compose created", reading: "Reading app", read: "App read", setting: "Setting", set: "Set", deploying: "Deploying", deployed: "Deployed", restarting: "Restarting", restarted: "Restarted", deleting: "Deleting", cancelled: "Cancelled" };
+      const planStepLabel = (s) => (s.state === "running" && s.phase && planPhaseLabels[s.phase]) ? planPhaseLabels[s.phase] : (planStatusLabels[s.state] || s.state);
       const planOpen = (s) => s === "draft" || s === "submitted" || s === "blocked";
       const planRunning = (s) => s === "running";
       const planDone = (s) => s === "complete" || s === "failed";
@@ -5142,7 +5162,7 @@
           const result = s.result ? `<p class="card-note">Result: <code>${esc(typeof s.result === "string" ? s.result : JSON.stringify(s.result))}</code></p>` : "";
           const run = s.canRun ? button(s.state === "failed" ? "Retry" : "Run", "plan-run-step", s.id, "primary") : "";
           return `<div class="plan-step" data-step="${esc(s.id)}">
-            <div class="plan-step-head"><span class="plan-step-no">${i + 1}</span><span class="plan-step-name"><code>${esc(s.provider)}/${esc(s.action)}</code>${s.title ? ` · ${esc(s.title)}` : ""}</span>${badge(planStatusLabels[s.state] || s.state, planStepTone(s.state))}</div>
+            <div class="plan-step-head"${s.state === "running" ? ' aria-busy="true"' : ""}><span class="plan-step-no">${i + 1}</span><span class="plan-step-name"><code>${esc(s.provider)}/${esc(s.action)}</code>${s.title ? ` · ${esc(s.title)}` : ""}</span>${s.state === "running" ? '<span class="plan-spinner" aria-hidden="true"></span>' : ""}${badge(planStepLabel(s), planStepTone(s.state))}</div>
             ${s.reason ? `<p class="card-note">${esc(s.reason)}</p>` : ""}
             ${s.error ? `<p class="notice error plan-error" role="alert" data-copy><span class="plan-error-text" data-copy-source>${esc(s.error)}</span>${copyButton("Copy error")}</p>` : ""}
             ${target}
@@ -5182,6 +5202,26 @@
         syncPlanGate(plan, $("#content"));
       }
       const planBusy = new Set();
+      // While a run is in flight, poll faster than the 10-second board refresh so
+      // the step's state and phase move on screen. It stops when the plan (or the
+      // watched step) is terminal.
+      const planStepTerminal = (state) => ["done", "failed", "rejected", "unknown"].includes(state);
+      const planTerminal = (status) => ["complete", "failed", "rejected"].includes(status);
+      async function watchPlan(planId, stepId, maxMs) {
+        const deadline = Date.now() + (maxMs || 5 * 60 * 1000);
+        while (Date.now() < deadline) {
+          await changed(["deploymentPlans", "activities"]);
+          const plan = list("deploymentPlans").find((x) => x.id === planId);
+          if (!plan) return;
+          if (stepId) {
+            const step = (plan.steps || []).find((x) => x.id === stepId);
+            if (!step || planStepTerminal(step.state)) return;
+          } else if (planTerminal(plan.status) || plan.allDone) {
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
+      }
       function planRunBody(scope) {
         const values = {}, options = {};
         scope?.querySelectorAll("[data-plan-val]").forEach(el => { if (el.value) values[el.dataset.planVal] = el.value; });
@@ -5214,8 +5254,14 @@
             const missing = plan ? planInputState(plan, scope).all : [];
             if (missing.length) { notify("Supply " + missing.join(", ") + " first."); return; }
             await api("plans/" + enc(planId) + "/run-all", "POST", planRunBody(scope), 35000);
+            notify("Plan updated.");
+            await watchPlan(planId, "", 10 * 60 * 1000);
+            return;
           } else if (name === "plan-run-step") {
             await api("plans/" + enc(planId) + "/step/" + enc(stepId) + "/run", "POST", planRunBody(scope), 600000);
+            notify("Plan updated.");
+            await watchPlan(planId, stepId, 10 * 60 * 1000);
+            return;
           } else if (name === "plan-complete") {
             await api("plans/" + enc(planId) + "/complete", "POST", {}, 35000);
           } else if (name === "plan-reject") {

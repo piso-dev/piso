@@ -25,6 +25,15 @@ type coolifyDeployTarget struct {
 	Commit          string `json:"commit"`
 	Revision        string `json:"revision"`
 	Force           bool   `json:"force,omitempty"`
+	// Optional release health gate. When a probe URL can be built (an explicit
+	// healthUrl, or the application's routed FQDN plus healthPath) the deploy
+	// only succeeds after the endpoint reports the expected tag and a stability
+	// window. When no URL is routable, Coolify's deployment status is the gate.
+	HealthURL            string `json:"healthUrl,omitempty"`
+	HealthPath           string `json:"healthPath,omitempty"`
+	Tag                  string `json:"tag,omitempty"`
+	StabilitySeconds     int    `json:"stabilitySeconds,omitempty"`
+	HealthTimeoutSeconds int    `json:"healthTimeoutSeconds,omitempty"`
 }
 
 // coolifyDeployProvider runs an approved deployment through the gateway. It is
@@ -54,6 +63,12 @@ func (coolifyDeployProvider) Validate(target json.RawMessage) error {
 	}
 	if strings.TrimSpace(t.Revision) == "" {
 		return fmt.Errorf("revision is required; read the application before proposing a deployment")
+	}
+	if u := strings.TrimSpace(t.HealthURL); u != "" && !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+		return fmt.Errorf("healthUrl must be an http or https URL")
+	}
+	if t.StabilitySeconds < 0 || t.HealthTimeoutSeconds < 0 {
+		return fmt.Errorf("stabilitySeconds and healthTimeoutSeconds must not be negative")
 	}
 	return nil
 }
@@ -113,12 +128,80 @@ func (p coolifyDeployProvider) Poll(ctx context.Context, client *http.Client, se
 	}
 	done, failed := coolify.DeploymentTerminal(d.Status)
 	if !done {
-		return PollState{Running: true}, nil
+		return PollState{Running: true, Detail: d.Status}, nil
 	}
 	if failed {
 		return PollState{Failed: true, Detail: fmt.Sprintf("deployment %s", d.Status)}, nil
 	}
-	return PollState{Detail: d.Status}, nil
+	// The deployment finished. When a health URL can be built, verify the
+	// release; otherwise Coolify's status is the whole gate. A missing URL is
+	// recorded in the result, never treated as a failure.
+	var t coolifyDeployTarget
+	if err := json.Unmarshal(rec.Target, &t); err != nil {
+		return PollState{}, err
+	}
+	healthURL, skip := coolify.ApplicationHealthURL(ctx, client, cfg, secret.Value, t.ApplicationUUID, t.HealthURL, t.HealthPath)
+	if healthURL == "" {
+		return PollState{Detail: d.Status, Result: healthResultJSON(d.Status, false, skip, nil)}, nil
+	}
+	health, herr := coolify.ProbeApplicationHealth(ctx, client, healthURL)
+	if herr != nil {
+		if healthDeadlinePassed(d, t) {
+			return PollState{Failed: true, Detail: fmt.Sprintf("health check did not pass: %v", herr)}, nil
+		}
+		return PollState{Running: true, Detail: fmt.Sprintf("%s; waiting for health", d.Status)}, nil
+	}
+	if t.Tag != "" && health.Tag != "" && health.Tag != t.Tag {
+		return PollState{Failed: true, Detail: fmt.Sprintf("health tag %q does not match %q", health.Tag, t.Tag)}, nil
+	}
+	if t.StabilitySeconds > 0 && health.UptimeSeconds < t.StabilitySeconds {
+		if healthDeadlinePassed(d, t) {
+			return PollState{Failed: true, Detail: fmt.Sprintf("uptime %ds did not reach %ds", health.UptimeSeconds, t.StabilitySeconds)}, nil
+		}
+		return PollState{Running: true, Detail: fmt.Sprintf("%s; waiting for stability (%ds/%ds)", d.Status, health.UptimeSeconds, t.StabilitySeconds)}, nil
+	}
+	return PollState{Detail: d.Status, Result: healthResultJSON(d.Status, true, "", &health)}, nil
+}
+
+// healthResultJSON is the step result for a finished deployment. It records
+// which gate applied, so a plan can tell a verified release from one gated only
+// on Coolify's status.
+func healthResultJSON(status string, probed bool, skip string, health *coolify.AppHealth) json.RawMessage {
+	out := map[string]any{"deploymentStatus": status, "healthProbed": probed}
+	if skip != "" {
+		out["healthSkipReason"] = skip
+	}
+	if health != nil {
+		out["healthTag"] = health.Tag
+		out["uptimeSeconds"] = health.UptimeSeconds
+	}
+	b, _ := json.Marshal(out)
+	return b
+}
+
+// healthDeadlinePassed bounds the health wait, so a never-healthy release fails
+// instead of polling until the store's stuck-action bound. The wait starts when
+// the deployment finished, read from its updated_at; an unreadable timestamp
+// leaves the store's bound as the only limit.
+func healthDeadlinePassed(d coolify.Deployment, t coolifyDeployTarget) bool {
+	timeout := t.HealthTimeoutSeconds
+	if timeout <= 0 {
+		timeout = 120
+	}
+	finished, ok := deploymentFinishedAt(d)
+	if !ok {
+		return false
+	}
+	return time.Now().After(finished.Add(time.Duration(timeout) * time.Second))
+}
+
+func deploymentFinishedAt(d coolify.Deployment) (time.Time, bool) {
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05"} {
+		if ts, err := time.Parse(layout, strings.TrimSpace(d.UpdatedAt)); err == nil {
+			return ts, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // Execute submits and polls in one call. The executor uses Submit and Poll

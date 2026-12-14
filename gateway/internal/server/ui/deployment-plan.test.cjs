@@ -370,3 +370,17 @@ test('plan errors, compose documents and raw JSON carry a floating copy button',
   assert.equal(copied, 'services:\n  web:\n    image: nginx\n');
   assert.ok(code.querySelector('.copy-btn').classList.contains('is-copied'), 'the button must flip to the tick after a copy');
 });
+
+test('a running step shows a spinner and the provider phase', async t => {
+  const plan = {
+    id: 'plan_1', title: 'Run', worker: 'w', slug: 'piso', status: 'running', version: 1, allDone: false,
+    steps: [
+      { id: 'a1', order: 0, provider: 'coolify', action: 'deploy', title: 'Deploy', state: 'running', phase: 'deploying', canRun: false, target: {} },
+    ],
+  };
+  const h = await harness(t, { plans: [plan] });
+  const step = () => h.doc.querySelector('.plan-step[data-step="a1"]');
+  assert.ok(step().querySelector('.plan-spinner'), 'the running step must show a spinner');
+  assert.equal(step().querySelector('.plan-step-head').getAttribute('aria-busy'), 'true');
+  assert.match(step().textContent, /Deploying/);
+});

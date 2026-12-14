@@ -452,3 +452,47 @@ func TestSetGitHTTPSCredentialPatchesApplication(t *testing.T) {
 		t.Fatalf("unexpected credential payload: %s", body)
 	}
 }
+
+func TestListServerResources(t *testing.T) {
+	client := transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/api/v1/servers/srv-1/resources" {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		return jsonResponse(200, `[{"uuid":"app-1","name":"api","type":"application","status":"running"}]`), nil
+	})
+	res, err := ListServerResources(context.Background(), client, testConfig(t), "tok", "srv-1")
+	if err != nil || len(res) != 1 || res[0].UUID != "app-1" || res[0].Type != "application" {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+}
+
+// Coolify forces ports_exposes to 80 on a dockercompose create, so the real
+// port is written with a follow-up PATCH.
+func TestSetApplicationPortsExposesPatches(t *testing.T) {
+	var method, path string
+	var body []byte
+	client := transport(func(r *http.Request) (*http.Response, error) {
+		method, path = r.Method, r.URL.Path
+		body, _ = io.ReadAll(r.Body)
+		return jsonResponse(200, `{}`), nil
+	})
+	if err := SetApplicationPortsExposes(context.Background(), client, testConfig(t), "tok", "app-1", "3000"); err != nil {
+		t.Fatal(err)
+	}
+	if method != http.MethodPatch || path != "/api/v1/applications/app-1" {
+		t.Fatalf("unexpected request %s %s", method, path)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(body, &payload); err != nil || payload["ports_exposes"] != "3000" {
+		t.Fatalf("payload = %s (%v)", body, err)
+	}
+
+	called := false
+	blank := transport(func(*http.Request) (*http.Response, error) { called = true; return jsonResponse(200, `{}`), nil })
+	if err := SetApplicationPortsExposes(context.Background(), blank, testConfig(t), "tok", "app-1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if called {
+		t.Fatal("a blank port must not patch")
+	}
+}

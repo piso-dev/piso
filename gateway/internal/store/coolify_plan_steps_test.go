@@ -245,3 +245,31 @@ func TestCoolifyComposeCreateMissingCredentialIsRetryable(t *testing.T) {
 		t.Fatalf("expected a retryable ActionError, got %v", err)
 	}
 }
+
+// Coolify forces ports_exposes to 80 on a dockercompose create, so the provider
+// writes the plan-declared port with a follow-up PATCH.
+func TestCoolifyComposeCreateAppliesPortsExposes(t *testing.T) {
+	secret := coolifyStepFixture(t)
+	var patchedBody []byte
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/applications":
+			return jsonHTTP(200, `[]`), nil
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/applications/public":
+			return jsonHTTP(201, `{"uuid":"a2"}`), nil
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/applications/a2":
+			patchedBody, _ = io.ReadAll(r.Body)
+			return jsonHTTP(200, `{}`), nil
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/applications/a2":
+			return jsonHTTP(200, `{"uuid":"a2","name":"web","build_pack":"dockercompose","git_https_username":"oauth2"}`), nil
+		}
+		return jsonHTTP(404, `{}`), nil
+	})}
+	rec := ExternalActionRec{Target: json.RawMessage(`{"projectUuid":"p1","serverUuid":"s1","name":"web","gitConnectionId":"git-1","gitRepository":"https://git.example.com/ns23-dev/v1-mono.git","gitBranch":"main","portsExposes":"3000"}`)}
+	if _, err := (coolifyComposeCreateProvider{}).ExecuteWithGitCredential(context.Background(), client, secret, rec, nil, func(string, string) (string, bool) { return "gitea-token", true }); err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if !strings.Contains(string(patchedBody), `"ports_exposes":"3000"`) {
+		t.Fatalf("the ports PATCH was not applied: %s", patchedBody)
+	}
+}

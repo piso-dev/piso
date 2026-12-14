@@ -52,9 +52,10 @@ func overlayCoolify(t *testing.T, apps string) *http.Client {
 	return coolifyTransport(t, map[string]string{
 		// Coolify's settings report a different address than the host metrics,
 		// so a test can prove only the metrics one is used.
-		"/api/v1/servers":      `[{"uuid":"srv-app","name":"application-1","ip":"10.0.0.3","settings":{"public_ipv4":"198.51.100.9"}}]`,
-		"/api/v1/projects":     `[{"uuid":"proj-1","name":"acme"}]`,
-		"/api/v1/applications": apps,
+		"/api/v1/servers":                   `[{"uuid":"srv-app","name":"application-1","ip":"10.0.0.3","settings":{"public_ipv4":"198.51.100.9"}}]`,
+		"/api/v1/servers/srv-app/resources": `[{"uuid":"app1","name":"api","type":"application","status":"running"}]`,
+		"/api/v1/projects":                  `[{"uuid":"proj-1","name":"acme"}]`,
+		"/api/v1/applications":              apps,
 	}, &seen)
 }
 
