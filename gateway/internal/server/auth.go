@@ -47,8 +47,9 @@ const (
 
 	// Cookie base names. A __Host- prefix is added only on HTTPS, because the
 	// prefix requires Secure and a browser drops a Secure cookie on plain HTTP.
-	// A local dashboard is served over http://piso.local, so local sessions use
-	// the bare name; the public dashboard keeps the stronger prefix.
+	// The dashboard is served over https://piso.local, so browser sessions get
+	// the stronger prefix; the bare name remains for plain-HTTP loopback
+	// requests (the CLI and health checks on the control port).
 	sessionCookieBase  = "piso_sess"
 	ceremonyCookieBase = "piso_ceremony"
 	stepUpCookieBase   = "piso_stepup"

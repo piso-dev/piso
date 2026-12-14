@@ -435,6 +435,6 @@ reconciliation by the new instance, not just a PID. Errors are also logged in
 Under healthy local conditions a newly published route should reach the hosts
 file within roughly three seconds. This is not a browser DNS-cache guarantee:
 if the line is present but the browser still cannot resolve it, compare OS
-resolution and HTTP access with `curl --resolve <name>.piso.local:80:127.0.0.1
-http://<name>.piso.local/` (substitute the configured web port). No global DNS
+resolution and HTTP access with `curl --resolve <name>.piso.local:443:127.0.0.1
+https://<name>.piso.local/` (substitute the configured web port). No global DNS
 cache flush is performed automatically.

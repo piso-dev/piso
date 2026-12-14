@@ -337,11 +337,11 @@ func TestApexRouteRedirectsToSubdomain(t *testing.T) {
 
 func TestIngressPublicURLUsesEnvPort(t *testing.T) {
 	t.Setenv("PISO_INGRESS_PORT", "8443")
-	if got := ingressPublicURL("plan-demo"); got != "http://piso.local:8443/?route=plan-demo" {
+	if got := ingressPublicURL("plan-demo"); got != "https://piso.local:8443/?route=plan-demo" {
 		t.Fatalf("got %q", got)
 	}
 	t.Setenv("PISO_INGRESS_PORT", "80")
-	if got := ingressPublicURL("plan-demo"); got != "http://piso.local/?route=plan-demo" {
+	if got := ingressPublicURL("plan-demo"); got != "https://piso.local/?route=plan-demo" {
 		t.Fatalf("got %q", got)
 	}
 }

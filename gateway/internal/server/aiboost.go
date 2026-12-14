@@ -127,11 +127,12 @@ func (s *Server) handleBoostRegister(w http.ResponseWriter, r *http.Request) {
 
 // dashboardHomepage uses the published dashboard port, never an untrusted request host.
 func dashboardHomepage() string {
+	// The dashboard is served over TLS; a port of 80 means "portless".
 	port := ingressHostPort()
 	if port == 80 {
-		return "http://piso.local"
+		return "https://piso.local"
 	}
-	return fmt.Sprintf("http://piso.local:%d", port)
+	return fmt.Sprintf("https://piso.local:%d", port)
 }
 
 func (s *Server) handleBoostAuthorize(w http.ResponseWriter, r *http.Request) {

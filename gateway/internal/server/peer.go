@@ -199,7 +199,7 @@ func peerTrusted(ip net.IP) bool {
 //
 // This exists for the dashboard gate. PISO_TRUSTED_PEER_CIDRS names the network
 // the front proxy sits on, and the host is on that network too, so opening
-// http://piso.local on the gateway's own machine arrives from inside the
+// https://piso.local on the gateway's own machine arrives from inside the
 // trusted range. Without this the gate asks that machine for a password nobody
 // ever set. It is the same exemption peerOnWorkerVPC makes, for the same reason.
 func peerIsThisHost(ip net.IP) bool {

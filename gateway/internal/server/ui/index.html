@@ -3937,7 +3937,7 @@
         return `<details class="record" data-key="${esc(key)}"><summary><span class="record-title"><strong>${esc(title)}</strong>${description ? `<small>${esc(description)}</small>` : ""}</span>${aside ? `<span class="record-aside">${esc(aside)}</span>` : ""}${status}</summary><div class="record-body">${body}</div></details>`;
       }
       function routeURL(name) {
-        return `http://${enc(name)}.piso.local${ingressPort === 80 ? "" : ":" + ingressPort}`;
+        return `https://${enc(name)}.piso.local${ingressPort === 80 ? "" : ":" + ingressPort}`;
       }
       function safeURL(value) {
         try {

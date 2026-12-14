@@ -1063,13 +1063,13 @@ func cmdExpose(args []string) error {
 		fmt.Fprintf(os.Stderr, "piso: warning: %v\n", err)
 	}
 	// The web entrypoint (WebHandler) serves both dashboard and routes on the
-	// CONTROL host port, dispatched by Host — so a route's canonical URL is
-	// portless (http://<name>.piso.local) or uses that port when =/= 80.
-	p := pisoconfig.LoadHostPorts().Control
-	if p == 80 {
-		fmt.Printf("piso: http://%s.piso.local → %s:%d\n", name, worker, port)
+	// TLS web port, dispatched by Host — so a route's canonical URL is
+	// portless (https://<name>.piso.local) or uses that port when =/= 443.
+	p := pisoconfig.LoadHostPorts().WebTLS
+	if p == 443 || p == 0 {
+		fmt.Printf("piso: https://%s.piso.local → %s:%d\n", name, worker, port)
 	} else {
-		fmt.Printf("piso: http://%s.piso.local:%d → %s:%d\n", name, p, worker, port)
+		fmt.Printf("piso: https://%s.piso.local:%d → %s:%d\n", name, p, worker, port)
 	}
 	return nil
 }

@@ -114,9 +114,9 @@ func (s *Server) ControlHandler() http.Handler {
 }
 
 // WebHandler is the single host web entrypoint (Option B): control plane and
-// ingress share ONE published port (default 80) and are dispatched by the
-// Host header, so every URL is portless — `http://piso.local` is the
-// dashboard, `http://<label>.piso.local` is that route's worker server. The
+// ingress share ONE published TLS port (default 443) and are dispatched by the
+// Host header, so every URL is portless — `https://piso.local` is the
+// dashboard, `https://<label>.piso.local` is that route's worker server. The
 // apex carries the dashboard UI + control API; any *.piso.local subdomain (or
 // an apex carrying the ?route= / route-cookie) is proxied to the worker.
 func (s *Server) WebHandler() http.Handler {
@@ -863,7 +863,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 func (s *Server) ingress(w http.ResponseWriter, r *http.Request) {
 	if q := strings.TrimSpace(r.URL.Query().Get(ingressRouteQuery)); validIngressLabel(q) {
 		// Canonical form is the portless subdomain: piso.local?route=x becomes
-		// http://x.piso.local[<webport>]<path>. Keeping the browser on the
+		// https://x.piso.local[<webport>]<path>. Keeping the browser on the
 		// apex with a route cookie is what let a stale cookie hijack the whole
 		// dashboard — so route any explicit ?route= to the subdomain instead.
 		next := *r.URL
@@ -876,7 +876,7 @@ func (s *Server) ingress(w http.ResponseWriter, r *http.Request) {
 		if port != 80 {
 			dest = host + fmt.Sprintf(":%d", port) + next.RequestURI()
 		}
-		http.Redirect(w, r, "http://"+dest, http.StatusFound)
+		http.Redirect(w, r, "https://"+dest, http.StatusFound)
 		return
 	}
 	name := ingressRouteName(r)

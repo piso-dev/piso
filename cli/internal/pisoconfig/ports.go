@@ -12,8 +12,10 @@ import (
 	"time"
 )
 
-// Default host-published ports. Control defaults to 80 so the dashboard is
-// http://piso.local (no port). In-container listen ports stay 8080/8081/8082
+// Default host-published ports. Control defaults to 80 as the plain-HTTP
+// control listener for the CLI and health checks; the browser reaches the
+// dashboard over TLS (default 443), so it is https://piso.local (no port).
+// In-container listen ports stay 8080/8081/8082
 // so the worker's upstream MITM stays gateway:8080. Workers dial it through
 // a local retry forwarder; that listen port is not this host publish port.
 const (

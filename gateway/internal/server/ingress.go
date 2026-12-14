@@ -219,12 +219,14 @@ func ingressHostPort() int {
 func ingressPublicURL(name string) string {
 	// Apex piso.local is already in /etc/hosts. Subdomains are not
 	// (hosts has no wildcards), so Open plan uses the apex plus ?route=.
+	// The published web listener is TLS, so these links are https; a port of
+	// 80 means "portless" (the browser uses 443).
 	port := ingressHostPort()
 	q := url.QueryEscape(name)
 	if port == 80 {
-		return fmt.Sprintf("http://piso.local/?route=%s", q)
+		return fmt.Sprintf("https://piso.local/?route=%s", q)
 	}
-	return fmt.Sprintf("http://piso.local:%d/?route=%s", port, q)
+	return fmt.Sprintf("https://piso.local:%d/?route=%s", port, q)
 }
 
 const (
