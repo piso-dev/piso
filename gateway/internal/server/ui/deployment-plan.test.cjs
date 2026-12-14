@@ -314,3 +314,59 @@ test('Run all sits at the top and both Run and Reject confirm first', async t =>
   assert.equal(h.doc.querySelector('#dialog').open, true);
   assert.equal(h.doc.querySelector('#dialogTitle').textContent, 'Reject this plan?');
 });
+
+test('plan errors, compose documents and raw JSON carry a floating copy button', async t => {
+  const plan = {
+    id: 'plan_1', title: 'Copy', worker: 'w', slug: 'piso', status: 'draft', version: 1, allDone: false,
+    steps: [
+      {
+        id: 'a1', order: 0, provider: 'coolify', action: 'create_compose_app', title: 'Compose',
+        state: 'failed', canRun: true,
+        error: 'coolify PATCH /applications/x failed (HTTP 422)',
+        target: { name: 'web', dockerComposeRaw: 'services:\n  web:\n    image: nginx\n', extra: { a: 1 } },
+      },
+    ],
+  };
+  const h = await harness(t, { plans: [plan] });
+  const step = () => h.doc.querySelector('.plan-step[data-step="a1"]');
+
+  // The error line carries its text and a copy button that copies that text.
+  const err = step().querySelector('.plan-error');
+  assert.ok(err, 'the error block is missing');
+  assert.equal(err.querySelector('[data-copy-source]').textContent, 'coolify PATCH /applications/x failed (HTTP 422)');
+
+  // The compose block has a copy button in the block.
+  rowByKey(step(), 'Compose file').querySelector('.plan-bar').click();
+  await tick();
+  const code = rowByKey(step(), 'Compose file').querySelector('.plan-code');
+  assert.ok(code?.querySelector('.copy-btn'), 'the compose copy button is missing');
+  assert.ok(code.querySelector('.copy-btn .copy-btn-glyph .copy-btn-icon'), 'the copy icon is missing');
+  assert.ok(code.querySelector('.copy-btn .copy-btn-glyph .copy-btn-tick'), 'the tick icon is missing');
+  assert.equal(code.querySelector('[data-copy-source]').textContent, 'services:\n  web:\n    image: nginx\n');
+
+  // The control floats, and the blocks it sits in reserve no space for it, so
+  // no content box changes size.
+  const gcs = (el, prop) => h.w.getComputedStyle(el).getPropertyValue(prop);
+  assert.equal(gcs(err.querySelector('.copy-btn'), 'position'), 'absolute');
+  assert.equal(gcs(err, 'padding-right'), '16px');
+  assert.equal(gcs(code, 'padding-right'), '0');
+  assert.equal(gcs(code, 'border-top-width'), '0px');
+  assert.equal(gcs(code.querySelector('.copy-btn'), 'position'), 'absolute');
+
+  // The raw JSON block has a copy button in the block.
+  rowByKey(step(), 'Extra').querySelector('.plan-bar').click();
+  await tick();
+  const json = rowByKey(step(), 'Extra').querySelector('.plan-code');
+  assert.ok(json?.querySelector('.copy-btn'), 'the JSON copy button is missing');
+  assert.match(json.querySelector('[data-copy-source]').textContent, /"a": 1/);
+
+  // Clicking copies the source text to the clipboard.
+  let copied = null;
+  Object.defineProperty(h.w.navigator, 'clipboard', {
+    value: { writeText: async (v) => { copied = v; } }, configurable: true,
+  });
+  code.querySelector('.copy-btn').click();
+  await tick();
+  assert.equal(copied, 'services:\n  web:\n    image: nginx\n');
+  assert.ok(code.querySelector('.copy-btn').classList.contains('is-copied'), 'the button must flip to the tick after a copy');
+});
