@@ -71,6 +71,7 @@ const (
 
 	ActionDomainAdd  = "domain_add"
 	ActionDomainAuth = "domain_auth"
+	ActionSenderAdd  = "sender_add"
 
 	ActionDomainVerify  = "domain_verify"
 	ActionDKIMAdd       = "dkim_add"

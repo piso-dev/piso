@@ -29,10 +29,11 @@ const Kind = "brevo"
 const (
 	OpRead        = "read"
 	OpDomainWrite = "domainWrite"
+	OpSenderWrite = "senderWrite"
 )
 
 // Operations is the complete vocabulary, in the order the dashboard offers it.
-var Operations = []string{OpRead, OpDomainWrite}
+var Operations = []string{OpRead, OpDomainWrite, OpSenderWrite}
 
 // defaultAPIHost is the Brevo API origin. A connection may override it, but the
 // override is pinned in the config and reviewed like the credential.
@@ -141,6 +142,20 @@ func NormalizeDomain(name string) (string, error) {
 		return "", fmt.Errorf("%s is not a domain name", name)
 	}
 	return domain, nil
+}
+
+// emailRe matches a bare address: a non-empty local part, an @, and a
+// registrable domain.
+var emailRe = regexp.MustCompile(`^[^@\s]+@([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
+
+// NormalizeEmail lower-cases an address and rejects one that is not bare, so a
+// sender typo fails before a proposal exists rather than after an approval.
+func NormalizeEmail(address string) (string, error) {
+	addr := strings.ToLower(strings.TrimSpace(address))
+	if !emailRe.MatchString(addr) {
+		return "", fmt.Errorf("%s is not an email address", address)
+	}
+	return addr, nil
 }
 
 // Bundle is the sealed form of a connection that travels between gateways: the

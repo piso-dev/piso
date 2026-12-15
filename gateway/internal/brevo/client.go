@@ -53,13 +53,25 @@ func redact(message, key string) string {
 	return strings.ReplaceAll(message, key, "[redacted]")
 }
 
-// Domain is one sender domain.
+// Domain is one sender domain. The id is left raw because the list endpoint
+// returns it as a string (a Mongo ObjectId) and the create endpoint as a
+// number, and nothing reads it.
 type Domain struct {
-	ID            int64  `json:"id"`
-	DomainName    string `json:"domain_name"`
+	ID         json.RawMessage `json:"id,omitempty"`
+	DomainName string          `json:"domain_name"`
+	// DomainKey is the key the single-domain endpoint uses instead of domain_name.
+	DomainKey     string `json:"domain,omitempty"`
 	Authenticated bool   `json:"authenticated"`
 	Verified      bool   `json:"verified,omitempty"`
-	Provider      string `json:"domain_provider,omitempty"`
+	Provider      string `json:"provider,omitempty"`
+}
+
+// Name is the domain name, from whichever key the endpoint returned.
+func (d Domain) Name() string {
+	if d.DomainName != "" {
+		return d.DomainName
+	}
+	return d.DomainKey
 }
 
 // DNSRecord is one record Brevo asks the operator to publish.
@@ -171,7 +183,7 @@ func GetDomain(ctx context.Context, client *http.Client, cfg Config, key, domain
 		return DomainDetail{}, &APIError{Method: http.MethodGet, Path: "/senders/domains/" + name, Message: "response was not the expected JSON"}
 	}
 	if out.DomainName == "" {
-		out.DomainName = name
+		out.DomainName = firstNonEmptyString(out.DomainKey, name)
 	}
 	return out, nil
 }
@@ -204,7 +216,7 @@ func CreateDomain(ctx context.Context, client *http.Client, cfg Config, key, dom
 		return DomainDetail{}, false, &APIError{Method: http.MethodPost, Path: "/senders/domains", Message: "response was not the expected JSON"}
 	}
 	if out.DomainName == "" {
-		out.DomainName = name
+		out.DomainName = firstNonEmptyString(out.DomainKey, name)
 	}
 	return out, false, nil
 }
@@ -247,6 +259,66 @@ func GetSenders(ctx context.Context, client *http.Client, cfg Config, key string
 		return list, nil
 	}
 	return nil, &APIError{Method: http.MethodGet, Path: "/senders", Message: "response was not the expected JSON"}
+}
+
+// CreateSender adds an authorized from-address. A sender that already exists is
+// a success: it returns the existing row and existed=true, so a retry after a
+// lost response does not fail.
+func CreateSender(ctx context.Context, client *http.Client, cfg Config, key, email, name string) (Sender, bool, error) {
+	norm, err := cfg.Normalize()
+	if err != nil {
+		return Sender{}, false, err
+	}
+	addr, err := NormalizeEmail(email)
+	if err != nil {
+		return Sender{}, false, err
+	}
+	name = strings.TrimSpace(name)
+	raw, err := call(ctx, client, norm, key, http.MethodPost, "/senders", nil, map[string]string{"email": addr, "name": name})
+	if err != nil {
+		if IsDuplicate(err) {
+			if senders, lerr := GetSenders(ctx, client, norm, key); lerr == nil {
+				for _, s := range senders {
+					if strings.EqualFold(s.Email, addr) {
+						return s, true, nil
+					}
+				}
+			}
+		}
+		return Sender{}, false, err
+	}
+	var out Sender
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &out)
+	}
+	if out.Email == "" {
+		out.Email = addr
+	}
+	if out.Name == "" {
+		out.Name = name
+	}
+	return out, false, nil
+}
+
+// IsDuplicate reports whether a Brevo error means the object already exists,
+// which a create treats as success.
+func IsDuplicate(err error) bool {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		d := strings.ToLower(apiErr.Message)
+		return strings.Contains(d, "already") || strings.Contains(d, "exists") || strings.Contains(d, "duplicate")
+	}
+	return false
+}
+
+// firstNonEmptyString returns the first non-blank value.
+func firstNonEmptyString(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // call performs one Brevo request and returns its JSON body. The key is sent in
