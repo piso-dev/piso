@@ -492,6 +492,21 @@ if [ "${PISO_HULL:-}" = "cloud_ship" ] && [ -x /usr/local/bin/piso-profile-sync 
   respawn /usr/local/bin/piso-profile-sync "$PISO_LOG_DIR/pi-profile-sync.log"
 fi
 
+# Placeholders, same reasoning as the profile above. On a local hull the gateway
+# owns /etc/piso/placeholders.env and rewrites it in place; on a ship it is the
+# header-only copy the CLI wrote at launch and nothing on the machine can
+# refresh it, so Git authentication fails with "could not read Username" and the
+# tinfoil gate never sees its placeholder. Pull the rendered env and write it
+# where those consumers already look.
+if [ "${PISO_HULL:-}" = "cloud_ship" ] && [ -x /usr/local/bin/piso-placeholders-sync ]; then
+  if ! timeout 20 /usr/local/bin/piso-placeholders-sync --once >>"$PISO_LOG_DIR/placeholders-sync.log" 2>&1; then
+    echo "piso: no placeholder env from the gateway yet; Git credentials and tinfoil stay off (see $PISO_LOG_DIR/placeholders-sync.log)" >&2
+  fi
+fi
+if [ "${PISO_HULL:-}" = "cloud_ship" ] && [ -x /usr/local/bin/piso-placeholders-sync ]; then
+  respawn /usr/local/bin/piso-placeholders-sync "$PISO_LOG_DIR/placeholders-sync.log"
+fi
+
 # Unattended inbox loop: peek every ≤5 min when pi is down, one session per
 # task, never preempt. Off unless PISO_TASK_LOOP=1 (cloud ships).
 if [ "${PISO_TASK_LOOP:-}" = "1" ] && [ "${PISO_ROLE:-}" != "monitor" ] && [ -x /usr/local/bin/piso-task-watch ]; then
@@ -517,14 +532,15 @@ fi
 # Unconditional start is NOT safe -- with no egress the binary attests at boot,
 # fails, and exits 1, so `respawn` would hot-loop the log on every worker that
 # never touches Tinfoil. The placeholder is NOT in the container env: it lives
-# in the read-only /etc/piso/placeholders.env (the gateway rewrites it by
-# atomic rename), which is what `piso attach` sources. Both sources are read
-# here, and the check is polled because a secret can be granted after boot.
+# in /etc/piso/placeholders.env (a read-only mount the gateway rewrites by
+# atomic rename on a local hull, and a ship's own file kept fresh by
+# piso-placeholders-sync), which is what `piso attach` sources. Both sources are
+# read here, and the check is polled because a secret can be granted after boot.
 tinfoil_key_var() {
   {
     env
     sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=\(piso_[^[:space:]]*\)$/\1=\2/p' \
-      /etc/piso/placeholders.env 2>/dev/null
+      "${PISO_PLACEHOLDERS_ENV:-/etc/piso/placeholders.env}" 2>/dev/null
   } | awk -F= '$1 ~ /TINFOIL/ && $2 ~ /^piso_/ { print $1; exit }'
 }
 

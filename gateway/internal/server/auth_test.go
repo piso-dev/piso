@@ -66,6 +66,7 @@ func TestAuthExemptPathIsAllowlist(t *testing.T) {
 		// Worker-facing too, but the worker mux token-gates /api/v1/worker/*;
 		// the profile is provider configuration, not public.
 		"/api/v1/worker/pi-profile",
+		"/api/v1/worker/placeholders",
 	} {
 		if authExemptPath(p) {
 			t.Fatalf("%s must require a session", p)

@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"piso/gateway/internal/gitaccess"
 )
 
 func TestRenderPlaceholdersEnvOmitsValues(t *testing.T) {
@@ -25,6 +27,62 @@ func TestRenderPlaceholdersEnvOmitsValues(t *testing.T) {
 	}
 	if strings.Contains(body, "9BAD") {
 		t.Fatal("invalid env key should be skipped")
+	}
+}
+
+// A cloud ship has no gateway on its host to write the env file, so the worker
+// API hands it the same bytes a colocated worker reads off disk: the Git
+// connection list has to be in there, or HTTPS clones still fail, and no real
+// value may be.
+func TestWorkerPlaceholdersEnvServesTheWrittenFile(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state.json")
+	if err := os.MkdirAll(filepath.Join(WorkersDir(state), "demo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	st, err := New(state, filepath.Join(dir, "log.jsonl"), filepath.Join(dir, "patterns.json"),
+		filepath.Join(dir, "activities.db"), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddSecret(SecretRec{
+		ID: "sec_git", Name: "Git", Kind: gitaccess.Kind, EnvKey: "TEA_TOKEN",
+		Placeholder: "piso_git_one", Value: "real-git-token",
+		Git: &gitaccess.Config{Provider: "gitea", BaseURL: "https://git.example.test", TokenType: "user"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddSecret(SecretRec{
+		ID: "sec_other", Name: "Other", EnvKey: "OTHER_TOKEN",
+		Placeholder: "piso_other", Value: "real-other", Workers: []string{"someone-else"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// writeWorkerEnvsLocked is the authoritative writer; the served body has to
+	// be byte-identical to what it leaves on disk, or a ship drifts from a
+	// colocated worker.
+	if err := st.writeWorkerEnvsLocked(); err != nil {
+		t.Fatal(err)
+	}
+	onDisk, err := os.ReadFile(WorkerPlaceholdersEnvPath(state, "demo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := st.WorkerPlaceholdersEnv("demo")
+	if body != string(onDisk) {
+		t.Fatalf("served %q, on disk %q", body, onDisk)
+	}
+	if strings.Contains(body, "real-") {
+		t.Fatalf("a real value reached the served env:\n%s", body)
+	}
+	if !strings.Contains(body, "TEA_TOKEN=piso_git_one") {
+		t.Fatalf("the worker's own placeholder is missing:\n%s", body)
+	}
+	if strings.Contains(body, "OTHER_TOKEN") {
+		t.Fatalf("another worker's secret was served:\n%s", body)
+	}
+	if !strings.Contains(body, "PISO_GIT_CONNECTIONS=") {
+		t.Fatalf("Git connections missing; HTTPS clones would still fail:\n%s", body)
 	}
 }
 
