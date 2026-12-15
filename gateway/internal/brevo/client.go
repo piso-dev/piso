@@ -53,13 +53,25 @@ func redact(message, key string) string {
 	return strings.ReplaceAll(message, key, "[redacted]")
 }
 
-// Domain is one sender domain.
+// Domain is one sender domain. The id is left raw because the list endpoint
+// returns it as a string (a Mongo ObjectId) and the create endpoint as a
+// number, and nothing reads it.
 type Domain struct {
-	ID            int64  `json:"id"`
-	DomainName    string `json:"domain_name"`
+	ID         json.RawMessage `json:"id,omitempty"`
+	DomainName string          `json:"domain_name"`
+	// DomainKey is the key the single-domain endpoint uses instead of domain_name.
+	DomainKey     string `json:"domain,omitempty"`
 	Authenticated bool   `json:"authenticated"`
 	Verified      bool   `json:"verified,omitempty"`
-	Provider      string `json:"domain_provider,omitempty"`
+	Provider      string `json:"provider,omitempty"`
+}
+
+// Name is the domain name, from whichever key the endpoint returned.
+func (d Domain) Name() string {
+	if d.DomainName != "" {
+		return d.DomainName
+	}
+	return d.DomainKey
 }
 
 // DNSRecord is one record Brevo asks the operator to publish.
@@ -171,7 +183,7 @@ func GetDomain(ctx context.Context, client *http.Client, cfg Config, key, domain
 		return DomainDetail{}, &APIError{Method: http.MethodGet, Path: "/senders/domains/" + name, Message: "response was not the expected JSON"}
 	}
 	if out.DomainName == "" {
-		out.DomainName = name
+		out.DomainName = firstNonEmptyString(out.DomainKey, name)
 	}
 	return out, nil
 }
@@ -204,7 +216,7 @@ func CreateDomain(ctx context.Context, client *http.Client, cfg Config, key, dom
 		return DomainDetail{}, false, &APIError{Method: http.MethodPost, Path: "/senders/domains", Message: "response was not the expected JSON"}
 	}
 	if out.DomainName == "" {
-		out.DomainName = name
+		out.DomainName = firstNonEmptyString(out.DomainKey, name)
 	}
 	return out, false, nil
 }
@@ -247,6 +259,16 @@ func GetSenders(ctx context.Context, client *http.Client, cfg Config, key string
 		return list, nil
 	}
 	return nil, &APIError{Method: http.MethodGet, Path: "/senders", Message: "response was not the expected JSON"}
+}
+
+// firstNonEmptyString returns the first non-blank value.
+func firstNonEmptyString(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // call performs one Brevo request and returns its JSON body. The key is sent in

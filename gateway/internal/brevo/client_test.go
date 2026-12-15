@@ -60,7 +60,8 @@ func TestVerifyReadsAccount(t *testing.T) {
 
 func TestGetDomainsWrapperAndArray(t *testing.T) {
 	for _, reply := range []string{
-		`{"domains":[{"id":1,"domain_name":"example.com","authenticated":true}]}`,
+		// The real list shape: the id is a string and provider is present.
+		`{"domains":[{"id":"67e57b40130375f045064c45","domain_name":"example.com","authenticated":true,"verified":true,"provider":"Cloudflare"}],"count":1}`,
 		`[{"id":1,"domain_name":"example.com","authenticated":true}]`,
 	} {
 		client := &http.Client{Transport: jsonReply(200, reply)}
@@ -71,6 +72,21 @@ func TestGetDomainsWrapperAndArray(t *testing.T) {
 		if len(domains) != 1 || domains[0].DomainName != "example.com" || !domains[0].Authenticated {
 			t.Fatalf("unexpected domains for %s: %+v", reply, domains)
 		}
+	}
+}
+
+func TestGetDomainReadsDomainKey(t *testing.T) {
+	reply := `{"domain":"example.com","verified":true,"authenticated":false,"dns_records":{"dkim_record":{"type":"TXT","value":"k=rsa;p=abc","host_name":"mail._domainkey."},"brevo_code":{"type":"TXT","value":"brevo-code:abc","host_name":""},"dmarc_record":{"type":"TXT","value":"v=DMARC1; p=none","host_name":"_dmarc"}}}`
+	client := &http.Client{Transport: jsonReply(200, reply)}
+	detail, err := GetDomain(context.Background(), client, testConfig(t), "k", "example.com")
+	if err != nil {
+		t.Fatalf("GetDomain: %v", err)
+	}
+	if detail.DomainName != "example.com" || !detail.Verified {
+		t.Fatalf("unexpected detail %+v", detail)
+	}
+	if len(detail.Records()) != 3 {
+		t.Fatalf("want 3 records, got %d", len(detail.Records()))
 	}
 }
 
