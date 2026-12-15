@@ -957,6 +957,27 @@
         margin-top: 10px;
         padding: 8px 0;
       }
+      /* A small panel that carries one copyable value. The copy button floats
+         at its top-right, so the code keeps a clear right pad. */
+      .zoho-scopes {
+        position: relative;
+        margin: 18px 0;
+        padding: 14px 46px 14px 16px;
+        background: var(--inset);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+      }
+      .zoho-scopes-head {
+        display: block;
+        margin-bottom: 6px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .zoho-scopes code {
+        display: block;
+        color: var(--text);
+        overflow-wrap: anywhere;
+      }
       [hidden] {
         display: none !important;
       }
@@ -3294,6 +3315,8 @@
         git: "git",
         coolify: "coolify",
         cloudflare: "cloudflare",
+        brevo: "brevo",
+        zoho: "zoho",
         coolifyDeployments: "coolify/deployments",
         deploymentPlans: "plans",
         namecheap: "namecheap",
@@ -3405,6 +3428,8 @@
           ["coolify", "Coolify", "☁"],
           ["cloudflare", "Cloudflare", "☁"],
           ["namecheap", "Namecheap", "⇗"],
+          ["brevo", "Brevo", "✉"],
+          ["zoho", "Zoho Mail", "✎"],
           ["observability", "Observability", "◉"],
           ["security", "Dashboard access", "⚿"],
         ],
@@ -4278,6 +4303,8 @@
         if (coolifyDraft && !(parts[0] === "access" && parts[1] === "coolify")) coolifyDraft = null;
         if (namecheapDraft && !(parts[0] === "access" && parts[1] === "namecheap")) namecheapDraft = null;
         if (cloudflareDraft && !(parts[0] === "access" && parts[1] === "cloudflare")) cloudflareDraft = null;
+        if (brevoDraft && !(parts[0] === "access" && parts[1] === "brevo")) brevoDraft = null;
+        if (zohoDraft && !(parts[0] === "access" && parts[1] === "zoho")) zohoDraft = null;
         if (observabilityDraft && !(parts[0] === "access" && parts[1] === "observability")) observabilityDraft = null;
         // "Needs you" is the board's first column now. Old links, bookmarks and
         // muscle memory land on the board instead of a page that is gone.
@@ -8413,6 +8440,500 @@ function gitBindInputs() {
           e.preventDefault(); cloudflareGo(cloudflareDraft.step + (e.key === 'ArrowRight' ? 1 : -1));
         });
       }
+      // A Brevo connection is a gateway-only API key plus a non-secret config.
+      // Adding and authenticating a sender domain are brevo/domain_add and
+      // brevo/domain_auth plan steps a human runs; the key is never rendered.
+      const brevoOperations = [
+        ['read', 'Read domains, senders and the account'],
+        ['domainWrite', 'Add and authenticate a sender domain'],
+      ];
+      const brevoHints = brevoOperations.map(([key, label]) => [key, label]);
+      let brevoDraft = null;
+      const brevoProbes = new Map();
+      const brevoStepTitles = ['Credential', 'Destination', 'Capability hints'];
+      function brevoStart(id = '') {
+        const connection = list('brevo').find(x => x.id === id);
+        const config = connection?.config || {};
+        const allow = config.allow || [];
+        brevoDraft = {
+          id, step: 0, name: connection?.name || '',
+          apiKey: '', apiHost: config.apiHost || 'https://api.brevo.com/v3',
+          workers: (connection?.workers || []).join(', '),
+          allow: {read: true, domainWrite: allow.includes('domainWrite')},
+          hints: {...(config.hints || {})}, confirmHost: false,
+          error: '', busy: false, check: null,
+        };
+        brevoRedraw();
+        $('#brevo-step-title')?.focus();
+      }
+      function brevoCapture() {
+        if (!brevoDraft) return;
+        document.querySelectorAll('#brevo-wizard [data-brevo-field]').forEach(el => {
+          brevoDraft[el.dataset.brevoField] = el.type === 'checkbox' ? el.checked : el.value;
+        });
+        document.querySelectorAll('#brevo-wizard [data-brevo-allow]').forEach(el => {
+          brevoDraft.allow[el.dataset.brevoAllow] = el.checked;
+        });
+        document.querySelectorAll('#brevo-wizard [data-brevo-hint]').forEach(el => {
+          brevoDraft.hints[el.dataset.brevoHint] = el.value;
+        });
+      }
+      function brevoAllowList(d) {
+        return brevoOperations.filter(([key]) => d.allow[key]).map(([key]) => key);
+      }
+      function brevoValidateStep(step) {
+        const d = brevoDraft;
+        if (step === 0) {
+          if (!d.name.trim()) return 'Enter a connection name.';
+          if (!/^https:\/\//.test(d.apiHost.trim())) return 'The API host must be an https origin.';
+          if (/[\r\n]/.test(d.apiKey)) return 'The API key must be a single line.';
+          if (!d.id && !d.apiKey.trim()) return 'Enter an API key.';
+        }
+        if (step === 1 && !d.confirmHost) return 'Confirm the credential destination before saving.';
+        return '';
+      }
+      function brevoCheckPanel(d) {
+        const c = d.check;
+        if (!c) return '';
+        const ok = !c.loading && !c.error && c.state === 'ok';
+        return `<div class="git-probe-result" aria-live="polite" aria-busy="${!!c.loading}">
+          ${c.loading ? '<p role="status">Checking the key…</p>' : ''}
+          ${c.error ? `<p class="git-probe-error" role="alert">${esc(c.error)}</p>` : ''}
+          ${ok ? `<p>Brevo answered at <code>${esc(c.host || 'api.brevo.com')}</code> and the key is live.</p>` : ''}
+        </div>`;
+      }
+      async function brevoCheckCredentials() {
+        brevoCapture();
+        if (!brevoDraft || brevoDraft.busy) return;
+        const d = brevoDraft;
+        if (!d.apiKey.trim()) { d.error = 'Enter an API key.'; d.check = null; brevoRedraw(); return; }
+        const configError = brevoValidateStep(0);
+        if (configError) { d.error = configError; d.check = null; brevoRedraw(); return; }
+        d.error = '';
+        d.check = {loading: true};
+        brevoRedraw();
+        try {
+          const config = {apiHost: d.apiHost.trim(), allow: brevoAllowList(d), hints: d.hints};
+          const status = await api('brevo/probe', 'POST', {apiKey: d.apiKey, config, confirmHost: d.confirmHost}, 35000);
+          d.check = {...status, loading: false};
+        } catch (error) {
+          d.check = {error: error.message};
+        }
+        brevoRedraw();
+      }
+      function brevoWizard() {
+        const d = brevoDraft;
+        const spine = brevoStepTitles.map((title, i) => `<li class="git-step" data-state="${i < d.step ? 'passed' : i === d.step ? 'active' : 'todo'}"${i === d.step ? ' aria-current="step"' : ''}><button type="button" class="git-step-link" data-action="brevo-goto" data-id="${i}" ${d.busy ? 'disabled' : ''}><span class="git-step-mark" aria-hidden="true">${i < d.step ? '✓' : i + 1}</span><span>${esc(title)}</span></button></li>`).join('');
+        let body = '';
+        if (d.step === 0) {
+          body = `<p>The API key stays in the gateway. Workers read through Piso tools and never receive it; adding or authenticating a sender domain is a plan step a human runs.</p>
+            <label class="field full">Connection name<input data-brevo-field="name" value="${esc(d.name)}" autocomplete="off"></label>
+            <label class="field full">${d.id ? 'Replacement API key (leave blank to keep)' : 'API key'}<input data-brevo-field="apiKey" type="password" value="${esc(d.apiKey)}" autocomplete="new-password"></label>
+            <label class="field full">API host<input data-brevo-field="apiHost" value="${esc(d.apiHost)}" placeholder="https://api.brevo.com/v3" autocomplete="off"><small>The origin the key may be sent to. Defaults to the public Brevo API.</small></label>
+            <label class="field full">Permitted operations<span class="git-hints">${brevoOperations.map(([key, label]) => `<label><input type="checkbox" data-brevo-allow="${esc(key)}" ${d.allow[key] ? 'checked' : ''} ${key === 'read' ? 'disabled checked' : ''}> ${esc(label)}</label>`).join('')}</span><small>A mutation the connection does not grant cannot even be proposed.</small></label>
+            <label class="field full">Worker scope<input data-brevo-field="workers" value="${esc(d.workers)}" autocomplete="off"><small>Comma-separated worker slugs. Leave empty for every worker. The key is gateway-only.</small></label>`;
+        }
+        if (d.step === 1) {
+          body = `<p>The key is only sent once you confirm the destination below. Checking it reads the account, which contacts Brevo but changes nothing.</p>
+            <label class="field full"><span><input type="checkbox" data-brevo-field="confirmHost" ${d.confirmHost ? 'checked' : ''}> I allow this credential to be sent to <strong id="brevo-destination">${esc(d.apiHost.trim() || 'api.brevo.com')}</strong>.</span></label>
+            <div class="actions">${button(d.check?.loading ? 'Checking…' : 'Check key', 'brevo-check', '', '', '', !!d.check?.loading)}</div>
+            ${brevoCheckPanel(d)}`;
+        }
+        if (d.step === 2) {
+          body = `<p class="notice">Operator-provided guidance; not verified or enforced by Piso. Brevo authorizes every operation. Unknown means no guidance was provided.</p>
+            <div class="git-hints">${brevoHints.map(([key, label]) => `<label>${esc(label)}<select data-brevo-hint="${esc(key)}">${[['unknown', 'Unknown'], ['allowed', 'Allowed'], ['denied', 'Not allowed']].map(([value, text]) => `<option value="${value}" ${(d.hints[key] || 'unknown') === value ? 'selected' : ''}>${text}</option>`).join('')}</select></label>`).join('')}</div>`;
+        }
+        return `<div class="git-flow" id="brevo-wizard"><nav class="git-spine" aria-label="Brevo connection setup steps"><ol>${spine}</ol></nav><section class="git-card" data-state="${d.error ? 'blocked' : 'active'}" aria-labelledby="brevo-step-title" aria-busy="${d.busy}"><p class="git-panel-count">Step ${d.step + 1} of ${brevoStepTitles.length}</p><h3 id="brevo-step-title" tabindex="-1">${esc(brevoStepTitles[d.step])}</h3><fieldset ${d.busy ? 'disabled' : ''}>${body}</fieldset>${d.error ? `<p class="notice error" role="alert">${esc(d.error)}</p>` : ''}<div class="actions">${button('Cancel', 'brevo-cancel')}${d.step ? button('Back', 'brevo-goto', String(d.step - 1)) : ''}${d.step < brevoStepTitles.length - 1 ? button('Next', 'brevo-goto', String(d.step + 1), 'primary') : button(d.busy ? 'Saving…' : 'Save connection', 'brevo-save', '', 'primary')}</div></section></div>`;
+      }
+      function brevoGo(step) {
+        brevoCapture();
+        if (!brevoDraft || brevoDraft.busy) return;
+        const target = Math.max(0, Math.min(brevoStepTitles.length - 1, Number(step)));
+        if (target > brevoDraft.step) {
+          brevoDraft.error = brevoValidateStep(brevoDraft.step);
+          if (brevoDraft.error) { brevoRedraw(); return; }
+        }
+        brevoDraft.step = target; brevoDraft.error = '';
+        brevoRedraw(); $('#brevo-step-title')?.focus();
+      }
+      async function brevoSave() {
+        brevoCapture();
+        if (!brevoDraft || brevoDraft.busy) return;
+        const d = brevoDraft;
+        d.error = [0, 1].map(brevoValidateStep).find(Boolean) || '';
+        if (d.error) { brevoRedraw(); return; }
+        d.busy = true; brevoRedraw();
+        try {
+          const config = {apiHost: d.apiHost.trim(), allow: brevoAllowList(d), hints: d.hints};
+          await api('brevo' + (d.id ? '/' + enc(d.id) : ''), d.id ? 'PUT' : 'POST', {
+            name: d.name.trim(), apiKey: d.apiKey,
+            workers: d.workers.split(',').map(x => x.trim()).filter(Boolean), confirmHost: d.confirmHost,
+            config,
+          });
+          if (d.id) brevoProbes.delete(d.id);
+          brevoDraft = null;
+          $('#brevo-wizard')?.remove();
+          await changed(['brevo', 'secrets', 'rules']);
+          notify('Brevo connection saved. No permissions were verified.');
+        } catch (error) { d.busy = false; d.error = error.message; brevoRedraw(); }
+      }
+      async function brevoProbe(id) {
+        brevoProbes.set(id, {loading: true}); renderContent();
+        try { brevoProbes.set(id, await api('brevo/' + enc(id) + '/verify', 'POST', {}, 35000)); }
+        catch (error) { brevoProbes.set(id, {error: error.message}); }
+        renderContent();
+      }
+      function brevoRemove(id) {
+        confirmAction('Remove Brevo connection?', 'This removes the saved API key from Piso. It does not change anything at Brevo.', 'Remove', async () => {
+          await api('brevo/' + enc(id), 'DELETE');
+          brevoProbes.delete(id);
+          await changed(['brevo', 'secrets', 'rules']);
+        });
+      }
+      function brevoShowCapabilities(id) {
+        const c = list('brevo').find(x => x.id === id);
+        if (!c) return;
+        const hints = brevoHints.map(([key, label]) => {
+          const value = c.config?.hints?.[key];
+          return `<div><dt>${esc(label)}</dt><dd>${esc(value === 'allowed' ? 'Allowed' : value === 'denied' ? 'Not allowed' : 'Unknown')}</dd></div>`;
+        }).join('');
+        mountDialog('Capability hints', `<p class="git-capabilities-context">${esc(c.name)}<br><code>${esc(c.config?.apiHost || '')}</code></p><p>Operator-provided guidance; not verified or enforced by Piso. Brevo authorizes every operation.</p><dl class="git-capabilities-list">${hints}</dl><div class="actions dialog-actions">${button('Done', 'close')}</div>`);
+      }
+      function renderBrevo(intro) {
+        if (brevoDraft && $('#brevo-wizard')) return;
+        const rows = list('brevo').filter(matches);
+        count(rows.length);
+        const connections = rows.map(c => {
+          const p = brevoProbes.get(c.id);
+          return `<section class="record git-record" aria-label="${esc(c.name)}">
+        <header class="git-record-head"><h3>${esc(c.name)}</h3>${badge('Gateway only')}</header>
+        <dl class="git-record-meta">
+          <div><dt>Host</dt><dd><code>${esc(c.config?.apiHost || 'api.brevo.com')}</code></dd></div>
+          <div><dt>Operations</dt><dd>${(c.config?.allow || []).length ? (c.config.allow || []).map(a => `<span>${esc(a)}</span>`).join('') : 'Read only'}</dd></div>
+          <div><dt>Worker scope</dt><dd class="git-record-workers">${c.workers?.length ? c.workers.map(w => `<span>${esc(w)}</span>`).join('') : 'All workers'}</dd></div>
+        </dl>
+        <div class="git-record-tools"><div class="actions">
+          ${button('Edit', 'brevo-edit', c.id)}
+          ${button(p?.loading ? 'Testing…' : 'Test connection', 'brevo-probe', c.id, '', '', p?.loading)}
+          <button type="button" class="quiet" data-action="brevo-capabilities" data-id="${esc(c.id)}" aria-haspopup="dialog">View capability hints</button>
+        </div>${button('Remove', 'brevo-remove', c.id, 'quiet danger git-remove')}</div>
+        ${p ? `<div class="git-probe-result" aria-live="polite" aria-busy="${!!p.loading}">
+          ${p.loading ? '<p role="status">Testing the connection…</p>' : ''}
+          ${p.error ? `<p class="git-probe-error" role="alert">${esc(p.error)}</p>` : ''}
+          ${p.state === 'ok' ? '<p>The API key is live. What it can do is not otherwise verified.</p>' : ''}
+        </div>` : ''}
+      </section>`;
+        }).join('');
+        replaceContent(intro + (brevoDraft ? brevoWizard() : connections || empty('Add a Brevo connection', 'Supply an API key. Workers read through Piso tools, and adding or authenticating a sender domain is a deployment-plan step a human runs.')));
+        if (brevoDraft) brevoBindInputs();
+      }
+      function brevoRedraw() {
+        $('#brevo-wizard')?.remove(); renderContent();
+      }
+      function brevoBindInputs() {
+        const wizard = $('#brevo-wizard');
+        wizard?.addEventListener('input', e => {
+          brevoCapture();
+          if (e.target.dataset.brevoField === 'confirmHost') {
+            brevoDraft.check = null;
+            wizard.querySelector('.git-probe-result')?.remove();
+          }
+          if (e.target.dataset.brevoField === 'apiHost') {
+            const dest = wizard.querySelector('#brevo-destination');
+            if (dest) dest.textContent = brevoDraft.apiHost.trim() || 'api.brevo.com';
+          }
+        });
+        wizard?.addEventListener('keydown', e => {
+          if (!e.target.closest('.git-spine') || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+          e.preventDefault(); brevoGo(brevoDraft.step + (e.key === 'ArrowRight' ? 1 : -1));
+        });
+      }
+      // A Zoho Mail connection is a gateway-only OAuth credential (client
+      // secret and refresh token) plus a non-secret config. Domain and mailbox
+      // mutations are zoho/* plan steps a human runs; the credential is never
+      // rendered.
+      const zohoOperations = [
+        ['read', 'Read domains, mailboxes and the organization'],
+        ['domainWrite', 'Add and verify a domain and its records'],
+        ['mailboxCreate', 'Create a mailbox'],
+      ];
+      const zohoHints = zohoOperations.map(([key, label]) => [key, label]);
+      const zohoDataCenters = [
+        ['com', 'zoho.com (United States)'],
+        ['eu', 'zoho.eu (Europe)'],
+        ['in', 'zoho.in (India)'],
+        ['com.au', 'zoho.com.au (Australia)'],
+        ['jp', 'zoho.jp (Japan)'],
+        ['ca', 'zohocloud.ca (Canada)'],
+        ['sa', 'zoho.sa (Saudi Arabia)'],
+        ['com.cn', 'zoho.com.cn (China)'],
+      ];
+      let zohoDraft = null;
+      const zohoProbes = new Map();
+      const zohoStepTitles = ['Credential', 'Destination', 'Capability hints'];
+      function zohoStart(id = '') {
+        const connection = list('zoho').find(x => x.id === id);
+        const config = connection?.config || {};
+        const allow = config.allow || [];
+        zohoDraft = {
+          id, step: 0, name: connection?.name || '',
+          clientId: config.clientId || '', dataCenter: config.dataCenter || 'com', orgId: config.orgId || '',
+          clientSecret: '', refreshToken: '', authCode: '', exchange: null,
+          workers: (connection?.workers || []).join(', '),
+          allow: {read: true, domainWrite: allow.includes('domainWrite'), mailboxCreate: allow.includes('mailboxCreate')},
+          hints: {...(config.hints || {})}, confirmHost: false,
+          error: '', busy: false, check: null,
+        };
+        zohoRedraw();
+        $('#zoho-step-title')?.focus();
+      }
+      function zohoCapture() {
+        if (!zohoDraft) return;
+        document.querySelectorAll('#zoho-wizard [data-zoho-field]').forEach(el => {
+          zohoDraft[el.dataset.zohoField] = el.type === 'checkbox' ? el.checked : el.value;
+        });
+        document.querySelectorAll('#zoho-wizard [data-zoho-allow]').forEach(el => {
+          zohoDraft.allow[el.dataset.zohoAllow] = el.checked;
+        });
+        document.querySelectorAll('#zoho-wizard [data-zoho-hint]').forEach(el => {
+          zohoDraft.hints[el.dataset.zohoHint] = el.value;
+        });
+      }
+      function zohoAllowList(d) {
+        return zohoOperations.filter(([key]) => d.allow[key]).map(([key]) => key);
+      }
+      function zohoConfig(d) {
+        return {clientId: d.clientId.trim(), dataCenter: d.dataCenter, orgId: d.orgId.trim(), allow: zohoAllowList(d), hints: d.hints};
+      }
+      function zohoHost(d) {
+        const entry = zohoDataCenters.find(([key]) => key === d.dataCenter) || zohoDataCenters[0];
+        return 'mail.' + entry[1].split(' ')[0];
+      }
+      function zohoValidateStep(step) {
+        const d = zohoDraft;
+        if (step === 0) {
+          if (!d.name.trim()) return 'Enter a connection name.';
+          if (!d.clientId.trim()) return 'Enter the OAuth client id.';
+          if (!d.dataCenter) return 'Choose a data center.';
+          if (/[\r\n]/.test(d.clientSecret)) return 'The credential must be single-line.';
+          if (!d.id && !d.clientSecret.trim()) return 'Enter the client secret.';
+        }
+        if (step === 1 && !d.confirmHost) return 'Confirm the credential destination before saving.';
+        return '';
+      }
+      function zohoCheckPanel(d) {
+        const c = d.check;
+        if (!c) return '';
+        const ok = !c.loading && !c.error && c.state === 'ok';
+        return `<div class="git-probe-result" aria-live="polite" aria-busy="${!!c.loading}">
+          ${c.loading ? '<p role="status">Checking the credential…</p>' : ''}
+          ${c.error ? `<p class="git-probe-error" role="alert">${esc(c.error)}</p>` : ''}
+          ${ok ? `<p>Zoho answered at <code>${esc(c.host || 'mail.zoho.com')}</code> and the credential is live.${Array.isArray(c.organization?.domains) ? ` Domains: <strong>${c.organization.domains.length}</strong>.` : ''}</p>` : ''}
+        </div>`;
+      }
+      async function zohoCheckCredentials() {
+        zohoCapture();
+        if (!zohoDraft || zohoDraft.busy) return;
+        const d = zohoDraft;
+        const configError = zohoValidateStep(0);
+        if (configError) { d.error = configError; d.check = null; zohoRedraw(); return; }
+        const useDraft = !!(d.clientSecret.trim() && d.refreshToken.trim());
+        if (useDraft && !/^[0-9]{4,20}$/.test(d.orgId.trim())) { d.error = 'Enter the organization id (zoid).'; d.check = null; zohoRedraw(); return; }
+        if (!useDraft && !d.id) { d.error = 'Exchange the authorization code first, then check the organization.'; d.check = null; zohoRedraw(); return; }
+        d.error = '';
+        d.check = {loading: true};
+        zohoRedraw();
+        try {
+          const status = useDraft
+            ? await api('zoho/probe', 'POST', {config: zohoConfig(d), clientSecret: d.clientSecret, refreshToken: d.refreshToken, confirmHost: d.confirmHost}, 35000)
+            : await api('zoho/' + enc(d.id) + '/verify', 'POST', {}, 35000);
+          d.check = {...status, loading: false};
+        } catch (error) {
+          d.check = {error: error.message};
+        }
+        zohoRedraw();
+      }
+      function zohoExchangePanel(d) {
+        const x = d.exchange;
+        if (!x) return '';
+        if (x.loading) return '<div class="git-probe-result" aria-live="polite" aria-busy="true"><p role="status">Exchanging the code…</p></div>';
+        if (x.error) return `<div class="git-probe-result" aria-live="polite"><p class="git-probe-error" role="alert">${esc(x.error)}</p></div>`;
+        const org = x.zoid ? ` Organization id <code>${esc(String(x.zoid))}</code>, filled in on the Credential step.` : '';
+        const warn = x.orgWarning ? ` ${esc(x.orgWarning)}` : '';
+        return `<div class="git-probe-result" aria-live="polite"><p>Refresh token received from <code>${esc(x.host || 'accounts.zoho.com')}</code>. It is stored when you save the connection.${org}${warn}</p></div>`;
+      }
+      async function zohoExchange() {
+        zohoCapture();
+        if (!zohoDraft || zohoDraft.busy || zohoDraft.exchange?.loading) return;
+        const d = zohoDraft;
+        if (!d.clientId.trim()) { d.error = 'Enter the OAuth client id.'; zohoRedraw(); return; }
+        if (!d.dataCenter) { d.error = 'Choose a data center.'; zohoRedraw(); return; }
+        if (!d.clientSecret.trim()) { d.error = 'Enter the client secret.'; zohoRedraw(); return; }
+        if (!d.confirmHost) { d.error = 'Confirm the credential destination first.'; zohoRedraw(); return; }
+        if (!d.authCode.trim()) { d.error = 'Paste the authorization code.'; zohoRedraw(); return; }
+        d.error = '';
+        d.exchange = {loading: true};
+        zohoRedraw();
+        try {
+          const res = await api('zoho/exchange', 'POST', {config: zohoConfig(d), clientSecret: d.clientSecret, code: d.authCode.trim(), confirmHost: d.confirmHost}, 35000);
+          d.refreshToken = res.refreshToken || '';
+          if (res.organization?.zoid) d.orgId = String(res.organization.zoid);
+          d.exchange = {
+            host: res.host, apiDomain: res.apiDomain, zoid: res.organization?.zoid,
+            orgWarning: res.organizationError ? `The organization id could not be discovered (${res.organizationError}); enter it on the Credential step.` : '',
+          };
+          notify('Refresh token received. Save the connection to store it.');
+        } catch (error) {
+          d.exchange = {error: error.message};
+        }
+        zohoRedraw();
+      }
+      function zohoWizard() {
+        const d = zohoDraft;
+        const spine = zohoStepTitles.map((title, i) => `<li class="git-step" data-state="${i < d.step ? 'passed' : i === d.step ? 'active' : 'todo'}"${i === d.step ? ' aria-current="step"' : ''}><button type="button" class="git-step-link" data-action="zoho-goto" data-id="${i}" ${d.busy ? 'disabled' : ''}><span class="git-step-mark" aria-hidden="true">${i < d.step ? '✓' : i + 1}</span><span>${esc(title)}</span></button></li>`).join('');
+        let body = '';
+        if (d.step === 0) {
+          body = `<p>The OAuth credential stays in the gateway. Workers read through Piso tools and never receive it; a domain or mailbox change is a plan step a human runs.</p>
+            <div class="notice" style="margin-top:16px">Create a <strong>Self Client</strong> in the Zoho API console (<code>api-console.zoho.<em>dc</em></code>). A Self Client has no Authorized Redirect URI. Fill in the client id and client secret below, then continue to the Destination step to request the scopes and exchange the code for a refresh token. Do not use a Web client: it requires a redirect URI this gateway does not serve.</div>
+            <label class="field full">Connection name<input data-zoho-field="name" value="${esc(d.name)}" autocomplete="off"></label>
+            <label class="field full">OAuth client id<input data-zoho-field="clientId" value="${esc(d.clientId)}" placeholder="1000.XXXXXXXXXXXXXXXXXXXXXXXX" autocomplete="off"><small>From Self Client &gt; Client Secret in the API console.</small></label>
+            <label class="field full">Data center<select data-zoho-field="dataCenter">${zohoDataCenters.map(([key, label]) => `<option value="${esc(key)}" ${d.dataCenter === key ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select><small>A token for one data center is refused by another.</small></label>
+            <label class="field full">Organization id (zoid)<input data-zoho-field="orgId" value="${esc(d.orgId)}" placeholder="699103332" autocomplete="off"><small>Every administrative path is built from this id. Leave it blank and exchange the code on the Destination step to discover it.</small></label>
+            <label class="field full">${d.id ? 'Replacement client secret (leave blank to keep)' : 'Client secret'}<input data-zoho-field="clientSecret" type="password" value="${esc(d.clientSecret)}" autocomplete="new-password"></label>
+            <label class="field full">Permitted operations<span class="git-hints">${zohoOperations.map(([key, label]) => `<label><input type="checkbox" data-zoho-allow="${esc(key)}" ${d.allow[key] ? 'checked' : ''} ${key === 'read' ? 'disabled checked' : ''}> ${esc(label)}</label>`).join('')}</span><small>A mutation the connection does not grant cannot even be proposed.</small></label>
+            <label class="field full">Worker scope<input data-zoho-field="workers" value="${esc(d.workers)}" autocomplete="off"><small>Comma-separated worker slugs. Leave empty for every worker. The credential is gateway-only.</small></label>`;
+        }
+        if (d.step === 1) {
+          body = `<p>The credential is only sent once you confirm the destination below.</p>
+            <label class="field full"><span><input type="checkbox" data-zoho-field="confirmHost" ${d.confirmHost ? 'checked' : ''}> I allow this credential to be sent to <strong id="zoho-destination">${esc(zohoHost(d))}</strong> and <strong id="zoho-accounts">accounts.${esc((zohoDataCenters.find(([k]) => k === d.dataCenter) || zohoDataCenters[0])[1].split(' ')[0])}</strong>.</span></label>
+            <hr>
+            <h4>Exchange a one-time authorization code</h4>
+            <div class="zoho-scopes" data-copy>
+              <div class="zoho-scopes-head"><span>Required scopes</span>${copyButton('Copy required scopes')}</div>
+              <code data-copy-source>ZohoMail.organization.domains.ALL,ZohoMail.organization.accounts.ALL,ZohoMail.accounts.READ</code>
+            </div>
+            <p class="muted">Request these scopes in the Self Client's Generate Code tab, then paste the code below. A successful exchange stores the refresh token and the organization id with this connection when you save.</p>
+            <label class="field full">Authorization code<input data-zoho-field="authCode" value="${esc(d.authCode)}" placeholder="1000.xxxx" autocomplete="off"><small>The code expires in a few minutes, so exchange it promptly.</small></label>
+            <div class="actions">${button(d.exchange?.loading ? 'Exchanging…' : 'Exchange for refresh token', 'zoho-exchange', '', '', '', !!d.exchange?.loading)}</div>
+            ${zohoExchangePanel(d)}
+            <hr>
+            <div class="actions">${button(d.check?.loading ? 'Checking…' : 'Check organization', 'zoho-check', '', '', '', !!d.check?.loading)}</div>
+            ${zohoCheckPanel(d)}`;
+        }
+        if (d.step === 2) {
+          body = `<p class="notice">Operator-provided guidance; not verified or enforced by Piso. Zoho authorizes every operation. Unknown means no guidance was provided.</p>
+            <div class="git-hints">${zohoHints.map(([key, label]) => `<label>${esc(label)}<select data-zoho-hint="${esc(key)}">${[['unknown', 'Unknown'], ['allowed', 'Allowed'], ['denied', 'Not allowed']].map(([value, text]) => `<option value="${value}" ${(d.hints[key] || 'unknown') === value ? 'selected' : ''}>${text}</option>`).join('')}</select></label>`).join('')}</div>`;
+        }
+        return `<div class="git-flow" id="zoho-wizard"><nav class="git-spine" aria-label="Zoho Mail connection setup steps"><ol>${spine}</ol></nav><section class="git-card" data-state="${d.error ? 'blocked' : 'active'}" aria-labelledby="zoho-step-title" aria-busy="${d.busy}"><p class="git-panel-count">Step ${d.step + 1} of ${zohoStepTitles.length}</p><h3 id="zoho-step-title" tabindex="-1">${esc(zohoStepTitles[d.step])}</h3><fieldset ${d.busy ? 'disabled' : ''}>${body}</fieldset>${d.error ? `<p class="notice error" role="alert">${esc(d.error)}</p>` : ''}<div class="actions">${button('Cancel', 'zoho-cancel')}${d.step ? button('Back', 'zoho-goto', String(d.step - 1)) : ''}${d.step < zohoStepTitles.length - 1 ? button('Next', 'zoho-goto', String(d.step + 1), 'primary') : button(d.busy ? 'Saving…' : 'Save connection', 'zoho-save', '', 'primary')}</div></section></div>`;
+      }
+      function zohoGo(step) {
+        zohoCapture();
+        if (!zohoDraft || zohoDraft.busy) return;
+        const target = Math.max(0, Math.min(zohoStepTitles.length - 1, Number(step)));
+        if (target > zohoDraft.step) {
+          zohoDraft.error = zohoValidateStep(zohoDraft.step);
+          if (zohoDraft.error) { zohoRedraw(); return; }
+        }
+        zohoDraft.step = target; zohoDraft.error = '';
+        zohoRedraw(); $('#zoho-step-title')?.focus();
+      }
+      async function zohoSave() {
+        zohoCapture();
+        if (!zohoDraft || zohoDraft.busy) return;
+        const d = zohoDraft;
+        d.error = [0, 1].map(zohoValidateStep).find(Boolean) || '';
+        if (!d.error && !/^[0-9]{4,20}$/.test(d.orgId.trim())) d.error = 'Enter the organization id (zoid), or run the exchange on the Destination step to discover it.';
+        if (!d.error && !d.id && !d.refreshToken.trim()) d.error = 'Exchange the authorization code on the Destination step to get a refresh token.';
+        if (d.error) { zohoRedraw(); return; }
+        d.busy = true; zohoRedraw();
+        try {
+          await api('zoho' + (d.id ? '/' + enc(d.id) : ''), d.id ? 'PUT' : 'POST', {
+            name: d.name.trim(), clientSecret: d.clientSecret, refreshToken: d.refreshToken,
+            workers: d.workers.split(',').map(x => x.trim()).filter(Boolean), confirmHost: d.confirmHost,
+            config: zohoConfig(d),
+          });
+          if (d.id) zohoProbes.delete(d.id);
+          zohoDraft = null;
+          $('#zoho-wizard')?.remove();
+          await changed(['zoho', 'secrets', 'rules']);
+          notify('Zoho Mail connection saved. No permissions were verified.');
+        } catch (error) { d.busy = false; d.error = error.message; zohoRedraw(); }
+      }
+      async function zohoProbe(id) {
+        zohoProbes.set(id, {loading: true}); renderContent();
+        try { zohoProbes.set(id, await api('zoho/' + enc(id) + '/verify', 'POST', {}, 35000)); }
+        catch (error) { zohoProbes.set(id, {error: error.message}); }
+        renderContent();
+      }
+      function zohoRemove(id) {
+        confirmAction('Remove Zoho Mail connection?', 'This removes the saved credential from Piso. It does not change anything at Zoho, and it does not remove any mailbox.', 'Remove', async () => {
+          await api('zoho/' + enc(id), 'DELETE');
+          zohoProbes.delete(id);
+          await changed(['zoho', 'secrets', 'rules']);
+        });
+      }
+      function zohoShowCapabilities(id) {
+        const c = list('zoho').find(x => x.id === id);
+        if (!c) return;
+        const hints = zohoHints.map(([key, label]) => {
+          const value = c.config?.hints?.[key];
+          return `<div><dt>${esc(label)}</dt><dd>${esc(value === 'allowed' ? 'Allowed' : value === 'denied' ? 'Not allowed' : 'Unknown')}</dd></div>`;
+        }).join('');
+        mountDialog('Capability hints', `<p class="git-capabilities-context">${esc(c.name)}<br><code>${esc(c.config?.orgId || '')} @ ${esc((zohoDataCenters.find(([k]) => k === c.config?.dataCenter) || zohoDataCenters[0])[1].split(' ')[0])}</code></p><p>Operator-provided guidance; not verified or enforced by Piso. Zoho authorizes every operation.</p><dl class="git-capabilities-list">${hints}</dl><div class="actions dialog-actions">${button('Done', 'close')}</div>`);
+      }
+      function renderZoho(intro) {
+        if (zohoDraft && $('#zoho-wizard')) return;
+        const rows = list('zoho').filter(matches);
+        count(rows.length);
+        const connections = rows.map(c => {
+          const p = zohoProbes.get(c.id);
+          return `<section class="record git-record" aria-label="${esc(c.name)}">
+        <header class="git-record-head"><h3>${esc(c.name)}</h3>${badge('Gateway only')}</header>
+        <dl class="git-record-meta">
+          <div><dt>Organization</dt><dd><code>${esc(c.config?.orgId || '')}</code></dd></div>
+          <div><dt>Data center</dt><dd><code>${esc(c.config?.dataCenter || '')}</code></dd></div>
+          <div><dt>Operations</dt><dd>${(c.config?.allow || []).length ? (c.config.allow || []).map(a => `<span>${esc(a)}</span>`).join('') : 'Read only'}</dd></div>
+          <div><dt>Worker scope</dt><dd class="git-record-workers">${c.workers?.length ? c.workers.map(w => `<span>${esc(w)}</span>`).join('') : 'All workers'}</dd></div>
+        </dl>
+        <div class="git-record-tools"><div class="actions">
+          ${button('Edit', 'zoho-edit', c.id)}
+          ${button(p?.loading ? 'Testing…' : 'Test connection', 'zoho-probe', c.id, '', '', p?.loading)}
+          <button type="button" class="quiet" data-action="zoho-capabilities" data-id="${esc(c.id)}" aria-haspopup="dialog">View capability hints</button>
+        </div>${button('Remove', 'zoho-remove', c.id, 'quiet danger git-remove')}</div>
+        ${p ? `<div class="git-probe-result" aria-live="polite" aria-busy="${!!p.loading}">
+          ${p.loading ? '<p role="status">Testing the connection…</p>' : ''}
+          ${p.error ? `<p class="git-probe-error" role="alert">${esc(p.error)}</p>` : ''}
+          ${p.state === 'ok' ? '<p>The credential is live. What it can do is not otherwise verified.</p>' : ''}
+        </div>` : ''}
+      </section>`;
+        }).join('');
+        replaceContent(intro + (zohoDraft ? zohoWizard() : connections || empty('Add a Zoho Mail connection', 'Supply an OAuth client id, a data center, an organization id, and a client secret with a refresh token. Workers read through Piso tools, and a domain or mailbox change is a deployment-plan step a human runs.')));
+        if (zohoDraft) zohoBindInputs();
+      }
+      function zohoRedraw() {
+        $('#zoho-wizard')?.remove(); renderContent();
+      }
+      function zohoBindInputs() {
+        const wizard = $('#zoho-wizard');
+        wizard?.addEventListener('input', e => {
+          zohoCapture();
+          if (e.target.dataset.zohoField === 'confirmHost') {
+            zohoDraft.check = null;
+            wizard.querySelector('.git-probe-result')?.remove();
+          }
+          if (e.target.dataset.zohoField === 'dataCenter') {
+            const dest = wizard.querySelector('#zoho-destination');
+            const acct = wizard.querySelector('#zoho-accounts');
+            const entry = (zohoDataCenters.find(([k]) => k === zohoDraft.dataCenter) || zohoDataCenters[0])[1].split(' ')[0];
+            if (dest) dest.textContent = 'mail.' + entry;
+            if (acct) acct.textContent = 'accounts.' + entry;
+          }
+        });
+        wizard?.addEventListener('keydown', e => {
+          if (!e.target.closest('.git-spine') || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+          e.preventDefault(); zohoGo(zohoDraft.step + (e.key === 'ArrowRight' ? 1 : -1));
+        });
+      }
       const intros = {
         secrets: [
           "Secret vault",
@@ -8428,6 +8949,8 @@ function gitBindInputs() {
         coolify: ["Coolify", "Coolify API connections. The token stays in the gateway; workers read through Piso tools.", "Add Coolify connection", "coolify-add"],
         namecheap: ["Namecheap", "Namecheap API connections. The key stays in the gateway; workers read through Piso tools and a DNS write is approved by a human.", "Add Namecheap connection", "namecheap-add"],
         cloudflare: ["Cloudflare", "Cloudflare API connections. The token stays in the gateway; workers read through Piso tools and a mutation is approved by a human. R2 S3 credentials are minted and injected into Coolify without rendering.", "Add Cloudflare connection", "cloudflare-add"],
+        brevo: ["Brevo", "Brevo API connections for transactional email. The API key stays in the gateway; workers read through Piso tools, and adding and authenticating a sender domain are deployment-plan steps a human runs.", "Add Brevo connection", "brevo-add"],
+        zoho: ["Zoho Mail", "Zoho Mail connections for hosted mailboxes. The OAuth credential stays in the gateway; workers read through Piso tools, and adding and verifying a domain, its DKIM key and its mail records, and creating a mailbox, are deployment-plan steps a human runs.", "Add Zoho Mail connection", "zoho-add"],
         observability: ["Observability", "Read-only connections to metrics, logs, errors, dashboards and deployments. Credentials stay in the gateway and no worker value is rendered.", "Add observability connection", "observability-add"],
         aiBoost: ["AI Boost", "Review drafts for your connected library. Workers can submit drafts; only you can approve or reject."],
         whitenoise: ["White Noise", "Your White Noise accounts and supervisor connection. Telegram stays connected separately."],
@@ -8772,6 +9295,8 @@ function gitBindInputs() {
         if (sub === "git") return renderGit(intro);
         if (sub === "namecheap") return renderNamecheap(intro);
         if (sub === "cloudflare") return renderCloudflare(intro);
+        if (sub === "brevo") return renderBrevo(intro);
+        if (sub === "zoho") return renderZoho(intro);
         if (sub === "coolify") return renderCoolify(intro);
         if (sub === "observability") return renderObservability(intro);
         if (sub === "aiBoost") return renderBoostReview(intro);
@@ -11059,6 +11584,23 @@ function gitBindInputs() {
         if (name === "cloudflare-check") return cloudflareCheckCredentials();
         if (name === "cloudflare-probe") return cloudflareProbe(id);
         if (name === "cloudflare-remove") return cloudflareRemove(id);
+        if (name === "brevo-capabilities") return brevoShowCapabilities(id);
+        if (name === "brevo-add" || name === "brevo-edit") { $('#brevo-wizard')?.remove(); return brevoStart(id); }
+        if (name === "brevo-goto") return brevoGo(id);
+        if (name === "brevo-cancel") { if (brevoDraft?.busy) return; brevoDraft = null; $('#brevo-wizard')?.remove(); return renderContent(); }
+        if (name === "brevo-save") return brevoSave();
+        if (name === "brevo-check") return brevoCheckCredentials();
+        if (name === "brevo-probe") return brevoProbe(id);
+        if (name === "brevo-remove") return brevoRemove(id);
+        if (name === "zoho-capabilities") return zohoShowCapabilities(id);
+        if (name === "zoho-add" || name === "zoho-edit") { $('#zoho-wizard')?.remove(); return zohoStart(id); }
+        if (name === "zoho-goto") return zohoGo(id);
+        if (name === "zoho-cancel") { if (zohoDraft?.busy) return; zohoDraft = null; $('#zoho-wizard')?.remove(); return renderContent(); }
+        if (name === "zoho-save") return zohoSave();
+        if (name === "zoho-check") return zohoCheckCredentials();
+        if (name === "zoho-exchange") return zohoExchange();
+        if (name === "zoho-probe") return zohoProbe(id);
+        if (name === "zoho-remove") return zohoRemove(id);
         if (name === "observability-capabilities") return observabilityShowCapabilities(id);
         if (name === "observability-add" || name === "observability-edit") { $('#observability-wizard')?.remove(); return observabilityStart(id); }
         if (name === "observability-goto") return observabilityGo(id);

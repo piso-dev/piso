@@ -9,10 +9,12 @@ import (
 	"strings"
 	"time"
 
+	"piso/gateway/internal/brevo"
 	"piso/gateway/internal/coolify"
 	"piso/gateway/internal/namecheap"
 	"piso/gateway/internal/observability"
 	"piso/gateway/internal/store"
+	"piso/gateway/internal/zohomail"
 	tc "piso/internal/technocore"
 )
 
@@ -413,6 +415,22 @@ func decodeSealedEnvelope(id tc.Identity, obj envelope) (store.SecretRec, bool) 
 			return store.SecretRec{}, false
 		}
 		rec.Namecheap, rec.Value, rec.Workers = &b.Config, b.APIKey, b.Workers
+	case brevo.Kind:
+		b, err := brevo.Decode(string(plaintext))
+		if err != nil {
+			return store.SecretRec{}, false
+		}
+		rec.Brevo, rec.Value, rec.Workers = &b.Config, b.APIKey, b.Workers
+	case zohomail.Kind:
+		b, err := zohomail.Decode(string(plaintext))
+		if err != nil {
+			return store.SecretRec{}, false
+		}
+		credValue, cerr := zohomail.EncodeCredential(b.Credential)
+		if cerr != nil {
+			return store.SecretRec{}, false
+		}
+		rec.Zoho, rec.Value, rec.Workers = &b.Config, credValue, b.Workers
 	case observability.Kind:
 		b, err := observability.Decode(string(plaintext))
 		if err != nil {

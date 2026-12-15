@@ -14,11 +14,13 @@ import (
 	"slices"
 	"strings"
 
+	"piso/gateway/internal/brevo"
 	"piso/gateway/internal/coolify"
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/namecheap"
 	"piso/gateway/internal/observability"
 	"piso/gateway/internal/store"
+	"piso/gateway/internal/zohomail"
 	tc "piso/internal/technocore"
 )
 
@@ -209,7 +211,7 @@ func PublishNow(st *store.Store, dataDir string) error {
 // only a fallback for a bundle that predates worker scoping.
 func sealedBundleKind(kind string) bool {
 	switch kind {
-	case gitaccess.Kind, coolify.Kind, namecheap.Kind, observability.Kind:
+	case gitaccess.Kind, coolify.Kind, namecheap.Kind, brevo.Kind, zohomail.Kind, observability.Kind:
 		return true
 	}
 	return false
@@ -297,6 +299,32 @@ func decodeLegacyBundle(rec store.SecretRec, kind string) (store.SecretRec, []st
 		if h := bundle.Config.AllowedHost(); h != "" {
 			hosts = []string{h}
 		}
+	case brevo.Kind:
+		if rec.Brevo != nil {
+			return rec, nil, false
+		}
+		bundle, err := brevo.Decode(rec.Value)
+		if err != nil {
+			return rec, nil, false
+		}
+		local.Brevo, local.Workers, local.Value = &bundle.Config, bundle.Workers, bundle.APIKey
+		if h := bundle.Config.AllowedHost(); h != "" {
+			hosts = []string{h}
+		}
+	case zohomail.Kind:
+		if rec.Zoho != nil {
+			return rec, nil, false
+		}
+		bundle, err := zohomail.Decode(rec.Value)
+		if err != nil {
+			return rec, nil, false
+		}
+		credValue, cerr := zohomail.EncodeCredential(bundle.Credential)
+		if cerr != nil {
+			return rec, nil, false
+		}
+		local.Zoho, local.Workers, local.Value = &bundle.Config, bundle.Workers, credValue
+		hosts = bundle.Config.AllowedHosts()
 	case observability.Kind:
 		if rec.Observability != nil {
 			return rec, nil, false
@@ -343,6 +371,22 @@ func sharePlaintext(st *store.Store, rec store.SecretRec) (string, bool) {
 			return "", false
 		}
 		plain, err := namecheap.Encode(*rec.Namecheap, rec.Value, rec.Workers)
+		return plain, err == nil
+	case brevo.Kind:
+		if rec.Brevo == nil || rec.Value == "" {
+			return "", false
+		}
+		plain, err := brevo.Encode(*rec.Brevo, rec.Value, rec.Workers)
+		return plain, err == nil
+	case zohomail.Kind:
+		if rec.Zoho == nil || rec.Value == "" {
+			return "", false
+		}
+		cred, err := zohomail.DecodeCredential(rec.Value)
+		if err != nil {
+			return "", false
+		}
+		plain, err := zohomail.Encode(*rec.Zoho, cred, rec.Workers)
 		return plain, err == nil
 	case observability.Kind:
 		if rec.Observability == nil {
