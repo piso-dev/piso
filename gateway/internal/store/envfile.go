@@ -176,6 +176,19 @@ func RenderPlaceholdersEnvForWorker(st *Store, secrets []SecretRec, slug string)
 	return renderForWorkerAccess(secrets, st.AccessFor(slug))
 }
 
+// WorkerPlaceholdersEnv returns the exact placeholders.env body this worker
+// receives on a local hull: the same renderer the gateway's own atomic
+// tmp+rename write uses, with secret links resolved against this store. Only
+// placeholders are included, never a real value, which is what makes it safe to
+// hand back to the worker over the worker API. A cloud ship has no gateway on
+// its host to write the file, so worker/placeholders-sync.py fetches this body
+// instead of reading an empty mount (see docs/design.md).
+func (s *Store) WorkerPlaceholdersEnv(slug string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return renderForWorkerAccess(s.state.Secrets, s.accessLocked(slug))
+}
+
 // VisiblePlaceholdersForWorker returns the placeholders the worker's
 // environment actually exposes: the highest-precedence secret per env key,
 // matching renderForWorker. An unscoped list here would report a placeholder
