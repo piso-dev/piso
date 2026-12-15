@@ -4,10 +4,12 @@ import (
 	"net/http"
 	"strconv"
 
+	"piso/gateway/internal/brevo"
 	"piso/gateway/internal/cloudflare"
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/namecheap"
 	"piso/gateway/internal/observability"
+	"piso/gateway/internal/zohomail"
 )
 
 type connectionView struct {
@@ -26,6 +28,8 @@ func (s *Server) connectionViews() []connectionView {
 		s.gitConnection(),
 		s.namecheapConnection(),
 		s.cloudflareConnector(),
+		s.brevoConnection(),
+		s.zohoConnection(),
 		s.boostConnection(),
 		s.observabilityConnection(observability.ProviderGrafana),
 		s.observabilityConnection(observability.ProviderGlitchTip),
@@ -89,6 +93,36 @@ func (s *Server) namecheapConnection() connectionView {
 	n := 0
 	for _, rec := range s.Store.Secrets() {
 		if rec.Kind == namecheap.Kind && rec.Namecheap != nil && !rec.Revoked {
+			n++
+		}
+	}
+	if n > 0 {
+		out.Status = "ok"
+		out.Detail = strconv.Itoa(n) + " API connection" + plural(n)
+	}
+	return out
+}
+
+func (s *Server) brevoConnection() connectionView {
+	out := connectionView{ID: "brevo", Name: "Brevo", Status: "none", Detail: "Not connected"}
+	n := 0
+	for _, rec := range s.Store.Secrets() {
+		if rec.Kind == brevo.Kind && rec.Brevo != nil && !rec.Revoked {
+			n++
+		}
+	}
+	if n > 0 {
+		out.Status = "ok"
+		out.Detail = strconv.Itoa(n) + " API connection" + plural(n)
+	}
+	return out
+}
+
+func (s *Server) zohoConnection() connectionView {
+	out := connectionView{ID: "zoho", Name: "Zoho Mail", Status: "none", Detail: "Not connected"}
+	n := 0
+	for _, rec := range s.Store.Secrets() {
+		if rec.Kind == zohomail.Kind && rec.Zoho != nil && !rec.Revoked {
 			n++
 		}
 	}

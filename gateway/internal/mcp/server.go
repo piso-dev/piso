@@ -57,6 +57,12 @@ type Handler struct {
 	// CloudflareHTTPClient performs Cloudflare API calls. The gateway holds the
 	// real token, so these calls never cross the worker's placeholder path.
 	CloudflareHTTPClient *http.Client
+	// BrevoHTTPClient performs Brevo API calls. The gateway holds the real API
+	// key, so these calls never cross the worker's placeholder path.
+	BrevoHTTPClient *http.Client
+	// ZohoHTTPClient performs Zoho Mail API calls. The gateway holds the real
+	// OAuth credential, so these calls never cross the worker's placeholder path.
+	ZohoHTTPClient *http.Client
 	// AI Boost is authoritative; these use gateway credentials, not coordinator grants.
 	BoostList         func(context.Context, string, string) (aiboost.Page, error)
 	BoostGet          func(context.Context, string) (aiboost.Booster, error)
@@ -122,6 +128,8 @@ func New(st *store.Store, pat *patterns.Compiled, dataDir string) *Handler {
 	h.registerNamecheap()
 	h.registerNamecheapSearch()
 	h.registerCloudflare()
+	h.registerBrevo()
+	h.registerZoho()
 	h.registerRepoCreation()
 	h.registerBoost()
 	h.registerIngress()

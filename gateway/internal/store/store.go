@@ -16,12 +16,14 @@ import (
 	"sync"
 	"time"
 
+	"piso/gateway/internal/brevo"
 	"piso/gateway/internal/cloudflare"
 	"piso/gateway/internal/coolify"
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/model"
 	"piso/gateway/internal/namecheap"
 	"piso/gateway/internal/observability"
+	"piso/gateway/internal/zohomail"
 	"piso/internal/ownfile"
 	"piso/internal/patterns"
 )
@@ -222,6 +224,13 @@ type SecretRec struct {
 	// Cloudflare is the non-secret half of a Cloudflare API connection: the
 	// account id and the allowed operations. The API token stays in Value.
 	Cloudflare *cloudflare.Config `json:"cloudflare,omitempty"`
+	// Brevo is the non-secret half of a Brevo API connection: the API origin
+	// and the allowed operations. The API key stays in Value.
+	Brevo *brevo.Config `json:"brevo,omitempty"`
+	// Zoho is the non-secret half of a Zoho Mail connection: the OAuth client
+	// id, data center and organization id. The client secret and refresh token
+	// stay in Value.
+	Zoho *zohomail.Config `json:"zoho,omitempty"`
 	// Observability is the non-secret half of a read-only observability
 	// connection (metrics, logs, errors, dashboards, deployments).
 	Observability *observability.Config `json:"observability,omitempty"`
@@ -1979,6 +1988,18 @@ func cloneSecretRec(rec SecretRec) SecretRec {
 			cfg.Registrant = &contact
 		}
 		out.Cloudflare = &cfg
+	}
+	if rec.Brevo != nil {
+		cfg := *rec.Brevo
+		cfg.Allow = append([]string(nil), rec.Brevo.Allow...)
+		cfg.Hints = cloneStringMap(rec.Brevo.Hints)
+		out.Brevo = &cfg
+	}
+	if rec.Zoho != nil {
+		cfg := *rec.Zoho
+		cfg.Allow = append([]string(nil), rec.Zoho.Allow...)
+		cfg.Hints = cloneStringMap(rec.Zoho.Hints)
+		out.Zoho = &cfg
 	}
 	return out
 }

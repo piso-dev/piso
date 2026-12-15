@@ -213,6 +213,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	s.registerCloudflare(mux)
 	s.registerObservability(mux)
 	s.registerNamecheap(mux)
+	s.registerBrevo(mux)
+	s.registerZoho(mux)
 	s.registerDNSChanges(mux)
 	s.registerDomainRegistrations(mux)
 	s.registerRepoCreation(mux)

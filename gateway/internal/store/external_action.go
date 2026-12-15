@@ -34,6 +34,8 @@ const (
 	ProviderCoolify    = "coolify"
 	ProviderNamecheap  = "namecheap"
 	ProviderCloudflare = "cloudflare"
+	ProviderBrevo      = "brevo"
+	ProviderZoho       = "zoho"
 
 	ActionCreateRepo          = "create_repo"
 	ActionSetActionsSecrets   = "set_actions_secrets"
@@ -66,6 +68,16 @@ const (
 	ActionR2Credentials  = "r2_credentials"
 
 	ActionRegisterDomain = "register_domain"
+
+	ActionDomainAdd  = "domain_add"
+	ActionDomainAuth = "domain_auth"
+
+	ActionDomainVerify  = "domain_verify"
+	ActionDKIMAdd       = "dkim_add"
+	ActionDKIMVerify    = "dkim_verify"
+	ActionMXVerify      = "mx_verify"
+	ActionSPFVerify     = "spf_verify"
+	ActionMailboxCreate = "mailbox_create"
 )
 
 // ExternalActionRec is one durable proposal for a mutation against an
