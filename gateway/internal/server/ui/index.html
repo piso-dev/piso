@@ -8446,6 +8446,7 @@ function gitBindInputs() {
       const brevoOperations = [
         ['read', 'Read domains, senders and the account'],
         ['domainWrite', 'Add and authenticate a sender domain'],
+        ['senderWrite', 'Add an authorised sender address'],
       ];
       const brevoHints = brevoOperations.map(([key, label]) => [key, label]);
       let brevoDraft = null;

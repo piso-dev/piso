@@ -261,6 +261,56 @@ func GetSenders(ctx context.Context, client *http.Client, cfg Config, key string
 	return nil, &APIError{Method: http.MethodGet, Path: "/senders", Message: "response was not the expected JSON"}
 }
 
+// CreateSender adds an authorized from-address. A sender that already exists is
+// a success: it returns the existing row and existed=true, so a retry after a
+// lost response does not fail.
+func CreateSender(ctx context.Context, client *http.Client, cfg Config, key, email, name string) (Sender, bool, error) {
+	norm, err := cfg.Normalize()
+	if err != nil {
+		return Sender{}, false, err
+	}
+	addr, err := NormalizeEmail(email)
+	if err != nil {
+		return Sender{}, false, err
+	}
+	name = strings.TrimSpace(name)
+	raw, err := call(ctx, client, norm, key, http.MethodPost, "/senders", nil, map[string]string{"email": addr, "name": name})
+	if err != nil {
+		if IsDuplicate(err) {
+			if senders, lerr := GetSenders(ctx, client, norm, key); lerr == nil {
+				for _, s := range senders {
+					if strings.EqualFold(s.Email, addr) {
+						return s, true, nil
+					}
+				}
+			}
+		}
+		return Sender{}, false, err
+	}
+	var out Sender
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &out)
+	}
+	if out.Email == "" {
+		out.Email = addr
+	}
+	if out.Name == "" {
+		out.Name = name
+	}
+	return out, false, nil
+}
+
+// IsDuplicate reports whether a Brevo error means the object already exists,
+// which a create treats as success.
+func IsDuplicate(err error) bool {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		d := strings.ToLower(apiErr.Message)
+		return strings.Contains(d, "already") || strings.Contains(d, "exists") || strings.Contains(d, "duplicate")
+	}
+	return false
+}
+
 // firstNonEmptyString returns the first non-blank value.
 func firstNonEmptyString(values ...string) string {
 	for _, v := range values {

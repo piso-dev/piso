@@ -138,6 +138,44 @@ func TestAuthenticateDomainNotReady(t *testing.T) {
 	}
 }
 
+func TestCreateSender(t *testing.T) {
+	client := &http.Client{Transport: jsonReply(201, `{"id":7}`)}
+	s, existed, err := CreateSender(context.Background(), client, testConfig(t), "k", "no-reply@example.com", "Example")
+	if err != nil {
+		t.Fatalf("CreateSender: %v", err)
+	}
+	if existed || s.ID != 7 || s.Email != "no-reply@example.com" || s.Name != "Example" {
+		t.Fatalf("unexpected sender %+v existed=%v", s, existed)
+	}
+}
+
+func TestCreateSenderDuplicateIsReadBack(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost {
+			return jsonReply(400, `{"code":"duplicate_parameter","message":"Sender already exists"}`)(r)
+		}
+		return jsonReply(200, `{"senders":[{"id":7,"name":"Example","email":"no-reply@example.com"}]}`)(r)
+	})}
+	s, existed, err := CreateSender(context.Background(), client, testConfig(t), "k", "no-reply@example.com", "Example")
+	if err != nil {
+		t.Fatalf("CreateSender: %v", err)
+	}
+	if !existed || s.ID != 7 {
+		t.Fatalf("want an idempotent read-back, got %+v existed=%v", s, existed)
+	}
+}
+
+func TestNormalizeEmail(t *testing.T) {
+	if got, err := NormalizeEmail(" No-Reply@Example.COM "); err != nil || got != "no-reply@example.com" {
+		t.Fatalf("want no-reply@example.com, got %q (%v)", got, err)
+	}
+	for _, bad := range []string{"", "nope", "a@b", "a b@example.com"} {
+		if _, err := NormalizeEmail(bad); err == nil {
+			t.Fatalf("want an error for %q", bad)
+		}
+	}
+}
+
 func TestCallRedactsKey(t *testing.T) {
 	client := &http.Client{Transport: jsonReply(401, `{"code":"unauthorized","message":"key xkeysib-secret is not valid"}`)}
 	_, err := GetAccount(context.Background(), client, testConfig(t), "xkeysib-secret")
