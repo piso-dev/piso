@@ -25,6 +25,10 @@ Do this **briefly and often** — one short line, not prose:
 - **This run is done and you need the human's next input** (a question, an
   approval, a choice — not a background blocker):
   `activity_post` with `kind=waiting`, `text="Need you to pick the auth approach"`
+- **Submitted a deployment plan** (`deployment_plan_submit`): post a
+  `kind=waiting` line when a human must approve it, or a `kind=note` otherwise,
+  and end the text with the plan `url` the tool returned. Put the same `url` in
+  the `task_update` summary, so the board links straight to the plan.
 - **A step is OUT OF BOUNDS for this sandboxed worker** (ssh, docker,
   privileged writes): do NOT attempt it — call
   `host_request` instead, with `explanation` (why, effects, prerequisites and run

@@ -207,6 +207,16 @@ func (s *Server) dashboardHost() string {
 	return ""
 }
 
+// dashboardBaseURL is the absolute base a human opens the dashboard at. It
+// prefers the configured public name and falls back to the local piso.local
+// address, so a plan link is useful in both a local and a proxied deployment.
+func (s *Server) dashboardBaseURL() string {
+	if h := s.dashboardHost(); h != "" {
+		return "https://" + h
+	}
+	return dashboardHomepage()
+}
+
 // hostOnly strips any port and lower-cases a Host header value.
 func hostOnly(host string) string {
 	host = strings.TrimSpace(host)
