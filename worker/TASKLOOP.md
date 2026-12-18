@@ -62,6 +62,8 @@ project/files area; additional worker-owned clones live on the agent volume.
 - Persist findings and a handoff with `task_update`. Include repository URL,
   branch, commit, PR, completed work, failed approaches, and concrete next
   steps. Another eligible worker must be able to continue without this session.
+  When you submit a deployment plan, include the `url` that
+  `deployment_plan_submit` returned in the handoff.
 - Project/repo labels describe context; they do not grant access. Use the
   checkout described in *Find the repository* or an explicitly supplied HTTPS
   repository URL. If missing or inaccessible, ask; never infer credentials or

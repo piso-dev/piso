@@ -27,6 +27,10 @@ type Handler struct {
 	Store    *store.Store
 	Patterns *patterns.Compiled
 	DataDir  string
+	// WebBaseURL is the absolute dashboard base a plan link is built from, for
+	// example https://piso.local. It is empty when the gateway does not know
+	// its own dashboard address.
+	WebBaseURL func() string
 	// Identity loads the gateway identity. Tests inject a fixed one.
 	Identity func() (tc.Identity, error)
 	// Now is injectable for freshness tests.

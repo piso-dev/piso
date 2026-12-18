@@ -68,6 +68,8 @@ func main() {
 		err = cmdWorker(args)
 	case "setup":
 		err = cmdSetup(args)
+	case "harden":
+		err = cmdHarden(args)
 	case "update":
 		err = cmdUpdate(args)
 	case "whitenoise":
@@ -172,6 +174,14 @@ Usage:
                          same for one run). A standalone gateway host never runs
                          it: the monitor is a worker, so placement standalone
                          forces it off and --monitor only warns there.
+  piso harden [--role R] --admin-ips CIDR[,CIDR...] [--allow-users L] [--dry-run]
+                         harden THIS host: key-only SSH, ufw limited to the
+                         role's ports and ADMIN_IPS, unattended upgrades. Run as
+                         root (it elevates with sudo). --role is gateway|worker|
+                         coordinator|gateway+worker|gateway+coordinator; the
+                         default detects the piso containers. The coordinator
+                         host has no piso CLI, so run
+                         'make harden ROLE=coordinator ADMIN_IPS=...' there.
   piso update [version] [--dry-run] [--force]  refresh host extensions, pin a pi version,
                          rebuild the shared worker image once, and recreate every worker
                          that is enabled on this host (including the monitor unless
