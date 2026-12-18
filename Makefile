@@ -72,7 +72,7 @@ share-copy: build-piso
 	rm -rf $(SHARE)/compose $(SHARE)/worker $(SHARE)/gateway $(SHARE)/internal $(SHARE)/cmd $(SHARE)/third_party $(SHARE)/scripts
 	cp -R compose worker gateway internal cmd $(SHARE)/
 	install -d $(SHARE)/scripts
-	install -m 755 scripts/harden-host.sh $(SHARE)/scripts/harden-host.sh
+	if [ -f scripts/harden-host.sh ]; then install -m 755 scripts/harden-host.sh $(SHARE)/scripts/harden-host.sh; fi
 	install -m 644 go.mod $(SHARE)/go.mod
 	install -m 644 go.sum $(SHARE)/go.sum
 	if [ -f .dockerignore ]; then install -m 644 .dockerignore $(SHARE)/.dockerignore; fi
