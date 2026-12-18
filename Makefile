@@ -1,4 +1,4 @@
-.PHONY: build build-piso deps share-copy gw-run smoke isolation install install-share install-share-worker install-worker setup-install uninstall windows
+.PHONY: build build-piso deps share-copy gw-run smoke isolation harden install install-share install-share-worker install-worker setup-install uninstall windows
 
 BIN ?= bin
 # Default matches /usr/local/bin on PATH. Use PREFIX=$$HOME/.local to avoid sudo,
@@ -69,8 +69,10 @@ install: install-share
 share-copy: build-piso
 	install -d $(PREFIX)/bin $(SHARE)
 	install -m 755 $(BIN)/piso $(PREFIX)/bin/piso
-	rm -rf $(SHARE)/compose $(SHARE)/worker $(SHARE)/gateway $(SHARE)/internal $(SHARE)/cmd $(SHARE)/third_party
+	rm -rf $(SHARE)/compose $(SHARE)/worker $(SHARE)/gateway $(SHARE)/internal $(SHARE)/cmd $(SHARE)/third_party $(SHARE)/scripts
 	cp -R compose worker gateway internal cmd $(SHARE)/
+	install -d $(SHARE)/scripts
+	install -m 755 scripts/harden-host.sh $(SHARE)/scripts/harden-host.sh
 	install -m 644 go.mod $(SHARE)/go.mod
 	install -m 644 go.sum $(SHARE)/go.sum
 	if [ -f .dockerignore ]; then install -m 644 .dockerignore $(SHARE)/.dockerignore; fi
@@ -130,6 +132,15 @@ smoke:
 # Docker-level: worker noproxy must fail; proxy + gateway egress must work.
 isolation:
 	./scripts/isolation.sh
+
+# Harden a piso host (coordinator, gateway, or worker). Runs as root: key-only
+# SSH, a role-shaped ufw policy, unattended upgrades. ROLE defaults to auto
+# (Docker container detection); ADMIN_IPS is required.
+#   sudo make harden ROLE=coordinator ADMIN_IPS=10.0.0.5
+harden:
+	@test -n "$(ADMIN_IPS)" || { echo "set ADMIN_IPS, for example: make harden ADMIN_IPS=10.0.0.5" >&2; exit 2; }
+	ROLE="$(ROLE)" ADMIN_IPS="$(ADMIN_IPS)" ALLOW_USERS="$(ALLOW_USERS)" WG_IF="$(WG_IF)" \
+		./scripts/harden-host.sh
 
 clean:
 	rm -rf $(BIN) .piso
