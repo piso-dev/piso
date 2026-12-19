@@ -3909,8 +3909,8 @@
       function badge(text, tone = "") {
         return `<span class="status ${esc(tone)}">${esc(text)}</span>`;
       }
-      function button(text, action, id = "", cls = "", label = "", gated = false) {
-        return `<button type="button" class="${esc((cls + (gated ? " is-gated" : "")).trim())}" data-action="${esc(action)}" data-id="${esc(id)}"${label ? ` aria-label="${esc(label)}" title="${esc(label)}"` : ""}${gated ? " disabled" : ""}>${esc(text)}</button>`;
+      function button(text, action, id = "", cls = "", label = "", gated = false, key = "") {
+        return `<button type="button" class="${esc((cls + (gated ? " is-gated" : "")).trim())}" data-action="${esc(action)}" data-id="${esc(id)}"${key ? ` data-key="${esc(key)}"` : ""}${label ? ` aria-label="${esc(label)}" title="${esc(label)}"` : ""}${gated ? " disabled" : ""}>${esc(text)}</button>`;
       }
       function facts(entries) {
         return `<dl class="facts">${entries
@@ -4265,9 +4265,11 @@
         const shownFailures = [...failures].filter(
           ([key]) => !(coordinatorKeys.has(key) && gate.known && !gate.ready),
         );
-        $("#errors").innerHTML = shownFailures.length
-          ? `<div class="notice error"><p>Some data could not be refreshed. Previously loaded records may be out of date.</p><details><summary>Connection details</summary>${shownFailures.map(([k, v]) => `<p>${esc(k)}: ${esc(v)}</p>`).join("")}</details><div class="actions">${button("Retry", "retry")}</div></div>`
-          : "";
+        // Patched, not reassigned: a poll that finds the same failures must
+        // not collapse the expanded connection details or drop Retry focus.
+        patchInto($("#errors"), shownFailures.length
+          ? `<div class="notice error"><p>Some data could not be refreshed. Previously loaded records may be out of date.</p><details data-key="errors"><summary>Connection details</summary>${shownFailures.map(([k, v]) => `<p>${esc(k)}: ${esc(v)}</p>`).join("")}</details><div class="actions">${button("Retry", "retry")}</div></div>`
+          : "");
       }
       // pageActions is a function because renderGlobal redraws it: the page
       // header is drawn before the first Technocore snapshot arrives, so a
@@ -4394,6 +4396,28 @@
       function replaceContent(html) {
         const box = $("#content");
         if (!box) return;
+        // The window and board positions are saved and restored around the
+        // patch for structural changes a patch cannot represent, like loading
+        // or view switches.
+        const scroll = window.scrollY;
+        const board = box.querySelector(".board");
+        const boardLeft = board ? board.scrollLeft : 0;
+        patchInto(box, html);
+        // Restore unconditionally, focus or not: this is the same page, so the
+        // reader's place in it is not the browser's to decide. Focus is put back
+        // with preventScroll above, and this line is the last word on scroll.
+        window.scrollTo({ top: scroll });
+        if (board && boardLeft) {
+          const next = box.querySelector(".board");
+          if (next) next.scrollLeft = boardLeft;
+        }
+      }
+      // Patch a rendered HTML string into an existing box in place. Keyed
+      // elements (data-key) are matched by key and reused, so their native
+      // scroll, selection, focus and expanded state survive a background
+      // refresh. Unkeyed elements are matched by position.
+      function patchInto(box, html) {
+        if (!box) return;
         const open = new Set(
           [...box.querySelectorAll('details[open][data-key]')].map(
             (d) => d.dataset.key,
@@ -4403,14 +4427,6 @@
           ? document.activeElement
           : null;
         const focusKey = focused?.closest("[data-key]")?.dataset.key;
-        // A poll no longer rebuilds this subtree from scratch: keyed elements
-        // (host/file boxes, board, cards) are patched in place, so their native
-        // scroll, selection and focus survive background refreshes. The window
-        // and board positions are still saved and restored for structural
-        // changes a patch cannot represent, like loading or view switches.
-        const scroll = window.scrollY;
-        const board = box.querySelector(".board");
-        const boardLeft = board ? board.scrollLeft : 0;
         const template = document.createElement("template");
         template.innerHTML = html;
         const key = (node) => (node.nodeType === 1 ? node.getAttribute("data-key") : null);
@@ -4452,19 +4468,17 @@
           }
         }
         patchChildren(box, template.content);
+        // A keyed block that changed position is moved, not rebuilt. Moving the
+        // node that holds the caret blurs it, so put focus back on the element
+        // itself when it survived. A removed element is left alone; the details
+        // fallback below covers a rebuilt summary.
+        if (focused && focused.isConnected && document.activeElement !== focused)
+          focused.focus({ preventScroll: true });
         box.querySelectorAll("details[data-key]").forEach((d) => {
           if (open.has(d.dataset.key) && !d.open) d.open = true;
           if (focusKey === d.dataset.key && !focused?.isConnected)
             d.querySelector("summary")?.focus({ preventScroll: true });
         });
-        // Restore unconditionally, focus or not: this is the same page, so the
-        // reader's place in it is not the browser's to decide. Focus is put back
-        // with preventScroll above, and this line is the last word on scroll.
-        window.scrollTo({ top: scroll });
-        if (board && boardLeft) {
-          const next = box.querySelector(".board");
-          if (next) next.scrollLeft = boardLeft;
-        }
       }
       function count(n, label = "records") {
         if ($("#resultCount")) $("#resultCount").textContent = n + " " + label;
@@ -5060,7 +5074,10 @@
         const inputs = new Map((s.inputs || []).map((inp) => [inp.name, inp]));
         const rows = Object.entries(target).map(([k, v]) => planTargetRow(s.id, k, v, refs, inputs, inlineInputs, readOnly)).join("");
         if (!rows) return "";
-        return `<div class="plan-kv-list">${rows}</div>`;
+        // Keyed, so the whole target survives a poll. Its rows are keyed too;
+        // without this, a change to a sibling block (a reason line) would
+        // rebuild the target and drop any inline input value with it.
+        return `<div class="plan-kv-list" data-key="target">${rows}</div>`;
       }
       // The values a step produces, so a reader can connect a later step's
       // $step: chip to the step that made the value. Declared outputs come
@@ -5091,7 +5108,7 @@
           const title = o.description ? ` title="${esc(o.description)}"` : "";
           return `<span class="plan-output"${title}>${esc(o.name)}${o.secret ? ` <span class="plan-output-secret">secret</span>` : ""}</span>`;
         }).join("");
-        return `<div class="plan-outputs"><span class="plan-outputs-label">Outputs</span><div class="plan-output-list">${items}</div></div>`;
+        return `<div class="plan-outputs" data-key="outputs"><span class="plan-outputs-label">Outputs</span><div class="plan-output-list">${items}</div></div>`;
       }
       function planToggle(key) {
         if (!key) return;
@@ -5111,10 +5128,14 @@
       }
       function planInputControl(stepId, inp) {
         const key = stepId + "." + inp.name;
+        // Key each field by its step and name, so a poll that adds or drops a
+        // sibling block patches it in place instead of recreating it. A typed
+        // value and the caret survive the 10-second refresh.
+        const fieldKey = `input-${esc(stepId)}-${esc(inp.name)}`;
         if (inp.kind === "option")
-          return `<label class="plan-opt"><input type="checkbox" data-plan-opt="${esc(key)}" data-plan-required="${inp.required ? 1 : 0}"> ${esc(inp.label || inp.name)}</label>`;
+          return `<label class="plan-opt" data-key="${fieldKey}"><input type="checkbox" data-plan-opt="${esc(key)}" data-plan-required="${inp.required ? 1 : 0}"> ${esc(inp.label || inp.name)}</label>`;
         const type = inp.kind === "secret" ? "password" : "text";
-        return `<label class="plan-field"><span>${esc(inp.label || inp.name)}${inp.required ? " *" : ""}</span><input type="${type}" data-plan-val="${esc(key)}" data-plan-name="${esc(inp.name)}" data-plan-required="${inp.required ? 1 : 0}" autocomplete="off" placeholder="${inp.required ? "required" : "optional"}">${inp.help ? `<small>${esc(inp.help)}</small>` : ""}</label>`;
+        return `<label class="plan-field" data-key="${fieldKey}"><span>${esc(inp.label || inp.name)}${inp.required ? " *" : ""}</span><input type="${type}" data-plan-val="${esc(key)}" data-plan-name="${esc(inp.name)}" data-plan-required="${inp.required ? 1 : 0}" autocomplete="off" placeholder="${inp.required ? "required" : "optional"}">${inp.help ? `<small>${esc(inp.help)}</small>` : ""}</label>`;
       }
       // The server refuses Run all until every required input and option is
       // supplied. The page mirrors that gate so the button is disabled and the
@@ -5204,12 +5225,15 @@
           const inlineInputs = new Set();
           const target = planStepTargetMarkup(s, refs, inlineInputs, readOnly);
           const inputs = readOnly ? "" : (s.inputs || []).filter(inp => !inlineInputs.has(inp.name)).map(inp => planInputControl(s.id, inp)).join("");
-          const result = s.result ? `<p class="card-note">Result: <code>${esc(typeof s.result === "string" ? s.result : JSON.stringify(s.result))}</code></p>` : "";
-          const run = s.canRun ? button(s.state === "failed" ? "Retry" : "Run", "plan-run-step", s.id, "primary") : "";
-          return `<div class="plan-step" data-step="${esc(s.id)}">
-            <div class="plan-step-head"${busy ? ' aria-busy="true"' : ""}><span class="plan-step-no">${i + 1}</span><span class="plan-step-name"><code>${esc(s.provider)}/${esc(s.action)}</code>${s.title ? ` · ${esc(s.title)}` : ""}</span>${busy ? '<span class="plan-spinner" aria-hidden="true"></span>' : ""}${badge(busy && s.state !== "running" ? "Starting" : planStepLabel(s), planStepTone(s.state))}</div>
-            ${s.reason ? `<p class="card-note">${esc(s.reason)}</p>` : ""}
-            ${s.error ? `<p class="notice error plan-error" role="alert" data-copy><span class="plan-error-text" data-copy-source>${esc(s.error)}</span>${copyButton("Copy error")}</p>` : ""}
+          const result = s.result ? `<p class="card-note" data-key="result">Result: <code>${esc(typeof s.result === "string" ? s.result : JSON.stringify(s.result))}</code></p>` : "";
+          const run = s.canRun ? button(s.state === "failed" ? "Retry" : "Run", "plan-run-step", s.id, "primary", "", false, "run") : "";
+          // Every block below the head is keyed. A step gains and loses these
+          // as it runs (a reason clears, a result or error appears), and an
+          // unkeyed patch would match them by position and rebuild the rest.
+          return `<div class="plan-step" data-step="${esc(s.id)}" data-key="step-${esc(s.id)}">
+            <div class="plan-step-head" data-key="head"${busy ? ' aria-busy="true"' : ""}><span class="plan-step-no">${i + 1}</span><span class="plan-step-name"><code>${esc(s.provider)}/${esc(s.action)}</code>${s.title ? ` · ${esc(s.title)}` : ""}</span>${busy ? '<span class="plan-spinner" aria-hidden="true"></span>' : ""}${badge(busy && s.state !== "running" ? "Starting" : planStepLabel(s), planStepTone(s.state))}</div>
+            ${s.reason ? `<p class="card-note" data-key="reason">${esc(s.reason)}</p>` : ""}
+            ${s.error ? `<p class="notice error plan-error" role="alert" data-copy data-key="error"><span class="plan-error-text" data-copy-source>${esc(s.error)}</span>${copyButton("Copy error")}</p>` : ""}
             ${target}
             ${inputs}
             ${result}
@@ -5220,9 +5244,9 @@
         const verbs = [];
         // Run all sits at the top of the page, not only on the first runnable
         // step, so a human does not scroll to start the plan.
-        if (planOpen(r.status) && steps.length) verbs.push(button("Run all", "plan-run-all", r.id, "primary"));
-        if (r.allDone) verbs.push(button("Mark as complete", "plan-complete", r.id, "primary"));
-        if (r.status !== "complete") verbs.push(button("Reject", "plan-reject", r.id));
+        if (planOpen(r.status) && steps.length) verbs.push(button("Run all", "plan-run-all", r.id, "primary", "", false, "run-all"));
+        if (r.allDone) verbs.push(button("Mark as complete", "plan-complete", r.id, "primary", "", false, "complete"));
+        if (r.status !== "complete") verbs.push(button("Reject", "plan-reject", r.id, "", "", false, "reject"));
         return `<article class="task-detail plan-detail" data-key="deployment-plan-${esc(r.id)}" data-type="proposal" data-plan="${esc(r.id)}">
           <header><h2>${esc(planTitle(r))}</h2><div class="detail-tags"><span class="type-chip">deployment plan</span>${badge(planStatusLabels[r.status] || r.status, planTone(r.status))}<span class="card-note">v${esc(String(r.version))}</span></div></header>
           <div class="card-actions">${verbs.join("")}</div>

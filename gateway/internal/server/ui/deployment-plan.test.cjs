@@ -58,18 +58,19 @@ async function harness(t, { plans = [plan], tasks = [], finished = [] } = {}) {
   w.HTMLDialogElement.prototype.close = function () { this.open = false; };
   w.AbortSignal.timeout = () => new w.AbortController().signal;
   w.setInterval = () => 0;
+  w.plans = plans;
   w.fetch = async (path) => {
     let result = [];
     if (path.endsWith('/health')) result = {};
     else if (path.endsWith('/technocore')) result = { status: 'active' };
     else if (path.endsWith('/asks')) result = { asks: [] };
     else if (path.endsWith('/ingress/requests')) result = [];
-    else if (path.endsWith('/plans')) result = plans;
+    else if (path.endsWith('/plans')) result = w.plans;
     else if (path.includes('group=finished')) result = { tasks: finished, nextCursor: null };
     else if (path.includes('group=active')) result = { tasks, nextCursor: null };
     return { ok: true, status: 200, json: async () => result };
   };
-  w.eval(script + "\nwindow.typeTest = { renderContent };");
+  w.eval(script + "\nwindow.typeTest = { renderContent, refresh };");
   await tick();
   await tick();
   return { w, doc: w.document };
@@ -160,6 +161,40 @@ test('an open block survives the poll re-render', async t => {
   h.w.typeTest.renderContent();
   await tick();
   assert.ok(rowByKey(step(), 'Compose file').querySelector('.plan-bar-body'), 'an open block closed on re-render');
+});
+
+test('a poll that clears a step reason keeps the typed value and focus', async t => {
+  const reasonPlan = (blocked) => ({
+    id: 'plan_1', title: 'Reason clears', worker: 'w', slug: 'piso',
+    status: 'submitted', version: blocked ? 1 : 2, allDone: false,
+    steps: [
+      {
+        id: 's1', order: 0, provider: 'coolify', action: 'set_env_many', title: 'Set env',
+        state: 'pending', canRun: !blocked, reason: blocked ? 'waiting for the project' : '',
+        inputs: [{ name: 'POSTGRES_PASSWORD', kind: 'secret', required: true, label: 'Postgres password' }],
+        target: { applications: ['app-1'], envs: [
+          { key: 'POSTGRES_DB', value: 'technocore' },
+          { key: 'POSTGRES_PASSWORD', value: '$input:POSTGRES_PASSWORD' },
+        ] },
+      },
+    ],
+  });
+  const h = await harness(t, { plans: [reasonPlan(true)] });
+  const field = () => h.doc.querySelector('input.plan-inline-input');
+  field().value = 's3cret';
+  field().focus();
+  assert.equal(h.doc.activeElement, field(), 'the field did not take focus');
+
+  // The step becomes runnable, so its reason line disappears and every block
+  // below it shifts up one position. The target and its input must be patched
+  // in place, not rebuilt: a rebuild drops the typed value and the caret.
+  h.w.plans = [reasonPlan(false)];
+  await h.w.typeTest.refresh(['deploymentPlans']);
+  await tick();
+
+  assert.equal(h.doc.querySelector('input.plan-inline-input'), field(), 'the input was rebuilt');
+  assert.equal(field().value, 's3cret', 'the typed value was lost');
+  assert.equal(h.doc.activeElement, field(), 'focus was not restored');
 });
 
 test('an env table inlines its input and a step reference becomes a chip', async t => {
