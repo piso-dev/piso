@@ -112,6 +112,40 @@ func (c *Client) Configure(ctx context.Context, base, redirect string) error {
 		}
 		return errors.New("AI Boost is already registered with a different configuration")
 	}
+	return c.registerLocked(ctx, base, redirect)
+}
+
+// Reconfigure replaces a registration whose callback no longer matches the
+// requested origin (for example, after the dashboard moved from http to
+// https). It registers a new client and drops the old tokens, so the next
+// sign-in uses the current callback; the old grant is not revoked upstream.
+// It reloads the shared connection first so a peer's record is not clobbered
+// blindly, and republishes the fresh record when sharing is active so the new
+// callback propagates instead of being overwritten on the next sync.
+func (c *Client) Reconfigure(ctx context.Context, base, redirect string) error {
+	if err := validateConfig(base, redirect); err != nil {
+		return err
+	}
+	base = strings.TrimRight(base, "/")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.syncShared(); err != nil {
+		return err
+	}
+	if c.rec.ClientID != "" && c.rec.BaseURL == base && c.rec.RedirectURI == redirect {
+		return nil
+	}
+	if err := c.registerLocked(ctx, base, redirect); err != nil {
+		return err
+	}
+	if c.sharing != nil {
+		return c.publishShared(false, 0)
+	}
+	return nil
+}
+
+// registerLocked registers a client and commits it. The caller holds c.mu.
+func (c *Client) registerLocked(ctx context.Context, base, redirect string) error {
 	body, _ := json.Marshal(map[string]any{"client_name": "Piso", "redirect_uris": []string{redirect}})
 	req, _ := http.NewRequestWithContext(ctx, "POST", base+"/oauth/register/", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -131,6 +165,7 @@ func (c *Client) Configure(ctx context.Context, base, redirect string) error {
 	if len(out.RedirectURIs) != 1 || out.RedirectURIs[0] != redirect {
 		return errors.New("AI Boost registered a different callback")
 	}
+	c.attempts = map[string]attempt{}
 	return c.commit(record{BaseURL: base, RedirectURI: redirect, ClientID: out.ClientID, ClientSecret: out.ClientSecret, Status: "none"})
 }
 func randomToken() (string, error) {
