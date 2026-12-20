@@ -331,11 +331,13 @@ test('a succeeded step input does not gate the remaining run', async t => {
   assert.doesNotMatch(note.textContent, /OLD_SECRET/, 'the finished step input was named as missing');
 });
 
-test('Run all sits at the top and both Run and Reject confirm first', async t => {
+test('the plan Run sits at the top with a play icon and both Run and Reject confirm first', async t => {
   const h = await harness(t);
   const actions = h.doc.querySelector('#content .card-actions');
   const runAll = actions.querySelector('button[data-action="plan-run-all"]');
-  assert.ok(runAll, 'Run all is not at the top of the page');
+  assert.ok(runAll, 'the plan Run is not at the top of the page');
+  assert.equal(runAll.textContent.trim(), '▶Run');
+  assert.ok(runAll.querySelector('.plan-run-icon'), 'the play icon is missing');
 
   runAll.click();
   await tick();
@@ -441,4 +443,182 @@ test('the run confirm closes at once and the step shows a low-key indicator', as
   assert.equal(h.doc.querySelector('#dialog').open, false, 'the run confirm must close as soon as it is confirmed');
   assert.ok(step().querySelector('.plan-spinner'), 'the step must show an indicator while it starts');
   assert.match(step().textContent, /Starting/);
+});
+
+test('Mark as complete returns to the task board', async t => {
+  const plan = {
+    id: 'plan_1', title: 'Done plan', worker: 'w', slug: 'piso',
+    status: 'running', version: 4, allDone: true,
+    steps: [
+      { id: 's1', order: 0, provider: 'coolify', action: 'deploy', title: 'Deploy', state: 'done', canRun: false, target: {} },
+    ],
+  };
+  const h = await harness(t, { plans: [plan] });
+  const complete = h.doc.querySelector('button[data-action="plan-complete"]');
+  assert.ok(complete, 'Mark as complete is missing');
+  complete.click();
+  await tick();
+  await tick();
+  assert.equal(h.w.location.hash, '#/tasks', 'Mark as complete did not return to the board');
+});
+
+test('a step collapses to its head and collapse all toggles every step', async t => {
+  const plan = {
+    id: 'plan_1', title: 'Two steps', worker: 'w', slug: 'piso',
+    status: 'draft', version: 1, allDone: false,
+    steps: [
+      { id: 's1', order: 0, provider: 'coolify', action: 'deploy', title: 'One', state: 'pending', canRun: true, target: { name: 'a' } },
+      { id: 's2', order: 1, provider: 'coolify', action: 'deploy', title: 'Two', state: 'pending', canRun: false, reason: 'waiting', target: { name: 'b' } },
+    ],
+  };
+  const h = await harness(t, { plans: [plan] });
+  const step = (id) => h.doc.querySelector(`.plan-step[data-step="${id}"]`);
+  const toggle = (id) => step(id).querySelector(`button[data-action="plan-step-toggle"][data-id="${id}"]`);
+  assert.equal(toggle('s1').getAttribute('aria-expanded'), 'true');
+  assert.equal(step('s1').querySelector('.plan-step-body').hasAttribute('hidden'), false);
+
+  toggle('s1').click();
+  await tick();
+  assert.ok(step('s1').classList.contains('is-collapsed'), 'the step did not collapse');
+  assert.equal(toggle('s1').getAttribute('aria-expanded'), 'false');
+  assert.ok(step('s1').querySelector('.plan-step-body').hasAttribute('hidden'), 'the collapsed body is still visible');
+
+  // From a mixed state, Collapse all closes the rest, then Expand all opens
+  // every step again.
+  const all = () => h.doc.querySelector('button[data-action="plan-collapse-all"]');
+  assert.equal(all().textContent, 'Collapse all');
+  all().click();
+  await tick();
+  assert.ok(step('s1').classList.contains('is-collapsed') && step('s2').classList.contains('is-collapsed'), 'Collapse all missed a step');
+  assert.equal(all().textContent, 'Expand all');
+  all().click();
+  await tick();
+  assert.equal(step('s1').classList.contains('is-collapsed'), false);
+  assert.equal(step('s2').classList.contains('is-collapsed'), false);
+});
+
+test('the current step is highlighted and a running step wins', async t => {
+  const plan = (states) => ({
+    id: 'plan_1', title: 'Active', worker: 'w', slug: 'piso',
+    status: 'running', version: 1, allDone: false,
+    steps: states.map((state, i) => ({
+      id: 's' + (i + 1), order: i, provider: 'coolify', action: 'deploy',
+      title: 'Step ' + (i + 1), state, canRun: false, target: {},
+    })),
+  });
+  const h = await harness(t, { plans: [plan(['done', 'pending', 'pending'])] });
+  const active = () => [...h.doc.querySelectorAll('.plan-step-active')].map((n) => n.dataset.step);
+  assert.deepEqual(active(), ['s2'], 'the first unfinished step should be active');
+
+  // A running step wins over the first unfinished one.
+  h.w.plans = [plan(['done', 'pending', 'running'])];
+  await h.w.typeTest.refresh(['deploymentPlans']);
+  await tick();
+  assert.deepEqual(active(), ['s3'], 'the running step should be active');
+});
+
+test('the secret walker steps through secrets and fills the page inputs', async t => {
+  const plan = {
+    id: 'plan_1', title: 'Secrets', worker: 'w', slug: 'piso',
+    status: 'submitted', version: 1, allDone: false,
+    steps: [
+      {
+        id: 's1', order: 0, provider: 'coolify', action: 'set_env_many', title: 'Env one', state: 'pending', canRun: false,
+        inputs: [{ name: 'A_SECRET', kind: 'secret', required: true, label: 'A secret' }],
+        target: { applications: ['app-1'], envs: [{ key: 'A_SECRET', value: '$input:A_SECRET' }] },
+      },
+      {
+        id: 's2', order: 1, provider: 'coolify', action: 'set_env_many', title: 'Env two', state: 'pending', canRun: false,
+        inputs: [{ name: 'B_SECRET', kind: 'secret', required: false, label: 'B secret', help: 'Optional' }],
+        target: { applications: ['app-2'], envs: [{ key: 'B_SECRET', value: '$input:B_SECRET' }] },
+      },
+    ],
+  };
+  const h = await harness(t, { plans: [plan] });
+  const open = h.doc.querySelector('button[data-action="plan-secret-walk"]');
+  assert.ok(open, 'the secret walker button is missing');
+  open.click();
+  await tick();
+
+  const dlg = h.doc.querySelector('#dialog');
+  const walk = () => h.doc.querySelector('[data-secret-walk]');
+  const input = () => walk().querySelector('input[data-secret-walk-input]');
+  assert.equal(dlg.open, true, 'the walker did not open');
+  assert.equal(h.doc.querySelector('#dialogTitle').textContent, 'Enter secrets');
+  assert.match(walk().textContent, /Secret 1 of 2/);
+  assert.equal(walk().querySelector('button[data-action="plan-secret-prev"]').disabled, true, 'Previous should be disabled on the first secret');
+  assert.equal(input().dataset.planVal, 's1.A_SECRET');
+
+  input().value = 'one';
+  input().dispatchEvent(new h.w.Event('input', { bubbles: true }));
+  await tick();
+  assert.equal(h.doc.querySelector('#content input[data-plan-val="s1.A_SECRET"]').value, 'one', 'the page input was not filled');
+
+  // Next moves to the second secret.
+  walk().querySelector('button[data-action="plan-secret-next"]').click();
+  await tick();
+  assert.match(walk().textContent, /Secret 2 of 2/);
+  assert.equal(input().dataset.planVal, 's2.B_SECRET');
+  input().value = 'two';
+  input().dispatchEvent(new h.w.Event('input', { bubbles: true }));
+  await tick();
+
+  // Done closes the walker; both values stay on the page.
+  walk().querySelector('button[data-action="plan-secret-next"]').click();
+  await tick();
+  assert.equal(dlg.open, false, 'Done did not close the walker');
+  assert.equal(h.doc.querySelector('#content input[data-plan-val="s1.A_SECRET"]').value, 'one');
+  assert.equal(h.doc.querySelector('#content input[data-plan-val="s2.B_SECRET"]').value, 'two');
+});
+
+test('the step badge and the Run button state the step', async t => {
+  const plan = {
+    id: 'plan_1', title: 'States', worker: 'w', slug: 'piso',
+    status: 'running', version: 1, allDone: false,
+    steps: [
+      { id: 'd1', order: 0, provider: 'coolify', action: 'deploy', title: 'Done', state: 'done', canRun: false, target: {} },
+      { id: 'r1', order: 1, provider: 'coolify', action: 'deploy', title: 'Rejected', state: 'rejected', canRun: false, target: {} },
+      { id: 'f1', order: 2, provider: 'coolify', action: 'deploy', title: 'Failed', state: 'failed', canRun: true, target: {} },
+      { id: 'u1', order: 3, provider: 'coolify', action: 'deploy', title: 'Unknown', state: 'unknown', canRun: true, target: {} },
+      { id: 'p1', order: 4, provider: 'coolify', action: 'deploy', title: 'Pending', state: 'pending', canRun: false, reason: 'waiting for Failed', target: {} },
+      { id: 'n1', order: 5, provider: 'coolify', action: 'deploy', title: 'Running', state: 'running', phase: 'deploying', canRun: false, target: {} },
+    ],
+  };
+  const h = await harness(t, { plans: [plan] });
+  const step = (id) => h.doc.querySelector(`.plan-step[data-step="${id}"]`);
+  const state = (id) => step(id).querySelector('.plan-state');
+  const button = (id) => step(id).querySelector('button[data-action="plan-run-step"]');
+
+  // done: green badge, disabled outline Done.
+  assert.equal(state('d1').textContent, 'Done');
+  assert.ok(state('d1').classList.contains('good'), 'done badge is not good');
+  assert.ok(button('d1').disabled && button('d1').classList.contains('plan-run'), 'done button should be a disabled outline');
+  assert.match(button('d1').textContent, /Done/);
+
+  // rejected: neutral badge, disabled outline.
+  assert.equal(state('r1').className, 'plan-state');
+  assert.ok(button('r1').disabled && button('r1').classList.contains('plan-run'), 'rejected button should be a disabled outline');
+  assert.match(button('r1').textContent, /Rejected/);
+
+  // failed: red badge, enabled primary Retry.
+  assert.equal(state('f1').textContent, 'Failed');
+  assert.ok(state('f1').classList.contains('bad'), 'failed badge is not bad');
+  assert.ok(!button('f1').disabled && button('f1').classList.contains('primary'), 'failed button should be an enabled Retry');
+  assert.match(button('f1').textContent, /Retry/);
+
+  // unknown: amber badge, enabled warn Retry.
+  assert.equal(state('u1').textContent, 'Unknown');
+  assert.ok(state('u1').classList.contains('warn'), 'unknown badge is not warn');
+  assert.ok(!button('u1').disabled && button('u1').classList.contains('warn'), 'unknown button should be an enabled warn Retry');
+
+  // pending that cannot run: neutral badge, disabled outline with the reason.
+  assert.equal(state('p1').textContent, 'Pending');
+  assert.equal(state('p1').className, 'plan-state');
+  assert.ok(button('p1').disabled && button('p1').classList.contains('plan-run'), 'a blocked step button should be a disabled outline');
+  assert.equal(button('p1').title, 'waiting for Failed');
+
+  // running: blue badge with a spinner, and a disabled Running button.
+  assert.equal(state('n1').textContent, 'Deploying');
+  assert.ok(state('n1').classList.contains('info') && state('n1').querySelector('.plan-spinner'), 'a running badge should be info with a spinner');
+  assert.ok(button('n1').disabled && button('n1').querySelector('.plan-spinner'), 'a running button should show a spinner');
 });

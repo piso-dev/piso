@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content" />
     <meta name="color-scheme" content="dark" />
     <title>piso gateway / dispatch</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
@@ -1912,14 +1912,27 @@
       .plan-step {
         display: grid;
         gap: 8px;
-        padding: 14px 0;
-        border-bottom: 1px solid var(--line);
+        padding: 14px 12px;
+        border: 1px solid transparent;
+        border-bottom-color: var(--line);
+        border-radius: 8px;
       }
+      /* The whole header is the collapse control. A button keeps it focusable
+         and keyboard-activatable, and the reset removes the button chrome. */
       .plan-step-head {
         display: flex;
         flex-wrap: wrap;
-        align-items: center;
+        align-items: flex-start;
         gap: 10px;
+        width: 100%;
+        padding: 0 0 0 10px;
+        background: none;
+        border: 0;
+        border-radius: 0;
+        color: inherit;
+        font: inherit;
+        text-align: left;
+        cursor: pointer;
       }
       .plan-step-no {
         display: inline-flex;
@@ -1934,6 +1947,8 @@
         font-size: 12px;
       }
       .plan-step-name {
+        flex: 1;
+        min-width: 0;
         overflow-wrap: anywhere;
       }
       /* A step that is running shows a spinner beside its badge, so progress is
@@ -2227,6 +2242,205 @@
       }
       .plan-step-flash {
         animation: plan-flash 1.4s ease;
+      }
+      /* The step the plan is on now: the running step, or the first one that
+         has not finished. A low-key green edge and wash find it without the
+         page turning into a traffic light. */
+      .plan-step.plan-step-active {
+        border-color: var(--green);
+        background: color-mix(in srgb, var(--green) 7%, transparent);
+      }
+      .plan-step-head:hover:not(:disabled) {
+        background: none;
+      }
+      .plan-step-head:hover .plan-step-name,
+      .plan-step-head:focus-visible .plan-step-name {
+        color: var(--text);
+      }
+      .plan-step-chevron {
+        flex: none;
+        color: var(--muted);
+        font-size: 11px;
+        transition: transform .12s ease;
+      }
+      .plan-step.is-collapsed .plan-step-chevron {
+        transform: rotate(-90deg);
+      }
+      .plan-step-body {
+        display: grid;
+        gap: 8px;
+      }
+      .plan-step-body[hidden] {
+        display: none;
+      }
+      /* The plan-level run control: a play glyph beside the word, so the one
+         button that starts every step reads as a start action. */
+      .plan-run-icon {
+        display: inline-block;
+        margin-right: 7px;
+        font-size: 11px;
+        line-height: 1;
+        vertical-align: 1px;
+      }
+      /* The plan state badge: a tinted chip with a bright 1px border and only a
+         little rounding, so it reads as a square label rather than a pill. A
+         loading state carries a spinner as its end icon. */
+      .plan-state {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 2px 8px;
+        border: 1px solid var(--muted);
+        border-radius: 4px;
+        background: color-mix(in srgb, var(--muted) 12%, transparent);
+        color: var(--muted);
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: .04em;
+        white-space: nowrap;
+      }
+      .plan-state.info {
+        border-color: var(--blue);
+        background: color-mix(in srgb, var(--blue) 14%, transparent);
+        color: var(--blue);
+      }
+      .plan-state.good {
+        border-color: var(--green);
+        background: color-mix(in srgb, var(--green) 14%, transparent);
+        color: var(--green);
+      }
+      .plan-state.warn {
+        border-color: var(--amber);
+        background: color-mix(in srgb, var(--amber) 14%, transparent);
+        color: var(--amber);
+      }
+      .plan-state.bad {
+        border-color: var(--red);
+        background: color-mix(in srgb, var(--red) 14%, transparent);
+        color: var(--red);
+      }
+      .plan-state .plan-spinner {
+        width: 10px;
+        height: 10px;
+        margin: 0;
+        border-color: color-mix(in srgb, currentColor 30%, transparent);
+        border-top-color: currentColor;
+      }
+      /* The step action control states the step: a solid Run or Retry when it
+         can act, an outline when it cannot. */
+      .plan-run {
+        background: transparent;
+        border: 1px solid var(--line);
+        color: var(--muted);
+      }
+      .plan-run:hover:not(:disabled) {
+        background: transparent;
+        border-color: var(--muted);
+        color: var(--text);
+      }
+      button.warn {
+        background: var(--amber);
+        border-color: var(--amber);
+        color: #2a1f0c;
+        font-weight: 650;
+      }
+      /* The secret walker: one field at a time in a stable card, so a phone
+         keyboard never has to chase a field down a long page. */
+      .secret-walk {
+        display: grid;
+        gap: 16px;
+      }
+      .secret-walk-progress {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+        color: var(--muted);
+        font-size: 12px;
+        text-transform: uppercase;
+        letter-spacing: .04em;
+      }
+      .secret-walk-field {
+        display: grid;
+        gap: 8px;
+      }
+      .secret-walk-label {
+        color: var(--text);
+        font-size: 15px;
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      .secret-walk-field input {
+        width: 100%;
+        min-width: 0;
+        /* 16px stops iOS Safari from zooming the page when the field focuses. */
+        font-size: 16px;
+        padding: 12px 14px;
+      }
+      .secret-walk-help {
+        margin: 0;
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .secret-walk-nav {
+        display: flex;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .secret-walk-nav button {
+        min-height: 44px;
+      }
+      @media (max-width: 720px) {
+        /* A phone reads a plan row as a heading above its value, not as two
+           squeezed columns. */
+        .plan-kv-row {
+          grid-template-columns: 1fr;
+          gap: 2px;
+        }
+        .plan-kv-key {
+          font-size: 11px;
+          text-transform: uppercase;
+          letter-spacing: .04em;
+        }
+        /* Full screen so the field stays in view while the keyboard is up. The
+           layout is a centred column with the footer pinned, and dvh tracks the
+           visible height instead of the browser chrome. */
+        dialog.secret-walk-dialog {
+          width: 100%;
+          max-width: none;
+          height: 100dvh;
+          max-height: 100dvh;
+          margin: 0;
+          border: 0;
+          border-radius: 0;
+        }
+        dialog.secret-walk-dialog[open] {
+          display: flex;
+          flex-direction: column;
+        }
+        .secret-walk-dialog .dialog-head {
+          flex: 0 0 auto;
+        }
+        .secret-walk-dialog .dialog-content {
+          display: flex;
+          flex: 1;
+          flex-direction: column;
+          min-height: 0;
+          overflow-y: auto;
+          padding-bottom: max(24px, env(safe-area-inset-bottom));
+        }
+        /* Centre the card when there is room, but let it scroll when the
+           keyboard shrinks the viewport instead of clipping its top. */
+        .secret-walk-dialog .secret-walk {
+          margin: auto 0;
+        }
+        .secret-walk-nav {
+          position: sticky;
+          bottom: 0;
+          padding-top: 12px;
+          background: var(--panel);
+        }
       }
       .card-actions {
         display: flex;
@@ -4887,17 +5101,25 @@
           ${r.deploymentUuid && r.action !== "cancel" ? `<p class="card-note">Deployment <code>${esc(r.deploymentUuid)}</code></p>` : ""}
           <div class="card-actions">${verbs}</div></article>`;
       }
-      const planStatusLabels = { draft: "Draft", submitted: "Submitted", running: "Running", blocked: "Waiting", failed: "Failed", complete: "Complete", rejected: "Rejected" };
+      // Shared by the plan status and the step state. A step uses pending, ready,
+      // done and unknown; a plan uses draft, submitted, blocked and complete.
+      const planStatusLabels = { draft: "Draft", submitted: "Submitted", running: "Running", blocked: "Waiting", failed: "Failed", complete: "Complete", rejected: "Rejected", pending: "Pending", ready: "Ready", done: "Done", unknown: "Unknown" };
       // The provider's own phase, so a running step says what it is doing.
       const planPhaseLabels = { creating_project: "Creating project", project_created: "Project created", creating_compose: "Creating compose", compose_created: "Compose created", reading: "Reading app", read: "App read", setting: "Setting", set: "Set", deploying: "Deploying", deployed: "Deployed", restarting: "Restarting", restarted: "Restarted", deleting: "Deleting", cancelled: "Cancelled" };
       const planStepLabel = (s) => (s.state === "running" && s.phase && planPhaseLabels[s.phase]) ? planPhaseLabels[s.phase] : (planStatusLabels[s.state] || s.state);
       const planOpen = (s) => s === "draft" || s === "submitted" || s === "blocked";
       const planRunning = (s) => s === "running";
       const planDone = (s) => s === "complete" || s === "failed";
-      const planTone = (s) => s === "failed" ? "bad" : s === "complete" ? "ok" : "info";
+      const planTone = (s) => s === "failed" ? "bad" : s === "complete" ? "good" : s === "rejected" ? "" : "info";
       // The plan title names the whole plan. It is the worker's label, not the
       // first step's, so a plan is never titled after one step of many.
       const planTitle = (r) => (r.title || "").trim() || "Untitled plan";
+      // A plan state badge: a tinted pill with a bright 1px border. A loading
+      // state carries a spinner as its end icon, so a running step and a
+      // running plan read the same way.
+      function planBadge(text, tone = "", loading = false) {
+        return `<span class="plan-state${tone ? " " + esc(tone) : ""}${loading ? " is-loading" : ""}">${esc(text)}${loading ? '<span class="plan-spinner" aria-hidden="true"></span>' : ""}</span>`;
+      }
       // The board card is a summary. It links to the plan page, where every
       // input and action lives. No inputs and no buttons on the card itself.
       function deploymentPlanCard(r) {
@@ -4910,13 +5132,13 @@
           : "Open for the result.";
         return `<a class="card inbox" data-type="proposal" data-key="plan-${esc(r.id)}" href="#/deployments/${enc(r.id)}">
           <div class="card-top"><span class="card-title">${esc(planTitle(r))}</span><span class="card-note">v${esc(String(r.version))}</span></div>
-          <div class="card-kicker"><span class="type-chip">deployment plan</span>${badge(planStatusLabels[r.status] || r.status, planTone(r.status))}<span>${esc(r.slug || "")}</span></div>
+          <div class="card-kicker"><span class="type-chip">deployment plan</span>${planBadge(planStatusLabels[r.status] || r.status, planTone(r.status), r.status === "running")}<span>${esc(r.slug || "")}</span></div>
           <p class="card-note">${steps.length} step${steps.length === 1 ? "" : "s"} · ${done} done${failed ? ` · ${failed} failed` : ""}</p>
           ${failed ? `<p class="notice error" role="alert">${failed} step${failed === 1 ? "" : "s"} did not finish.</p>` : ""}
           <p class="card-note">${esc(hint)}</p>
         </a>`;
       }
-      const planStepTone = (s) => (s === "failed" || s === "unknown") ? "bad" : s === "done" ? "ok" : s === "blocked" ? "warn" : "info";
+      const planStepTone = (s) => s === "failed" ? "bad" : s === "unknown" ? "warn" : s === "done" ? "good" : (s === "pending" || s === "rejected") ? "" : "info";
       // The target is the exact payload the gateway sends for a step. Short
       // fields are shown inline so the reader sees what will happen without a
       // click. A long document is collapsed, and carries a stable data-key so
@@ -4926,7 +5148,7 @@
       // Which collapsible rows the reader opened. It is module state, not DOM
       // state, so the 10-second poll does not close them. `seen` records a row
       // that started open because it carries an input, so a later close sticks.
-      const planUI = { open: new Set(), seen: new Set() };
+      const planUI = { open: new Set(), seen: new Set(), collapsed: new Set(), secret: { planId: "", index: 0 } };
       const planKeyAcronyms = { id: "ID", uuid: "UUID", url: "URL", uri: "URI", ttl: "TTL", dns: "DNS", mx: "MX", api: "API", ip: "IP", fqdn: "FQDN" };
       // baseRevision -> "Base revision", applicationUuid -> "Application UUID".
       function humanizeKey(key) {
@@ -5116,6 +5338,98 @@
         else planUI.open.add(key);
         renderContent();
       }
+      // The step the plan is on: a running step wins; otherwise the first step
+      // that has not finished. A failed step is still the one to retry, so it
+      // counts as current.
+      function planActiveStepId(steps) {
+        const running = (steps || []).find((s) => s.state === "running" || planStarting.has(s.id));
+        if (running) return running.id;
+        const next = (steps || []).find((s) => s.state !== "done" && s.state !== "rejected");
+        return next ? next.id : "";
+      }
+      function planStepToggle(stepId) {
+        if (!stepId) return;
+        if (planUI.collapsed.has(stepId)) planUI.collapsed.delete(stepId);
+        else planUI.collapsed.add(stepId);
+        renderContent();
+      }
+      // Collapse or expand every step of one plan, whichever leaves the plan
+      // closer to fully collapsed.
+      function planCollapseAll(planId) {
+        const plan = list("deploymentPlans").find((x) => x.id === planId);
+        if (!plan) return;
+        const steps = plan.steps || [];
+        if (!steps.length) return;
+        const collapse = !steps.every((s) => planUI.collapsed.has(s.id));
+        steps.forEach((s) => collapse ? planUI.collapsed.add(s.id) : planUI.collapsed.delete(s.id));
+        renderContent();
+      }
+      // The plan's secret inputs in step order. A finished step will not run
+      // again, so it carries no editable secret.
+      function planSecretFields(plan) {
+        const fields = [];
+        (plan.steps || []).forEach((s, i) => {
+          if (s.state === "done") return;
+          for (const inp of s.inputs || []) {
+            if (inp.kind !== "secret") continue;
+            fields.push({
+              stepId: s.id,
+              stepNo: i + 1,
+              stepTitle: s.title || `${s.provider}/${s.action}`,
+              name: inp.name,
+              label: inp.label || inp.name,
+              required: !!inp.required,
+              help: inp.help || "",
+            });
+          }
+        });
+        return fields;
+      }
+      // Read the live value from the page input, so the walker and the page
+      // never disagree about what was typed. The scope excludes the walker's
+      // own field.
+      function planSecretValue(field) {
+        const scope = $("#content");
+        const el = scope && scope.querySelector(`[data-plan-val="${CSS.escape(field.stepId + "." + field.name)}"]`);
+        return el ? el.value : "";
+      }
+      function planSecretWalkMarkup(fields, index) {
+        const f = fields[index];
+        const last = index === fields.length - 1;
+        return `<div class="secret-walk" data-secret-walk>
+          <div class="secret-walk-progress"><span>Secret ${index + 1} of ${fields.length}</span><span>Step ${f.stepNo} · ${esc(f.stepTitle)}</span></div>
+          <label class="secret-walk-field"><span class="secret-walk-label">${esc(f.label)}${f.required ? " *" : ""}</span><input type="password" data-plan-val="${esc(f.stepId + "." + f.name)}" data-plan-name="${esc(f.name)}" data-secret-walk-input autocomplete="new-password" value="${esc(planSecretValue(f))}" placeholder="${f.required ? "required" : "optional"}"></label>
+          ${f.help ? `<p class="secret-walk-help">${esc(f.help)}</p>` : ""}
+          <div class="secret-walk-nav"><button type="button" data-action="plan-secret-prev"${index === 0 ? " disabled" : ""}>← Previous</button><button type="button" class="${last ? "primary" : ""}" data-action="plan-secret-next">${last ? "Done" : "Next →"}</button></div>
+        </div>`;
+      }
+      function renderPlanSecretWalk() {
+        const plan = list("deploymentPlans").find((x) => x.id === planUI.secret.planId);
+        if (!plan) return closeDialog(true);
+        const fields = planSecretFields(plan);
+        if (!fields.length) return closeDialog(true);
+        if (planUI.secret.index >= fields.length) planUI.secret.index = fields.length - 1;
+        mountDialog("Enter secrets", planSecretWalkMarkup(fields, planUI.secret.index), "secret-walk-dialog");
+        // Focus the field so the keyboard opens on it and never covers the
+        // field the reader is working in.
+        $("#dialogContent [data-secret-walk-input]")?.focus({ preventScroll: true });
+      }
+      function openPlanSecretWalk(planId) {
+        const plan = list("deploymentPlans").find((x) => x.id === planId);
+        if (!plan || !planSecretFields(plan).length) return;
+        planUI.secret = { planId, index: 0 };
+        renderPlanSecretWalk();
+      }
+      function planSecretStep(delta) {
+        const plan = list("deploymentPlans").find((x) => x.id === planUI.secret.planId);
+        if (!plan) return closeDialog(true);
+        const fields = planSecretFields(plan);
+        const next = planUI.secret.index + delta;
+        if (next < 0) return;
+        if (next >= fields.length) return closeDialog();
+        planUI.secret.index = next;
+        renderPlanSecretWalk();
+      }
       // Jump to the step that produces a referenced value, and flash its panel
       // so the eye lands on the right place.
       function planJump(stepId) {
@@ -5168,7 +5482,9 @@
         if (runAll) runAll.disabled = all.length > 0;
         scope.querySelectorAll("[data-step]").forEach(el => {
           const btn = el.querySelector('[data-action="plan-run-step"]');
-          if (btn) btn.disabled = (byStep[el.dataset.step] || []).length > 0;
+          // Only a runnable control is gated by inputs. A Done, Rejected,
+          // Running or blocked button is already disabled on its own.
+          if (btn && btn.dataset.planGated) btn.disabled = (byStep[el.dataset.step] || []).length > 0;
         });
         const note = scope.querySelector("[data-plan-gate-note]");
         if (note) note.textContent = all.length ? ("Supply " + [...new Set(all)].join(", ") + " before running.") : "";
@@ -5206,7 +5522,33 @@
       }
       document.addEventListener("input", planGateChanged);
       document.addEventListener("input", planMirrorInput);
+      // Typing in the secret walker fills the page input through planMirrorInput,
+      // but the walker sits outside the plan scope, so refresh the run gate here.
+      document.addEventListener("input", (e) => {
+        if (!e.target?.closest?.("[data-secret-walk]")) return;
+        const plan = list("deploymentPlans").find((x) => x.id === planUI.secret.planId);
+        if (plan) syncPlanGate(plan, $("#content"));
+      });
       document.addEventListener("change", planGateChanged);
+      // The step's action control states the step. A runnable step gets a solid
+      // Run or Retry; a step that cannot act gets an outline button with the
+      // state in words, so the control and the badge never disagree.
+      function planStepRunButton(s, busy) {
+        const attrs = `data-action="plan-run-step" data-id="${esc(s.id)}" data-key="run"`;
+        if (busy)
+          return `<button type="button" class="plan-run" disabled ${attrs}><span class="plan-spinner" aria-hidden="true"></span>Running</button>`;
+        if (s.state === "done")
+          return `<button type="button" class="plan-run" disabled ${attrs}><span class="plan-run-icon" aria-hidden="true">✓</span>Done</button>`;
+        if (s.state === "rejected")
+          return `<button type="button" class="plan-run" disabled ${attrs}>Rejected</button>`;
+        const retry = s.state === "failed" || s.state === "unknown";
+        const label = retry ? "Retry" : "Run";
+        const icon = retry ? "↻" : "▶";
+        if (!s.canRun)
+          return `<button type="button" class="plan-run" disabled ${attrs}${s.reason ? ` title="${esc(s.reason)}"` : ""}><span class="plan-run-icon" aria-hidden="true">${icon}</span>${label}</button>`;
+        const cls = s.state === "unknown" ? "warn" : "primary";
+        return `<button type="button" class="${cls}" ${attrs} data-plan-gated="1"><span class="plan-run-icon" aria-hidden="true">${icon}</span>${label}</button>`;
+      }
       // The plan page is the only interactive surface: inputs, per-step Run,
       // Run all, Reject, and Complete.
       function deploymentPlanDetailMarkup(r) {
@@ -5214,6 +5556,7 @@
         // A step id resolves to its 1-based number, so a $step: reference can
         // read as "Step 3 | uuid" and link to the panel that produces it.
         const refs = new Map(steps.map((s, i) => [s.id, {n: i + 1}]));
+        const activeStepId = planActiveStepId(steps);
         const stepMarkup = steps.map((s, i) => {
           // An input shown inline in the target is not repeated as a labelled
           // field below it. A finished step is read-only, so it carries no
@@ -5226,29 +5569,39 @@
           const target = planStepTargetMarkup(s, refs, inlineInputs, readOnly);
           const inputs = readOnly ? "" : (s.inputs || []).filter(inp => !inlineInputs.has(inp.name)).map(inp => planInputControl(s.id, inp)).join("");
           const result = s.result ? `<p class="card-note" data-key="result">Result: <code>${esc(typeof s.result === "string" ? s.result : JSON.stringify(s.result))}</code></p>` : "";
-          const run = s.canRun ? button(s.state === "failed" ? "Retry" : "Run", "plan-run-step", s.id, "primary", "", false, "run") : "";
+          const stateLabel = busy && s.state !== "running" ? "Starting" : planStepLabel(s);
+          const stateTone = busy && s.state !== "running" ? "info" : planStepTone(s.state);
+          const run = planStepRunButton(s, busy);
           // Every block below the head is keyed. A step gains and loses these
           // as it runs (a reason clears, a result or error appears), and an
           // unkeyed patch would match them by position and rebuild the rest.
-          return `<div class="plan-step" data-step="${esc(s.id)}" data-key="step-${esc(s.id)}">
-            <div class="plan-step-head" data-key="head"${busy ? ' aria-busy="true"' : ""}><span class="plan-step-no">${i + 1}</span><span class="plan-step-name"><code>${esc(s.provider)}/${esc(s.action)}</code>${s.title ? ` · ${esc(s.title)}` : ""}</span>${busy ? '<span class="plan-spinner" aria-hidden="true"></span>' : ""}${badge(busy && s.state !== "running" ? "Starting" : planStepLabel(s), planStepTone(s.state))}</div>
-            ${s.reason ? `<p class="card-note" data-key="reason">${esc(s.reason)}</p>` : ""}
-            ${s.error ? `<p class="notice error plan-error" role="alert" data-copy data-key="error"><span class="plan-error-text" data-copy-source>${esc(s.error)}</span>${copyButton("Copy error")}</p>` : ""}
-            ${target}
-            ${inputs}
-            ${result}
-            ${run}
-            ${planOutputsMarkup(s)}
+          const collapsed = planUI.collapsed.has(s.id);
+          const active = s.id === activeStepId;
+          return `<div class="plan-step${active ? " plan-step-active" : ""}${collapsed ? " is-collapsed" : ""}" data-step="${esc(s.id)}" data-key="step-${esc(s.id)}">
+            <button type="button" class="plan-step-head" data-key="head" data-action="plan-step-toggle" data-id="${esc(s.id)}" aria-expanded="${!collapsed}"${busy ? ' aria-busy="true"' : ""}><span class="plan-step-chevron" aria-hidden="true">▾</span><span class="plan-step-no">${i + 1}</span><span class="plan-step-name"><code>${esc(s.provider)}/${esc(s.action)}</code>${s.title ? ` · ${esc(s.title)}` : ""}</span>${planBadge(stateLabel, stateTone, busy)}</button>
+            <div class="plan-step-body" data-key="body"${collapsed ? " hidden" : ""}>
+              ${s.reason ? `<p class="card-note" data-key="reason">${esc(s.reason)}</p>` : ""}
+              ${s.error ? `<p class="notice error plan-error" role="alert" data-copy data-key="error"><span class="plan-error-text" data-copy-source>${esc(s.error)}</span>${copyButton("Copy error")}</p>` : ""}
+              ${target}
+              ${inputs}
+              ${result}
+              ${run}
+              ${planOutputsMarkup(s)}
+            </div>
           </div>`;
         }).join("");
         const verbs = [];
         // Run all sits at the top of the page, not only on the first runnable
         // step, so a human does not scroll to start the plan.
-        if (planOpen(r.status) && steps.length) verbs.push(button("Run all", "plan-run-all", r.id, "primary", "", false, "run-all"));
+        if (steps.length && r.status === "running") verbs.push(`<button type="button" class="plan-run" disabled data-key="run-all"><span class="plan-spinner" aria-hidden="true"></span>Running</button>`);
+        else if (planOpen(r.status) && steps.length) verbs.push(`<button type="button" class="primary" data-action="plan-run-all" data-id="${esc(r.id)}" data-key="run-all" aria-label="Run all steps" title="Run all steps"><span class="plan-run-icon" aria-hidden="true">▶</span>Run</button>`);
         if (r.allDone) verbs.push(button("Mark as complete", "plan-complete", r.id, "primary", "", false, "complete"));
+        const secretCount = planSecretFields(r).length;
+        if (secretCount && r.status !== "complete") verbs.push(button(`Enter ${secretCount} secret${secretCount === 1 ? "" : "s"}`, "plan-secret-walk", r.id, "", "", false, "secrets"));
+        if (steps.length) verbs.push(button(steps.every((s) => planUI.collapsed.has(s.id)) ? "Expand all" : "Collapse all", "plan-collapse-all", r.id, "", "", false, "collapse-all"));
         if (r.status !== "complete") verbs.push(button("Reject", "plan-reject", r.id, "", "", false, "reject"));
         return `<article class="task-detail plan-detail" data-key="deployment-plan-${esc(r.id)}" data-type="proposal" data-plan="${esc(r.id)}">
-          <header><h2>${esc(planTitle(r))}</h2><div class="detail-tags"><span class="type-chip">deployment plan</span>${badge(planStatusLabels[r.status] || r.status, planTone(r.status))}<span class="card-note">v${esc(String(r.version))}</span></div></header>
+          <header><h2>${esc(planTitle(r))}</h2><div class="detail-tags"><span class="type-chip">deployment plan</span>${planBadge(planStatusLabels[r.status] || r.status, planTone(r.status), r.status === "running")}<span class="card-note">v${esc(String(r.version))}</span></div></header>
           <div class="card-actions">${verbs.join("")}</div>
           <p class="card-note" data-plan-gate-note></p>
           <section><h2>Steps</h2>${stepMarkup || '<p class="card-note">No steps yet.</p>'}</section>
@@ -5343,6 +5696,10 @@
             return;
           } else if (name === "plan-complete") {
             await api("plans/" + enc(planId) + "/complete", "POST", {}, 35000);
+            notify("Plan marked complete.");
+            await changed(["deploymentPlans", "activities"]);
+            location.hash = "#/tasks";
+            return;
           } else if (name === "plan-reject") {
             await api("plans/" + enc(planId) + "/reject", "POST", {}, 35000);
             notify("Plan rejected.");
@@ -11579,6 +11936,11 @@ function gitBindInputs() {
         if (["deploy-approve", "deploy-reject", "deploy-retry"].includes(name)) return deploymentDecision(name.slice(7), id, source);
         if (name === "plan-toggle") return planToggle(id);
         if (name === "plan-jump") return planJump(id);
+        if (name === "plan-step-toggle") return planStepToggle(id);
+        if (name === "plan-collapse-all") return planCollapseAll(id);
+        if (name === "plan-secret-walk") return openPlanSecretWalk(id);
+        if (name === "plan-secret-prev") return planSecretStep(-1);
+        if (name === "plan-secret-next") return planSecretStep(1);
         if (["plan-run-all", "plan-run-step", "plan-complete", "plan-reject"].includes(name)) return deploymentPlanAction(name, id, source);
         if (["dns-approve", "dns-reject", "dns-retry"].includes(name)) return dnsDecision(name.slice(4), id, source);
         if (name === "git-capabilities") return gitShowCapabilities(id);
