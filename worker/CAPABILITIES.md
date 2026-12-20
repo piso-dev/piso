@@ -70,6 +70,16 @@ targets the assigned shared project; do not nest additional clones there.
   example `./.piso/host-actions/clone.txt`) visible through the shared mount;
   do not use the checkout itself as the result path.
 
+## Compose service names
+
+Name every service in a docker-compose file `<app>-<service>`, for example
+`signaltracker-api`. Coolify derives the container name from the compose
+service name, and Loki labels each log line by the container name. A service
+named only `api` becomes `api-<uuid>-<timestamp>`, which is not selectable;
+the prefixed name puts the application in the label. Select its logs with
+`{container=~"signaltracker-.*"}`. Use a regular expression, because the uuid
+and the deploy timestamp remain in the name.
+
 ## Where to install things (never the repo, never /tmp)
 
 `/workspace` is the host's checkout: a toolchain downloaded there is one more

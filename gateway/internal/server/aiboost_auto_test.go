@@ -1,12 +1,113 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"testing"
 )
+
+func TestBoostAuthorizeReRegistersWhenDashboardCallbackChanges(t *testing.T) {
+	t.Setenv("PISO_INGRESS_PORT", "80")
+	s := testServer(t)
+	s.DataDir = t.TempDir()
+	var redirects []string
+	s.HTTP = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/oauth/register/" || r.Method != "POST" {
+			t.Fatalf("unexpected provider request: %s %s", r.Method, r.URL)
+		}
+		var body struct {
+			RedirectURIs []string `json:"redirect_uris"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		redirects = append(redirects, body.RedirectURIs[0])
+		w.WriteHeader(201)
+		json.NewEncoder(w).Encode(map[string]any{
+			"client_id":     "client-" + strconv.Itoa(len(redirects)),
+			"client_secret": "secret",
+			"redirect_uris": body.RedirectURIs,
+		})
+	})}}
+	// A vault from before the dashboard moved to https.
+	c, err := s.boostClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Configure(context.Background(), boostDefaultBase, "http://piso.local/oauth/ai-boost/callback"); err != nil {
+		t.Fatal(err)
+	}
+	w := doJSON(t, s.WebHandler(), "POST", "/api/v1/ai-boost/authorize", map[string]string{})
+	if w.Code != 200 {
+		t.Fatalf("authorize: %d %s", w.Code, w.Body.String())
+	}
+	var launch struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &launch); err != nil {
+		t.Fatal(err)
+	}
+	start, err := url.Parse(launch.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if start.Scheme != "https" || start.Host != "piso.local" || start.Path != "/oauth/ai-boost/start" {
+		t.Fatalf("launch URL still uses the stale callback: %s", launch.URL)
+	}
+	want := "https://piso.local/oauth/ai-boost/callback"
+	if len(redirects) != 2 || redirects[1] != want {
+		t.Fatalf("expected re-registration with %s, got %v", want, redirects)
+	}
+	if got := c.Summary().RedirectURI; got != want {
+		t.Fatalf("stored callback = %s, want %s", got, want)
+	}
+}
+
+func TestBoostAuthorizeLeavesExplicitRegistrationAlone(t *testing.T) {
+	t.Setenv("PISO_INGRESS_PORT", "80")
+	s := testServer(t)
+	s.DataDir = t.TempDir()
+	registrations := 0
+	s.HTTP = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/oauth/register/" {
+			t.Fatalf("unexpected provider request: %s %s", r.Method, r.URL)
+		}
+		registrations++
+		w.WriteHeader(201)
+		json.NewEncoder(w).Encode(map[string]any{"client_id": "explicit", "client_secret": "secret", "redirect_uris": []string{"https://integration.example/oauth/ai-boost/callback"}})
+	})}}
+	c, err := s.boostClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Configure(context.Background(), boostDefaultBase, "https://integration.example/oauth/ai-boost/callback"); err != nil {
+		t.Fatal(err)
+	}
+	w := doJSON(t, s.WebHandler(), "POST", "/api/v1/ai-boost/authorize", map[string]string{})
+	if w.Code != 200 {
+		t.Fatalf("authorize: %d %s", w.Code, w.Body.String())
+	}
+	var launch struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &launch); err != nil {
+		t.Fatal(err)
+	}
+	start, err := url.Parse(launch.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if start.Host != "integration.example" {
+		t.Fatalf("explicit registration was changed: %s", launch.URL)
+	}
+	if registrations != 1 {
+		t.Fatalf("explicit registration was re-registered: %d", registrations)
+	}
+}
 
 func TestBoostConnectAutomaticallyRegisters(t *testing.T) {
 	for _, port := range []string{"80", "9080"} {

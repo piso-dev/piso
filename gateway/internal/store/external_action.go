@@ -36,6 +36,7 @@ const (
 	ProviderCloudflare = "cloudflare"
 	ProviderBrevo      = "brevo"
 	ProviderZoho       = "zoho"
+	ProviderUmami      = "umami"
 
 	ActionCreateRepo          = "create_repo"
 	ActionSetActionsSecrets   = "set_actions_secrets"
@@ -57,7 +58,6 @@ const (
 	ActionCreateComposeApp    = "create_compose_app"
 	ActionSetEnvMany          = "set_env_many"
 	ActionSetDomains          = "set_domains"
-	ActionSetContainerNaming  = "set_container_naming"
 	ActionCreateDB            = "create_db"
 	ActionDeleteDB            = "delete_db"
 	ActionSetHosts            = "dns_set_hosts"
@@ -80,6 +80,13 @@ const (
 	ActionMXVerify      = "mx_verify"
 	ActionSPFVerify     = "spf_verify"
 	ActionMailboxCreate = "mailbox_create"
+
+	ActionWebsiteEnsure      = "website_ensure"
+	ActionWebsiteUpdate      = "website_update"
+	ActionWebsiteShareCreate = "website_share_create"
+	ActionWebsiteReset       = "website_reset"
+	ActionWebsiteDelete      = "website_delete"
+	ActionWebsiteTransfer    = "website_transfer"
 )
 
 // ExternalActionRec is one durable proposal for a mutation against an

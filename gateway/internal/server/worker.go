@@ -74,6 +74,7 @@ func (s *Server) mcpHandler() *mcp.Handler {
 	h.NamecheapHTTPClient = s.httpClient()
 	h.CloudflareHTTPClient = s.httpClient()
 	h.BrevoHTTPClient = s.httpClient()
+	h.UmamiHTTPClient = s.httpClient()
 	h.ZohoHTTPClient = s.httpClient()
 	h.BoostList = func(ctx context.Context, query, cursor string) (aiboost.Page, error) {
 		client, err := s.boostClient()

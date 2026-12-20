@@ -214,6 +214,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	s.registerObservability(mux)
 	s.registerNamecheap(mux)
 	s.registerBrevo(mux)
+	s.registerUmami(mux)
 	s.registerZoho(mux)
 	s.registerDNSChanges(mux)
 	s.registerDomainRegistrations(mux)

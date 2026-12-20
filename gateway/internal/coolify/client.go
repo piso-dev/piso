@@ -76,30 +76,9 @@ type Application struct {
 	// create reconcile by name within one project instead of duplicating.
 	ProjectUUID string `json:"projectUuid,omitempty"`
 	UpdatedAt   string `json:"updatedAt,omitempty"`
-	// ContainerNaming is present only on the single-application read. The list
-	// endpoint does not load the settings relation, so it is nil there.
-	ContainerNaming *ContainerNaming `json:"containerNaming,omitempty"`
 	// Revision identifies this exact observed state. A deployment proposal
 	// pins it and the executor refuses to run against a different one.
 	Revision string `json:"revision"`
-}
-
-// ContainerNaming is one application's Coolify container-naming settings. A
-// consistent name is stable across deployments; without it Coolify names each
-// container with the application uuid and a deploy timestamp.
-type ContainerNaming struct {
-	Consistent   bool   `json:"consistent"`
-	InternalName string `json:"internalName,omitempty"`
-	Prefix       string `json:"prefix,omitempty"`
-}
-
-// ContainerNamingPatch is a partial container-naming update. A nil field is
-// left unchanged. An internal name sent without a consistent flag turns
-// consistent naming on, matching Coolify's own rule.
-type ContainerNamingPatch struct {
-	Consistent   *bool
-	InternalName *string
-	Prefix       *string
 }
 
 // Project is the whitelisted view of one Coolify project.
@@ -191,13 +170,6 @@ type applicationWire struct {
 	ProjectUUID   string `json:"project_uuid"`
 	UpdatedAt     string `json:"updated_at"`
 	ConfigHash    string `json:"config_hash"`
-	// Settings is present only on the single-application read. The list
-	// endpoint does not load the relation, so it is nil there.
-	Settings *struct {
-		CustomInternalName               string `json:"custom_internal_name"`
-		CustomContainerNamePrefix        string `json:"custom_container_name_prefix"`
-		IsConsistentContainerNameEnabled bool   `json:"is_consistent_container_name_enabled"`
-	} `json:"settings"`
 }
 
 func (w applicationWire) view() Application {
@@ -217,13 +189,6 @@ func (w applicationWire) view() Application {
 		ServerName:    w.ServerName,
 		ProjectUUID:   w.ProjectUUID,
 		UpdatedAt:     w.UpdatedAt,
-	}
-	if w.Settings != nil {
-		a.ContainerNaming = &ContainerNaming{
-			Consistent:   w.Settings.IsConsistentContainerNameEnabled,
-			InternalName: strings.TrimSpace(w.Settings.CustomInternalName),
-			Prefix:       strings.TrimSpace(w.Settings.CustomContainerNamePrefix),
-		}
 	}
 	a.Revision = Revision(a, w.ConfigHash)
 	return a
@@ -1115,47 +1080,6 @@ func SetApplicationPortsExposes(ctx context.Context, client *http.Client, cfg Co
 		return fmt.Errorf("invalid ports request")
 	}
 	_, err = request(ctx, client, cfg, token, http.MethodPatch, "/applications/"+seg, nil, body)
-	return err
-}
-
-// SetApplicationContainerNaming writes container-naming settings on an existing
-// application. Coolify replaces only the fields present in the body, so a nil
-// patch field is left as it is. An internal name sent without a consistent flag
-// turns consistent naming on; a name sent with the flag off is refused here
-// because Coolify rejects it with a 422. A name or prefix already in use is
-// Coolify's own 422, not a piso error.
-func SetApplicationContainerNaming(ctx context.Context, client *http.Client, cfg Config, token, uuid string, patch ContainerNamingPatch) error {
-	seg, err := safeSegment(uuid)
-	if err != nil {
-		return err
-	}
-	internal := patch.InternalName
-	consistent := patch.Consistent
-	if internal != nil && strings.TrimSpace(*internal) != "" && consistent == nil {
-		on := true
-		consistent = &on
-	}
-	if consistent != nil && !*consistent && internal != nil && strings.TrimSpace(*internal) != "" {
-		return fmt.Errorf("an internal name needs consistent naming on")
-	}
-	body := map[string]any{}
-	if consistent != nil {
-		body["is_consistent_container_name_enabled"] = *consistent
-	}
-	if internal != nil {
-		body["custom_internal_name"] = strings.TrimSpace(*internal)
-	}
-	if patch.Prefix != nil {
-		body["custom_container_name_prefix"] = strings.TrimSpace(*patch.Prefix)
-	}
-	if len(body) == 0 {
-		return fmt.Errorf("no container-naming field to write")
-	}
-	raw, err := json.Marshal(body)
-	if err != nil {
-		return fmt.Errorf("invalid container-naming request")
-	}
-	_, err = request(ctx, client, cfg, token, http.MethodPatch, "/applications/"+seg, nil, raw)
 	return err
 }
 

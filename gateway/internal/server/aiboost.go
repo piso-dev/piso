@@ -135,6 +135,21 @@ func dashboardHomepage() string {
 	return fmt.Sprintf("https://piso.local:%d", port)
 }
 
+// boostDefaultBase is the provider origin the dashboard registers against.
+const boostDefaultBase = "https://api.ai-boost.io"
+
+// isDashboardRegistration reports whether a stored registration is the
+// dashboard's own rather than an operator integration: the default provider
+// with a callback on the dashboard host. Operator integrations set a different
+// base URL or callback and are left alone.
+func isDashboardRegistration(summary aiboost.Summary) bool {
+	if summary.BaseURL != boostDefaultBase {
+		return false
+	}
+	u, err := url.Parse(summary.RedirectURI)
+	return err == nil && strings.EqualFold(u.Hostname(), "piso.local") && u.Path == aiboost.CallbackPath
+}
+
 func (s *Server) handleBoostAuthorize(w http.ResponseWriter, r *http.Request) {
 	serviceHeaders(w)
 	c, err := s.boostClient()
@@ -142,16 +157,27 @@ func (s *Server) handleBoostAuthorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 503)
 		return
 	}
+	// Use the host's published web port, never request Host/Forwarded headers
+	// or a worker URL. The browser returns to the local gateway listener.
+	desired := dashboardHomepage() + aiboost.CallbackPath
 	summary := c.Summary()
-	if !summary.Configured {
-		// Use the host's published web port, never request Host/Forwarded headers
-		// or a worker URL. The browser returns to the local gateway listener.
-		if err := c.Configure(r.Context(), "https://api.ai-boost.io", dashboardHomepage()+aiboost.CallbackPath); err != nil {
+	switch {
+	case !summary.Configured:
+		if err := c.Configure(r.Context(), boostDefaultBase, desired); err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
-		summary = c.Summary()
+	case isDashboardRegistration(summary) && summary.RedirectURI != desired:
+		// The dashboard origin moved (for example, http to https). Re-register so
+		// the sign-in tab uses the origin the dashboard is actually served from,
+		// instead of reusing a callback the provider registration no longer
+		// matches.
+		if err := c.Reconfigure(r.Context(), boostDefaultBase, desired); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
 	}
+	summary = c.Summary()
 	ticket, err := randomURLToken(32)
 	if err != nil {
 		http.Error(w, "Sign-in unavailable", 500)

@@ -20,6 +20,7 @@ import (
 	"piso/gateway/internal/namecheap"
 	"piso/gateway/internal/observability"
 	"piso/gateway/internal/store"
+	"piso/gateway/internal/umami"
 	"piso/gateway/internal/zohomail"
 	tc "piso/internal/technocore"
 )
@@ -503,6 +504,18 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 			hosts = []string{bundle.Config.AllowedHost()}
 		}
 	}
+	var umamiConfig *umami.Config
+	var umamiWorkers []string
+	if kind == umami.Kind && obj.Status != statusRevoked {
+		bundle, err := umami.Decode(plain)
+		if err != nil {
+			return appliedEnvelope{}, err
+		}
+		umamiConfig, umamiWorkers, plain = &bundle.Config, bundle.Workers, bundle.APIKey
+		if (hosts == nil || len(hosts) == 0) && bundle.Config.AllowedHost() != "" {
+			hosts = []string{bundle.Config.AllowedHost()}
+		}
+	}
 	var zohoConfig *zohomail.Config
 	var zohoWorkers []string
 	if kind == zohomail.Kind && obj.Status != statusRevoked {
@@ -714,6 +727,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 		Coolify:       coolifyConfig,
 		Namecheap:     namecheapConfig,
 		Brevo:         brevoConfig,
+		Umami:         umamiConfig,
 		Zoho:          zohoConfig,
 		Observability: observabilityConfig,
 		Workers:       gitWorkers,
@@ -732,7 +746,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 		PublishedHash:   hash,
 		ContentVersion:  obj.ContentVersion,
 	}
-	if scopePresent && (!sealedBundleKind(kind) || len(gitWorkers) == 0 && len(coolifyWorkers) == 0 && len(namecheapWorkers) == 0 && len(brevoWorkers) == 0 && len(zohoWorkers) == 0 && len(observabilityWorkers) == 0) {
+	if scopePresent && (!sealedBundleKind(kind) || len(gitWorkers) == 0 && len(coolifyWorkers) == 0 && len(namecheapWorkers) == 0 && len(brevoWorkers) == 0 && len(umamiWorkers) == 0 && len(zohoWorkers) == 0 && len(observabilityWorkers) == 0) {
 		// Metadata scope for ordinary secrets; fallback for sealed bundles
 		// whose config predates worker scoping.
 		rec.Workers = scopeWorkers
@@ -745,6 +759,9 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 	}
 	if kind == brevo.Kind && len(brevoWorkers) > 0 {
 		rec.Workers = brevoWorkers
+	}
+	if kind == umami.Kind && len(umamiWorkers) > 0 {
+		rec.Workers = umamiWorkers
 	}
 	if kind == zohomail.Kind && len(zohoWorkers) > 0 {
 		rec.Workers = zohoWorkers
