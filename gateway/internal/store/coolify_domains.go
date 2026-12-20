@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -435,4 +436,18 @@ func coolifyDomainDiffOf(before, after map[string]coolify.ComposeDomain) []cooli
 // retrying, using the shared Coolify write classification.
 func coolifyDomainsRetryable(err error) bool {
 	return coolifyWriteRetryable(err)
+}
+
+// coolifyWriteRetryable reports whether a failed write is worth retrying. A
+// revision conflict or a Coolify validation/conflict response is not: the same
+// payload would fail the same way. A transport or 5xx error is transient.
+func coolifyWriteRetryable(err error) bool {
+	if errors.Is(err, coolify.ErrRevisionConflict) {
+		return false
+	}
+	var api *coolify.APIError
+	if errors.As(err, &api) {
+		return api.Status == 0 || api.Status >= 500
+	}
+	return true
 }
