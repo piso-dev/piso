@@ -20,6 +20,7 @@ import (
 	"piso/gateway/internal/namecheap"
 	"piso/gateway/internal/observability"
 	"piso/gateway/internal/store"
+	"piso/gateway/internal/umami"
 	"piso/gateway/internal/zohomail"
 	tc "piso/internal/technocore"
 )
@@ -211,7 +212,7 @@ func PublishNow(st *store.Store, dataDir string) error {
 // only a fallback for a bundle that predates worker scoping.
 func sealedBundleKind(kind string) bool {
 	switch kind {
-	case gitaccess.Kind, coolify.Kind, namecheap.Kind, brevo.Kind, zohomail.Kind, observability.Kind:
+	case gitaccess.Kind, coolify.Kind, namecheap.Kind, brevo.Kind, umami.Kind, zohomail.Kind, observability.Kind:
 		return true
 	}
 	return false
@@ -311,6 +312,18 @@ func decodeLegacyBundle(rec store.SecretRec, kind string) (store.SecretRec, []st
 		if h := bundle.Config.AllowedHost(); h != "" {
 			hosts = []string{h}
 		}
+	case umami.Kind:
+		if rec.Umami != nil {
+			return rec, nil, false
+		}
+		bundle, err := umami.Decode(rec.Value)
+		if err != nil {
+			return rec, nil, false
+		}
+		local.Umami, local.Workers, local.Value = &bundle.Config, bundle.Workers, bundle.APIKey
+		if h := bundle.Config.AllowedHost(); h != "" {
+			hosts = []string{h}
+		}
 	case zohomail.Kind:
 		if rec.Zoho != nil {
 			return rec, nil, false
@@ -377,6 +390,12 @@ func sharePlaintext(st *store.Store, rec store.SecretRec) (string, bool) {
 			return "", false
 		}
 		plain, err := brevo.Encode(*rec.Brevo, rec.Value, rec.Workers)
+		return plain, err == nil
+	case umami.Kind:
+		if rec.Umami == nil || rec.Value == "" {
+			return "", false
+		}
+		plain, err := umami.Encode(*rec.Umami, rec.Value, rec.Workers)
 		return plain, err == nil
 	case zohomail.Kind:
 		if rec.Zoho == nil || rec.Value == "" {

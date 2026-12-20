@@ -64,6 +64,9 @@ type Handler struct {
 	// BrevoHTTPClient performs Brevo API calls. The gateway holds the real API
 	// key, so these calls never cross the worker's placeholder path.
 	BrevoHTTPClient *http.Client
+	// UmamiHTTPClient performs Umami API calls. The gateway holds the real API
+	// key, so these calls never cross the worker's placeholder path.
+	UmamiHTTPClient *http.Client
 	// ZohoHTTPClient performs Zoho Mail API calls. The gateway holds the real
 	// OAuth credential, so these calls never cross the worker's placeholder path.
 	ZohoHTTPClient *http.Client
@@ -133,6 +136,7 @@ func New(st *store.Store, pat *patterns.Compiled, dataDir string) *Handler {
 	h.registerNamecheapSearch()
 	h.registerCloudflare()
 	h.registerBrevo()
+	h.registerUmami()
 	h.registerZoho()
 	h.registerRepoCreation()
 	h.registerBoost()

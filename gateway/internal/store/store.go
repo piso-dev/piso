@@ -23,6 +23,7 @@ import (
 	"piso/gateway/internal/model"
 	"piso/gateway/internal/namecheap"
 	"piso/gateway/internal/observability"
+	"piso/gateway/internal/umami"
 	"piso/gateway/internal/zohomail"
 	"piso/internal/ownfile"
 	"piso/internal/patterns"
@@ -231,6 +232,9 @@ type SecretRec struct {
 	// id, data center and organization id. The client secret and refresh token
 	// stay in Value.
 	Zoho *zohomail.Config `json:"zoho,omitempty"`
+	// Umami is the non-secret half of a Umami analytics connection: the API
+	// origin and the allowed operations. The API key stays in Value.
+	Umami *umami.Config `json:"umami,omitempty"`
 	// Observability is the non-secret half of a read-only observability
 	// connection (metrics, logs, errors, dashboards, deployments).
 	Observability *observability.Config `json:"observability,omitempty"`
@@ -2000,6 +2004,12 @@ func cloneSecretRec(rec SecretRec) SecretRec {
 		cfg.Allow = append([]string(nil), rec.Zoho.Allow...)
 		cfg.Hints = cloneStringMap(rec.Zoho.Hints)
 		out.Zoho = &cfg
+	}
+	if rec.Umami != nil {
+		cfg := *rec.Umami
+		cfg.Allow = append([]string(nil), rec.Umami.Allow...)
+		cfg.Hints = cloneStringMap(rec.Umami.Hints)
+		out.Umami = &cfg
 	}
 	return out
 }

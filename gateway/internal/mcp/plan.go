@@ -150,6 +150,8 @@ func (h *Handler) planStepClient(provider string) *http.Client {
 		return h.CloudflareHTTPClient
 	case store.ProviderBrevo:
 		return h.BrevoHTTPClient
+	case store.ProviderUmami:
+		return h.UmamiHTTPClient
 	case store.ProviderZoho:
 		return h.ZohoHTTPClient
 	case store.ProviderNamecheap:

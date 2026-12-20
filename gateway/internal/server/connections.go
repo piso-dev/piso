@@ -9,6 +9,7 @@ import (
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/namecheap"
 	"piso/gateway/internal/observability"
+	"piso/gateway/internal/umami"
 	"piso/gateway/internal/zohomail"
 )
 
@@ -29,6 +30,7 @@ func (s *Server) connectionViews() []connectionView {
 		s.namecheapConnection(),
 		s.cloudflareConnector(),
 		s.brevoConnection(),
+		s.umamiConnection(),
 		s.zohoConnection(),
 		s.boostConnection(),
 		s.observabilityConnection(observability.ProviderGrafana),
@@ -108,6 +110,21 @@ func (s *Server) brevoConnection() connectionView {
 	n := 0
 	for _, rec := range s.Store.Secrets() {
 		if rec.Kind == brevo.Kind && rec.Brevo != nil && !rec.Revoked {
+			n++
+		}
+	}
+	if n > 0 {
+		out.Status = "ok"
+		out.Detail = strconv.Itoa(n) + " API connection" + plural(n)
+	}
+	return out
+}
+
+func (s *Server) umamiConnection() connectionView {
+	out := connectionView{ID: "umami", Name: "Umami", Status: "none", Detail: "Not connected"}
+	n := 0
+	for _, rec := range s.Store.Secrets() {
+		if rec.Kind == umami.Kind && rec.Umami != nil && !rec.Revoked {
 			n++
 		}
 	}

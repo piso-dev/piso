@@ -14,6 +14,7 @@ import (
 	"piso/gateway/internal/namecheap"
 	"piso/gateway/internal/observability"
 	"piso/gateway/internal/store"
+	"piso/gateway/internal/umami"
 	"piso/gateway/internal/zohomail"
 	tc "piso/internal/technocore"
 )
@@ -421,6 +422,12 @@ func decodeSealedEnvelope(id tc.Identity, obj envelope) (store.SecretRec, bool) 
 			return store.SecretRec{}, false
 		}
 		rec.Brevo, rec.Value, rec.Workers = &b.Config, b.APIKey, b.Workers
+	case umami.Kind:
+		b, err := umami.Decode(string(plaintext))
+		if err != nil {
+			return store.SecretRec{}, false
+		}
+		rec.Umami, rec.Value, rec.Workers = &b.Config, b.APIKey, b.Workers
 	case zohomail.Kind:
 		b, err := zohomail.Decode(string(plaintext))
 		if err != nil {
