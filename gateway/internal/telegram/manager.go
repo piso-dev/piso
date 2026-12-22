@@ -554,6 +554,34 @@ func (m *Manager) SendText(ctx context.Context, chatID int64, text string, parse
 	return NewClient(m.HTTP).SendMessage(ctx, rec.Value, chatID, text, parseMode...)
 }
 
+// SendDocument uploads a file to a chat with the bot token. Callers restrict
+// the chat to the allow-list, the same as SendText.
+func (m *Manager) SendDocument(ctx context.Context, chatID int64, filename string, content []byte, caption string, parseMode ...string) error {
+	rec, ok := m.bot()
+	if !ok {
+		return errors.New("no telegram bot token is stored")
+	}
+	return NewClient(m.HTTP).SendDocument(ctx, rec.Value, chatID, filename, content, caption, parseMode...)
+}
+
+// SendVideo uploads a video to a chat with the bot token.
+func (m *Manager) SendVideo(ctx context.Context, chatID int64, filename string, content []byte, caption string, parseMode ...string) error {
+	rec, ok := m.bot()
+	if !ok {
+		return errors.New("no telegram bot token is stored")
+	}
+	return NewClient(m.HTTP).SendVideo(ctx, rec.Value, chatID, filename, content, caption, parseMode...)
+}
+
+// SendPhoto uploads a photo to a chat with the bot token.
+func (m *Manager) SendPhoto(ctx context.Context, chatID int64, filename string, content []byte, caption string, parseMode ...string) error {
+	rec, ok := m.bot()
+	if !ok {
+		return errors.New("no telegram bot token is stored")
+	}
+	return NewClient(m.HTTP).SendPhoto(ctx, rec.Value, chatID, filename, content, caption, parseMode...)
+}
+
 // SendStatus writes one chat's live activity line and returns the id to edit on
 // the next call. A status line follows a turn rather than narrating it: the
 // first call sends, every later call edits the same message, so a tool-heavy

@@ -348,6 +348,30 @@ class Gateway:
             {"worker": self.worker, "chatId": chat_id, "text": text, "parseMode": "HTML"},
         )
 
+    def file(self, chat_id, path, caption="", kind=""):
+        """Upload one file to the chat. The gateway picks sendVideo, sendPhoto
+        or sendDocument from the extension, or from kind when one is given."""
+        name = os.path.basename(path)
+        with open(path, "rb") as fh:
+            content = fh.read()
+        boundary = "----piso" + uuid.uuid4().hex
+        fields = {"worker": self.worker, "chatId": str(chat_id), "caption": caption or "", "kind": kind or ""}
+        parts = []
+        for key, value in fields.items():
+            parts.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (boundary, key, value)).encode("utf-8"))
+        parts.append(("--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\nContent-Type: application/octet-stream\r\n\r\n" % (boundary, name.replace('"', "'"))).encode("utf-8"))
+        parts.append(content)
+        parts.append(("\r\n--%s--\r\n" % boundary).encode("utf-8"))
+        body = b"".join(parts)
+        req = urllib.request.Request(
+            self.base + "/api/v1/worker/file", data=body, method="POST",
+            headers={"Content-Type": "multipart/form-data; boundary=" + boundary},
+        )
+        opener = self.opener or urllib.request.build_opener(urllib.request.HTTPSHandler(context=self.context))
+        with opener.open(req, timeout=self.timeout) as resp:
+            raw = resp.read()
+        return json.loads(raw.decode("utf-8")) if raw else {}
+
     def status(self, chat_id, text, message_id=0):
         """Write the chat's one activity line and return the id to edit next
         time. A gateway too old for the route answers 404; None then means
@@ -371,7 +395,7 @@ class PiRpc:
     """One long-lived ``pi --mode rpc`` child, driven with JSONL on stdin and
     read with JSONL on stdout. Callbacks run on the reader thread."""
 
-    def __init__(self, argv, on_event=None, on_response=None):
+    def __init__(self, argv, on_event=None, on_response=None, env=None):
         self.on_event = on_event or (lambda _r: None)
         self.on_response = on_response or (lambda _r, _handled=False: None)
         self._pending = {}
@@ -384,6 +408,7 @@ class PiRpc:
             stdout=subprocess.PIPE,
             stderr=None,  # the respawner captures it alongside this process
             bufsize=0,
+            env=env,
         )
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
@@ -1176,7 +1201,12 @@ class WhiteNoiseGateway(Gateway):
 
 def default_spawn(chat_id, on_event, on_response):
     """One `pi --mode rpc` process for one chat, resumed by its session id."""
-    return PiRpc(pi_argv(chat_id), on_event, on_response)
+    env = dict(os.environ)
+    if chat_id is not None and not isinstance(chat_id, tuple):
+        # The agent can send files back with `piso-supervisor-session --file`;
+        # the chat id is the only thing it cannot know on its own.
+        env["PISO_SUPERVISOR_CHAT_ID"] = str(chat_id)
+    return PiRpc(pi_argv(chat_id), on_event, on_response, env=env)
 
 
 def default_spawn_session(session, on_event, on_response):
@@ -1185,7 +1215,40 @@ def default_spawn_session(session, on_event, on_response):
     return PiRpc(pi_argv(session=session), on_event, on_response)
 
 
+def send_file_cli(argv):
+    """Send one file to the Telegram chat that asked for it.
+
+    Called by the agent inside a turn: the agent does not know its chat id, so
+    the supervisor writes it to PISO_SUPERVISOR_CHAT_ID for the pi child. Usage:
+    piso-supervisor-session --file <path> [--caption <text>] [--kind video|photo|document].
+    """
+    path = argv[0] if argv else ""
+    caption = ""
+    kind = ""
+    if "--caption" in argv:
+        i = argv.index("--caption")
+        caption = argv[i + 1] if i + 1 < len(argv) else ""
+    if "--kind" in argv:
+        i = argv.index("--kind")
+        kind = argv[i + 1] if i + 1 < len(argv) else ""
+    chat = os.environ.get("PISO_SUPERVISOR_CHAT_ID", "").strip()
+    base = os.environ.get("GATEWAY_URL", "").strip()
+    worker = os.environ.get("PISO_WORKER_NAME", "").strip()
+    slug = os.environ.get("PISO_WORKER_SLUG", "").strip()
+    if not path or not chat or not base or not worker or not slug:
+        log("file send needs a path and PISO_SUPERVISOR_CHAT_ID/GATEWAY_URL/PISO_WORKER_NAME/PISO_WORKER_SLUG")
+        return 2
+    try:
+        Gateway(base, worker, slug).file(int(chat), path, caption, kind)
+    except Exception as exc:
+        log("file send failed: %s" % exc)
+        return 1
+    return 0
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--file":
+        return send_file_cli(sys.argv[2:])
     base = os.environ.get("GATEWAY_URL", "").strip()
     worker = os.environ.get("PISO_WORKER_NAME", "").strip()
     slug = os.environ.get("PISO_WORKER_SLUG", "").strip()

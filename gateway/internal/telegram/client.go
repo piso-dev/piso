@@ -12,11 +12,13 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -173,6 +175,68 @@ func (c *Client) SendMessageID(ctx context.Context, token string, chatID int64, 
 	return m.MessageID, nil
 }
 
+// SendDocument uploads a file to a chat with sendDocument. It is a multipart
+// form rather than a url.Values form, because the Bot API takes the file as an
+// upload part. filename is what the chat shows; caption is optional and obeys
+// the same parse mode rule as SendMessage.
+func (c *Client) SendDocument(ctx context.Context, token string, chatID int64, filename string, content []byte, caption string, parseMode ...string) error {
+	return c.sendUpload(ctx, token, "sendDocument", "document", chatID, filename, content, caption, parseMode...)
+}
+
+// SendVideo uploads a video with sendVideo, so Telegram shows it as a playable
+// video instead of a document attachment. The limits are the same as
+// SendDocument.
+func (c *Client) SendVideo(ctx context.Context, token string, chatID int64, filename string, content []byte, caption string, parseMode ...string) error {
+	return c.sendUpload(ctx, token, "sendVideo", "video", chatID, filename, content, caption, parseMode...)
+}
+
+// SendPhoto uploads a photo with sendPhoto, so Telegram shows it inline with a
+// preview. The Bot API caps a photo at 10 MB.
+func (c *Client) SendPhoto(ctx context.Context, token string, chatID int64, filename string, content []byte, caption string, parseMode ...string) error {
+	return c.sendUpload(ctx, token, "sendPhoto", "photo", chatID, filename, content, caption, parseMode...)
+}
+
+// sendUpload is the shared multipart upload for sendDocument, sendVideo and
+// sendPhoto. field is the form part name the Bot API expects for the file.
+func (c *Client) sendUpload(ctx context.Context, token, method, field string, chatID int64, filename string, content []byte, caption string, parseMode ...string) error {
+	if !TokenPattern.MatchString(token) {
+		return &APIError{Code: 401, Description: "malformed bot token"}
+	}
+	if filename == "" {
+		filename = "file"
+	}
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("chat_id", strconv.FormatInt(chatID, 10))
+	if caption != "" {
+		_ = mw.WriteField("caption", caption)
+		if len(parseMode) > 0 && parseMode[0] == "HTML" {
+			_ = mw.WriteField("parse_mode", "HTML")
+		}
+	}
+	part, err := mw.CreateFormFile(field, filename)
+	if err != nil {
+		return ErrNoResponse
+	}
+	if _, err := part.Write(content); err != nil {
+		return ErrNoResponse
+	}
+	if err := mw.Close(); err != nil {
+		return ErrNoResponse
+	}
+	base := c.Base
+	if base == "" {
+		base = APIBase
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		base+"/bot"+token+"/"+method, &buf)
+	if err != nil {
+		return ErrNoResponse
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	return c.do(req)
+}
+
 // EditMessageText rewrites a message the bot already sent, which is how one
 // activity line follows a turn instead of one message per tool call.
 func (c *Client) EditMessageText(ctx context.Context, token string, chatID, messageID int64, text string, parseMode ...string) error {
@@ -216,6 +280,18 @@ func call[T any](ctx context.Context, c *Client, token, method string, form url.
 		return zero, ErrNoResponse
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return do[T](c, req)
+}
+
+// do sends one Bot API request and decodes its envelope. It is shared by the
+// form-encoded and multipart methods so both sanitize errors the same way.
+func (c *Client) do(req *http.Request) error {
+	_, err := do[bool](c, req)
+	return err
+}
+
+func do[T any](c *Client, req *http.Request) (T, error) {
+	var zero T
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return zero, ErrNoResponse

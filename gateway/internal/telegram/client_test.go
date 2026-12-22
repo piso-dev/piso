@@ -104,3 +104,36 @@ func TestNonEnvelopeBodyIsErrNoResponse(t *testing.T) {
 		t.Fatalf("want ErrNoResponse, got %v", err)
 	}
 }
+
+func TestUploadMethodsUseTheirBotAPIFields(t *testing.T) {
+	for _, tc := range []struct{ method, field string; send func(*Client, context.Context, string, int64, string, []byte, string, ...string) error }{
+		{"sendDocument", "document", (*Client).SendDocument},
+		{"sendVideo", "video", (*Client).SendVideo},
+		{"sendPhoto", "photo", (*Client).SendPhoto},
+	} {
+		var gotPath, gotField, gotName, gotCaption string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			_ = r.ParseMultipartForm(1 << 20)
+			gotCaption = r.FormValue("caption")
+			f, h, err := r.FormFile(tc.field)
+			if err != nil {
+				t.Errorf("%s: form file %q: %v", tc.method, tc.field, err)
+			} else {
+				gotName = h.Filename
+				gotField = tc.field
+				f.Close()
+			}
+			io.WriteString(w, `{"ok":true,"result":true}`)
+		}))
+		c := NewClient(ts.Client())
+		c.Base = ts.URL
+		if err := tc.send(c, context.Background(), goodToken, 7, "clip.bin", []byte("data"), "cap"); err != nil {
+			t.Fatalf("%s: %v", tc.method, err)
+		}
+		ts.Close()
+		if gotPath != "/bot"+goodToken+"/"+tc.method || gotField != tc.field || gotName != "clip.bin" || gotCaption != "cap" {
+			t.Fatalf("%s: path=%q field=%q name=%q caption=%q", tc.method, gotPath, gotField, gotName, gotCaption)
+		}
+	}
+}

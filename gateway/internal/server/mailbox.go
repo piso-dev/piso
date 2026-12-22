@@ -3,7 +3,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
+	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -221,6 +224,120 @@ func (s *Server) handleWorkerReply(w http.ResponseWriter, r *http.Request) {
 		in.Text = in.Text[:telegramMessageMax]
 	}
 	if err := s.Telegram.SendText(r.Context(), in.ChatID, in.Text, in.ParseMode); err != nil {
+		writeJSON(w, 502, map[string]string{"error": "telegram is unreachable right now"})
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// telegramFileMax caps a file the worker uploads through the reply route. The
+// body is held in memory before it goes to Telegram, so the cap keeps one
+// request bounded; the Bot API's own sendDocument and sendVideo limit is 50 MB.
+const telegramFileMax = 50 << 20
+
+// telegramPhotoMax is the Bot API's sendPhoto limit.
+const telegramPhotoMax = 10 << 20
+
+// telegramFileKind picks the Bot API method for an upload: "photo" uses
+// sendPhoto, "video" uses sendVideo, and anything else uses sendDocument. An
+// explicit kind wins; otherwise the file extension decides, so a .mp4 arrives
+// as a playable video and a .jpg as an inline photo.
+func telegramFileKind(kind, filename string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "photo", "video", "document":
+		return strings.ToLower(strings.TrimSpace(kind))
+	}
+	switch strings.ToLower(path.Ext(filename)) {
+	case ".jpg", ".jpeg", ".png", ".webp":
+		return "photo"
+	case ".mp4", ".mov", ".m4v", ".webm", ".mkv":
+		return "video"
+	}
+	return "document"
+}
+
+// handleWorkerFile uploads a file from the worker to an allowed chat. The
+// worker never holds the bot token, so it posts the file to the gateway and
+// the gateway calls sendDocument, sendVideo or sendPhoto depending on the file.
+// The gates are the reply route's: live supervisor, allowed chat, real token.
+func (s *Server) handleWorkerFile(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseMultipartForm(telegramFileMax); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "multipart form required"})
+		return
+	}
+	worker := strings.TrimSpace(r.FormValue("worker"))
+	chatID, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("chatId")), 10, 64)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": "chatId required"})
+		return
+	}
+	caption := strings.TrimSpace(r.FormValue("caption"))
+	parseMode := r.FormValue("parseMode")
+	if !workerNameRe.MatchString(worker) {
+		writeJSON(w, 400, map[string]string{"error": "worker required"})
+		return
+	}
+	if !s.workerIdentityOK(w, r, worker) {
+		return
+	}
+	if !s.liveSupervisor(worker) {
+		writeJSON(w, 409, map[string]string{"error": "not the supervisor"})
+		return
+	}
+	if _, ok := s.Store.TelegramAllowed(chatID); !ok {
+		writeJSON(w, 403, map[string]string{"error": "chat is not in the allow-list"})
+		return
+	}
+	if s.Telegram == nil {
+		writeJSON(w, 409, map[string]string{"error": "no telegram bot is connected"})
+		return
+	}
+	if parseMode != "" && parseMode != "HTML" {
+		writeJSON(w, 400, map[string]string{"error": "parseMode must be HTML or empty"})
+		return
+	}
+	if len(caption) > 1024 {
+		writeJSON(w, 400, map[string]string{"error": "caption too long"})
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": "file required"})
+		return
+	}
+	defer file.Close()
+	content, err := io.ReadAll(io.LimitReader(file, telegramFileMax+1))
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": "file could not be read"})
+		return
+	}
+	if len(content) == 0 {
+		writeJSON(w, 400, map[string]string{"error": "file is empty"})
+		return
+	}
+	if len(content) > telegramFileMax {
+		writeJSON(w, 413, map[string]string{"error": "file too large"})
+		return
+	}
+	name := header.Filename
+	if name == "" {
+		name = "file"
+	}
+	kind := telegramFileKind(r.FormValue("kind"), name)
+	if kind == "photo" && len(content) > telegramPhotoMax {
+		writeJSON(w, 413, map[string]string{"error": "photo too large; Telegram caps sendPhoto at 10 MB"})
+		return
+	}
+	var sendErr error
+	switch kind {
+	case "photo":
+		sendErr = s.Telegram.SendPhoto(r.Context(), chatID, name, content, caption, parseMode)
+	case "video":
+		sendErr = s.Telegram.SendVideo(r.Context(), chatID, name, content, caption, parseMode)
+	default:
+		sendErr = s.Telegram.SendDocument(r.Context(), chatID, name, content, caption, parseMode)
+	}
+	if sendErr != nil {
 		writeJSON(w, 502, map[string]string{"error": "telegram is unreachable right now"})
 		return
 	}
