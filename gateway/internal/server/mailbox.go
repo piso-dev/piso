@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"path"
 	"strconv"
@@ -362,7 +363,10 @@ func (s *Server) handleWorkerFile(w http.ResponseWriter, r *http.Request) {
 		sendErr = s.Telegram.SendDocument(r.Context(), chatID, name, content, caption, parseMode)
 	}
 	if sendErr != nil {
-		writeJSON(w, 502, map[string]string{"error": "telegram is unreachable right now"})
+		// ClientMessage adds the cause (transport, read, decode, or the HTTP
+		// status) without ever carrying the token.
+		log.Printf("telegram: upload %s: %v", name, sendErr)
+		writeJSON(w, 502, map[string]string{"error": telegram.ClientMessage(sendErr)})
 		return
 	}
 	writeJSON(w, 200, map[string]bool{"ok": true})

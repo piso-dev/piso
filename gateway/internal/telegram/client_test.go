@@ -1,13 +1,17 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 const goodToken = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
@@ -76,21 +80,49 @@ func TestTelegramRejectionKeepsItsDescription(t *testing.T) {
 }
 
 // The token is in the request URL, and net/http embeds the URL in its errors.
-// This is the test that keeps it out of the gateway log.
+// This is the test that keeps it out of the error the human sees.
 func TestTransportFailureNeverLeaksTheToken(t *testing.T) {
+	logBuf := captureLog(t)
 	c := NewClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New(`Post "https://api.telegram.org/bot` + goodToken + `/getMe": dial tcp: connection refused`)
 	})})
 	_, err := c.GetMe(context.Background(), goodToken)
-	if !errors.Is(err, ErrNoResponse) {
-		t.Fatalf("want ErrNoResponse, got %v", err)
+	if err == nil {
+		t.Fatal("want an error")
 	}
 	if strings.Contains(err.Error(), goodToken) {
-		t.Fatalf("token leaked: %v", err)
+		t.Fatalf("token leaked into the error: %v", err)
+	}
+	// The transport error is the only account of a refused dial, so it must
+	// reach the log, token and all.
+	if !strings.Contains(logBuf.String(), "connection refused") || !strings.Contains(logBuf.String(), goodToken) {
+		t.Fatalf("log lacks the transport cause: %q", logBuf.String())
 	}
 }
 
-func TestNonEnvelopeBodyIsErrNoResponse(t *testing.T) {
+// captureLog redirects the package log to a buffer for one test and restores
+// it after. The rate limiter is reset too, so a previous test that logged
+// cannot swallow this one's line.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	flags := log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	lastLogMu.Lock()
+	lastLog = time.Time{}
+	lastLogMu.Unlock()
+	t.Cleanup(func() {
+		log.SetOutput(os.Stderr)
+		log.SetFlags(flags)
+	})
+	return &buf
+}
+
+// A 502 HTML page from the egress path used to read as "unreachable right
+// now", the same text as a refused dial. The status must survive.
+func TestNonEnvelopeBodyKeepsTheStatus(t *testing.T) {
+	logBuf := captureLog(t)
 	c := NewClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{
 			StatusCode: http.StatusBadGateway,
@@ -100,8 +132,41 @@ func TestNonEnvelopeBodyIsErrNoResponse(t *testing.T) {
 		}, nil
 	})})
 	_, err := c.GetMe(context.Background(), goodToken)
-	if !errors.Is(err, ErrNoResponse) {
-		t.Fatalf("want ErrNoResponse, got %v", err)
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	var api *APIError
+	if !errors.As(err, &api) || api.Code != http.StatusBadGateway {
+		t.Fatalf("want a 502 APIError, got %v", err)
+	}
+	if !strings.Contains(ClientMessage(err), "502") {
+		t.Fatalf("status lost from the message: %q", ClientMessage(err))
+	}
+	if !strings.Contains(logBuf.String(), "502") || !strings.Contains(logBuf.String(), "proxy error") {
+		t.Fatalf("log lacks status and body: %q", logBuf.String())
+	}
+	if strings.Contains(err.Error(), goodToken) {
+		t.Fatalf("token leaked: %v", err)
+	}
+}
+
+// An upload that fails the same way must be distinguishable in the 502 body.
+func TestUploadFailureKeepsTheCause(t *testing.T) {
+	captureLog(t)
+	c := NewClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusProxyAuthRequired,
+			Status:     "407 Proxy Authentication Required",
+			Body:       io.NopCloser(strings.NewReader("denied")),
+			Header:     http.Header{},
+		}, nil
+	})})
+	err := c.SendDocument(context.Background(), goodToken, 7, "a.txt", []byte("x"), "")
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	if msg := ClientMessage(err); !strings.Contains(msg, "407") {
+		t.Fatalf("upload mask hides the status: %q", msg)
 	}
 }
 
