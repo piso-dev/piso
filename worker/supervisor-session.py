@@ -225,6 +225,31 @@ def status_text(data):
     return "⚙️ " + " · ".join(bits)
 
 
+INBOX_DIR = os.environ.get("PISO_SUPERVISOR_INBOX", os.path.join(STATE_DIR, "inbox"))
+
+
+def attach_files(text, files):
+    """Write inbound attachments to disk and return the prompt text with their
+    paths appended, so the agent can read them like any other local file."""
+    import base64
+    os.makedirs(INBOX_DIR, exist_ok=True)
+    lines = []
+    for f in files:
+        name = os.path.basename(f.get("name") or "file") or "file"
+        # A unique prefix keeps two uploads with the same name apart.
+        target = os.path.join(INBOX_DIR, uuid.uuid4().hex[:8] + "-" + name)
+        try:
+            with open(target, "wb") as fh:
+                fh.write(base64.b64decode(f.get("content") or ""))
+        except Exception as exc:
+            log("inbound file %s could not be saved: %s" % (name, exc))
+            continue
+        lines.append("[file: %s (%s)]" % (target, f.get("kind") or "file"))
+    if not lines:
+        return text
+    return (text + "\n\n" if text else "") + "\n".join(lines)
+
+
 def session_id(chat_id):
     """A stable pi session id per chat.
 
@@ -976,9 +1001,12 @@ class Supervisor:
                 return
             chat = ("whitenoise", connection, conversation)
         text = (message.get("text") or "").strip()
-        if chat is None or not text:
+        files = message.get("files") or []
+        if chat is None or (not text and not files):
             return
         sess = self.session(chat if isinstance(chat, tuple) else int(chat))
+        if files:
+            text = attach_files(text, files)
         word = text.lower()
         if word in INTERRUPT_WORDS:
             self.interrupt(sess)

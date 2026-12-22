@@ -381,3 +381,60 @@ func TestFileUploadsVideoWithSendVideo(t *testing.T) {
 		t.Fatalf("method=%q field=%q", gotMethod, gotField)
 	}
 }
+
+func TestInboundFileIsQueuedForTheWorker(t *testing.T) {
+	s := testServer(t)
+	s.attachTelegramMailbox()
+	setLiveSupervisor(t, s, mailWorker)
+	if err := s.Store.AddSecret(store.SecretRec{
+		ID: "sec_bot", Name: "Telegram bot", Kind: model.SecretKindTelegram,
+		GatewayOnly: true, Value: botToken, CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Store.UpsertTelegramUser(store.TelegramUser{UserID: 9, ChatID: 9, ClaimedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	s.Telegram.HTTP = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getFile"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"file_id":"f1","file_path":"documents/a.txt"}}`))
+		case strings.Contains(r.URL.Path, "/file/bot"):
+			_, _ = w.Write([]byte("hello from telegram"))
+		default:
+			w.WriteHeader(500)
+		}
+	})}}
+	msg := telegram.Message{
+		Chat: telegram.Chat{ID: 9, Type: "private"}, From: &telegram.User{ID: 9},
+		Caption:  "look at this",
+		Document: &telegram.File{FileID: "f1", FileName: "a.txt"},
+	}
+	// Deliver is the real entry point: the long poll calls it, and it is what
+	// fetches a file. Handle alone only sees text, so a file sent here would
+	// never be downloaded.
+	done := make(chan error, 1)
+	go func() {
+		s.Telegram.Deliver(context.Background(), telegram.NewClient(s.Telegram.HTTP), botToken, telegram.Update{Message: &msg})
+		t.Logf("deliver returned")
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Deliver did not return; it may be waiting on the bot API")
+	}
+	mail := s.Store.Mail()
+	if len(mail) != 1 {
+		t.Fatalf("mailbox %+v", mail)
+	}
+	if len(mail[0].Files) != 1 || mail[0].Files[0].Name != "a.txt" {
+		t.Fatalf("files %+v", mail[0].Files)
+	}
+	if mail[0].Text != "look at this" {
+		t.Fatalf("text %q", mail[0].Text)
+	}
+}

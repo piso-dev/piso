@@ -99,6 +99,12 @@ func (f *fakeBot) client() *http.Client {
 			f.sent = append(f.sent, sentMessage{chat: form.Get("chat_id"), text: form.Get("text")})
 			f.mu.Unlock()
 			return jsonResponse(map[string]any{"ok": true, "result": map[string]any{}}), nil
+		case "a.txt":
+			return jsonResponse(map[string]any{"ok": true, "result": true}), nil
+		case "getFile":
+			return jsonResponse(map[string]any{"ok": true, "result": map[string]any{
+				"file_id": form.Get("file_id"), "file_path": "documents/a.txt",
+			}}), nil
 		case "getUpdates":
 			f.mu.Lock()
 			f.offsets = append(f.offsets, form.Get("offset"))
@@ -321,6 +327,44 @@ func TestManagerDeliversFromAllowedAccountsAndRefusesGroups(t *testing.T) {
 
 // Without a worker attached the front door still answers, so the whole chain can
 // be verified before delivery exists.
+// A file a user sends is downloaded and handed to InboundFile, which queues it.
+// The message is not also passed to Handle: the queue entry already holds the
+// bytes, and an empty text would only make the worker warn about nothing.
+func TestManagerDownloadsAnInboundFileOnce(t *testing.T) {
+	st := newStore(t)
+	addToken(t, st, goodToken)
+	if err := st.UpsertTelegramUser(store.TelegramUser{UserID: 500, ChatID: 500, ClaimedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	fb := newFakeBot(42, "piso_bot")
+	m := NewManager(st, fb.client())
+	called := 0
+	m.Handle = func(context.Context, Message) error { called++; return nil }
+	var gotKind, gotName string
+	var gotBody []byte
+	m.InboundFile = func(_ context.Context, _ Message, kind, name string, content []byte) error {
+		gotKind, gotName, gotBody = kind, name, content
+		return nil
+	}
+	run(t, m)
+
+	fb.push(Update{UpdateID: 1, Message: &Message{
+		MessageID: 1, Caption: "look at this",
+		Chat: Chat{ID: 500, Type: "private"}, From: &User{ID: 500},
+		Document: &File{FileID: "f1", FileName: "a.txt"},
+	}})
+	waitFor(t, "the file to arrive", func() bool { return gotName != "" })
+	if gotKind != "document" || gotName != "a.txt" {
+		t.Fatalf("kind=%q name=%q", gotKind, gotName)
+	}
+	if len(gotBody) == 0 {
+		t.Fatal("the file body is empty")
+	}
+	if called != 0 {
+		t.Fatal("a file message must not be handed to Handle as well")
+	}
+}
+
 func TestManagerAcknowledgesWhenNoWorkerIsAttached(t *testing.T) {
 	st := newStore(t)
 	addToken(t, st, goodToken)

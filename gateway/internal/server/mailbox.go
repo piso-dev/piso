@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -35,7 +36,12 @@ func (s *Server) attachTelegramMailbox() {
 		if !s.hasLiveSupervisor() {
 			return telegram.ErrNoRecipient
 		}
+		// A file's message carries its text as a caption, so fall back to it the
+		// same way the manager does; without this a captioned file looks empty.
 		text := strings.TrimSpace(m.Text)
+		if text == "" {
+			text = strings.TrimSpace(m.Caption)
+		}
 		if text == "" {
 			return nil
 		}
@@ -43,6 +49,24 @@ func (s *Server) attachTelegramMailbox() {
 			ChatID: m.Chat.ID,
 			UserID: m.From.ID,
 			Text:   text,
+		})
+		return err
+	}
+	// A file a user sends is downloaded with the bot token and queued with the
+	// message, so the worker gets the bytes and never needs the token.
+	s.Telegram.InboundFile = func(_ context.Context, m telegram.Message, kind, name string, content []byte) error {
+		if !s.hasLiveSupervisor() {
+			return telegram.ErrNoRecipient
+		}
+		_, err := s.Store.EnqueueMail(store.MailMessage{
+			ChatID: m.Chat.ID,
+			UserID: m.From.ID,
+			Text:   strings.TrimSpace(m.Caption),
+			Files: []store.MailFile{{
+				Name:    name,
+				Kind:    kind,
+				Content: base64.StdEncoding.EncodeToString(content),
+			}},
 		})
 		return err
 	}

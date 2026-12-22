@@ -13,5 +13,8 @@ artifacts, write them to a file and send it to the chat with
 (one file per call, up to 50 MB; photos up to 10 MB), then give a short summary.
 Videos (.mp4, .mov, .webm, .mkv) arrive as playable videos and photos (.jpg,
 .png, .webp) as inline photos; anything else arrives as a document.
+When the user sends you a file, the message ends with a line like
+`[file: /root/.pi/agent/piso/inbox/ab12cd34-report.pdf (document)]`; read that
+path to use the file. Telegram limits a bot download to 20 MB.
 These are presentation defaults, not permission to omit required safety or
 approval information or to change the requested work.
