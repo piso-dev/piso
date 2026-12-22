@@ -78,6 +78,11 @@ func (s *Server) handleWorkerPostModelCatalog(w http.ResponseWriter, r *http.Req
 	// Unlike advisory context labels, catalogs require a registered identity.
 	worker, ok := s.Store.WorkerByIP(requestIP(r))
 	if !ok || worker.Name != in.Worker {
+		if self, selfOK := s.Store.WorkerByName(in.Worker); selfOK && workerHasIP(self, requestIP(r)) {
+			worker, ok = self, true
+		}
+	}
+	if !ok || worker.Name != in.Worker {
 		writeJSON(w, 403, map[string]string{"error": "worker identity required"})
 		return
 	}

@@ -44,8 +44,10 @@ func (s *Server) handleWorkerPostMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if reg, ok := s.Store.WorkerByIP(requestIP(r)); ok && reg.Name != in.Worker {
-		identityMismatch(w, r, reg, in.Worker, in.Slug)
-		return
+		if self, ok := s.Store.WorkerByName(in.Worker); !ok || !workerHasIP(self, requestIP(r)) {
+			identityMismatch(w, r, reg, in.Worker, in.Slug)
+			return
+		}
 	}
 	host, resource, err := validateMCPURL(in.URL)
 	if err != nil {

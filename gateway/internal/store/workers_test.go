@@ -187,6 +187,39 @@ func TestWorkerRegistryPersists(t *testing.T) {
 	}
 }
 
+// Two workers can share one vpc address. UpsertWorker steals the IP from the
+// previous owner, so AddWorkerIP puts it back without stripping it from the
+// worker that just claimed it.
+func TestAddWorkerIPKeepsSharedAddressForBoth(t *testing.T) {
+	st := workerTestStore(t)
+	const ip = "192.168.117.2"
+	if _, err := st.UpsertWorker(WorkerRec{Name: "piso-worker-monitor", Slug: "monitor", IPs: []string{ip}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertWorker(WorkerRec{Name: "piso-worker-budget-v1", Slug: "budget-v1", IPs: []string{ip}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddWorkerIP("piso-worker-monitor", ip); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"piso-worker-monitor", "piso-worker-budget-v1"} {
+		rec, ok := st.WorkerByName(name)
+		if !ok || len(rec.IPs) != 1 || rec.IPs[0] != ip {
+			t.Fatalf("%s IPs %+v", name, rec.IPs)
+		}
+	}
+	// AddWorkerIP is idempotent.
+	if _, err := st.AddWorkerIP("piso-worker-monitor", ip); err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := st.WorkerByName("piso-worker-monitor"); len(rec.IPs) != 1 {
+		t.Fatalf("duplicate IP: %+v", rec.IPs)
+	}
+	if _, err := st.AddWorkerIP("piso-worker-missing", ip); err == nil {
+		t.Fatal("expected error for unknown worker")
+	}
+}
+
 func TestApplyMigrationsV1ToV2(t *testing.T) {
 	st := State{}
 	st.Version = 1

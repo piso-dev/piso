@@ -56,8 +56,10 @@ func (s *Server) handleWorkerSupervisor(w http.ResponseWriter, r *http.Request) 
 		in.Slug = slugFromWorker(in.Worker)
 	}
 	if reg, ok := s.Store.WorkerByIP(requestIP(r)); ok && reg.Name != in.Worker {
-		identityMismatch(w, r, reg, in.Worker, in.Slug)
-		return
+		if self, ok := s.Store.WorkerByName(in.Worker); !ok || !workerHasIP(self, requestIP(r)) {
+			identityMismatch(w, r, reg, in.Worker, in.Slug)
+			return
+		}
 	}
 	rec, ok := s.Store.WorkerByName(in.Worker)
 	if !ok {

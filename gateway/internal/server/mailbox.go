@@ -60,12 +60,33 @@ func (s *Server) liveSupervisor(worker string) bool {
 
 // workerIdentityOK applies the same slug<->IP registry check as every other
 // worker route: a worker may only act as itself. A 403 writes the response.
+//
+// The source-IP owner is authoritative only when the caller's own record does
+// not claim that IP. Several workers can share one vpc address (for example
+// piso-worker-monitor and piso-worker-budget-v1 both registering from
+// 192.168.117.2); UpsertWorker makes IPs exclusive, so a shared address used
+// to 403 whichever worker did not win the last registration. A caller whose
+// own record lists its source IP is acting as itself and is accepted.
 func (s *Server) workerIdentityOK(w http.ResponseWriter, r *http.Request, worker string) bool {
-	if reg, ok := s.Store.WorkerByIP(requestIP(r)); ok && reg.Name != worker {
+	ip := requestIP(r)
+	if reg, ok := s.Store.WorkerByIP(ip); ok && reg.Name != worker {
+		if self, ok := s.Store.WorkerByName(worker); ok && workerHasIP(self, ip) {
+			return true
+		}
 		identityMismatch(w, r, reg, worker, "")
 		return false
 	}
 	return true
+}
+
+// workerHasIP reports whether rec's registered vpc addresses include ip.
+func workerHasIP(rec store.WorkerRec, ip string) bool {
+	for _, wip := range rec.IPs {
+		if wip == ip {
+			return true
+		}
+	}
+	return false
 }
 
 // handleWorkerGetMessages is the supervisor's long-poll. It hands out pending
