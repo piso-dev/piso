@@ -104,3 +104,39 @@ func TestTakeMailRequeuesOnlyExpiredDeliveries(t *testing.T) {
 		t.Fatalf("third %+v", third)
 	}
 }
+
+// An attachment's bytes live on disk, and an ack removes both the message and
+// the file. The mailbox entry only carries the reference.
+func TestMailFileLivesOnDiskAndIsRemovedByAck(t *testing.T) {
+	st := testStore(t)
+	fileID := NewMailFileID()
+	if !validMailID(fileID) {
+		t.Fatalf("generated id %q is not valid", fileID)
+	}
+	if err := st.SaveMailFile(fileID, []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	enq, err := st.EnqueueMail(MailMessage{ChatID: 9, Files: []MailFile{{ID: fileID, Name: "a.txt", Kind: "document", Size: 5}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.ReadMailFile(fileID); string(got) != "hello" {
+		t.Fatalf("read %q", got)
+	}
+	if f, msg, ok := st.MailFileByID(fileID); !ok || f.Name != "a.txt" || msg.ChatID != 9 {
+		t.Fatalf("lookup %+v %+v %v", f, msg, ok)
+	}
+	if err := st.AckMail([]string{enq.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ReadMailFile(fileID); err == nil {
+		t.Fatal("the acked file must be deleted")
+	}
+	// An id that can escape the mailfiles directory is refused.
+	if err := st.SaveMailFile("../../etc/passwd", []byte("x")); err == nil {
+		t.Fatal("a traversal id must be refused")
+	}
+	if _, err := st.ReadMailFile("../../etc/passwd"); err == nil {
+		t.Fatal("a traversal read must be refused")
+	}
+}

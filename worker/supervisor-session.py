@@ -48,6 +48,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 # Installed alongside this script; also supports file-based test loaders.
 sys.path.insert(0, os.path.dirname(__file__))
@@ -85,6 +86,10 @@ STATUS_MAX = int(os.environ.get("PISO_SUPERVISOR_STATUS_MAX", "900"))
 # least-recently-used; a running turn is never killed to stay under the cap.
 MAX_SESSIONS = int(os.environ.get("PISO_SUPERVISOR_MAX_SESSIONS", "4"))
 HISTORY_LINES = int(os.environ.get("PISO_SUPERVISOR_HISTORY", "12"))
+# Inbound attachments are fetched from the gateway on this pool, never on the
+# mailbox drain thread, so one file cannot stall the rest of the queue.
+FILE_WORKERS = int(os.environ.get("PISO_SUPERVISOR_FILE_WORKERS", "4"))
+FILE_MAX = int(os.environ.get("PISO_SUPERVISOR_FILE_MAX", str(20 << 20)))
 
 # Control words a chat can send to drive the session the way the TUI does.
 INTERRUPT_WORDS = {"/stop", "/interrupt", "/abort", "/cancel"}
@@ -228,19 +233,26 @@ def status_text(data):
 INBOX_DIR = os.environ.get("PISO_SUPERVISOR_INBOX", os.path.join(STATE_DIR, "inbox"))
 
 
-def attach_files(text, files):
-    """Write inbound attachments to disk and return the prompt text with their
-    paths appended, so the agent can read them like any other local file."""
-    import base64
+def attach_files(gateway, text, files):
+    """Fetch inbound attachments from the gateway and write them to disk, then
+    return the prompt text with their paths appended, so the agent can read them
+    like any other local file. The bytes never travel in the mailbox."""
     os.makedirs(INBOX_DIR, exist_ok=True)
     lines = []
     for f in files:
         name = os.path.basename(f.get("name") or "file") or "file"
+        file_id = (f.get("id") or "").strip()
+        if not file_id:
+            log("inbound file %s has no id" % name)
+            continue
         # A unique prefix keeps two uploads with the same name apart.
         target = os.path.join(INBOX_DIR, uuid.uuid4().hex[:8] + "-" + name)
         try:
+            content = gateway.file_bytes(file_id)
+            if len(content) > FILE_MAX:
+                raise ValueError("file over %d bytes" % FILE_MAX)
             with open(target, "wb") as fh:
-                fh.write(base64.b64decode(f.get("content") or ""))
+                fh.write(content)
         except Exception as exc:
             log("inbound file %s could not be saved: %s" % (name, exc))
             continue
@@ -350,6 +362,26 @@ class Gateway:
             "POST", "/api/v1/worker/messages/ack",
             {"worker": self.worker, "ids": list(ids)},
         )
+
+    def file_bytes(self, file_id):
+        """Fetch one inbound attachment's bytes. The worker fetches before it
+        acks, so the gateway can delete the file on an ack without losing it on
+        a redelivery."""
+        query = urllib.parse.urlencode({"worker": self.worker, "id": file_id})
+        req = urllib.request.Request(
+            self.base + "/api/v1/worker/file?" + query, method="GET",
+        )
+        try:
+            if self.opener is not None:
+                response = self.opener.open(req, timeout=self.timeout)
+            else:
+                response = urllib.request.urlopen(req, timeout=self.timeout, context=self.context)
+            with response as resp:
+                return resp.read()
+        except urllib.error.HTTPError as err:
+            if err.code == 409:
+                raise NotSupervisor(err.read().decode("utf-8", "replace"))
+            raise
 
     def nudges(self, wait, channels=()):
         """Long-poll the session-addressed queue for the channels this process
@@ -610,6 +642,9 @@ class Supervisor:
         self._is_sup = False
         self._sup_lock = threading.Lock()
         self._sessions_lock = threading.Lock()
+        # Attachments are written on a pool, so a slow fetch never holds the
+        # mailbox drain thread.
+        self._file_pool = ThreadPoolExecutor(max_workers=FILE_WORKERS)
 
     # ---- lease ----
 
@@ -1006,7 +1041,7 @@ class Supervisor:
             return
         sess = self.session(chat if isinstance(chat, tuple) else int(chat))
         if files:
-            text = attach_files(text, files)
+            text = attach_files(self.gateway, text, files)
         word = text.lower()
         if word in INTERRUPT_WORDS:
             self.interrupt(sess)
@@ -1098,19 +1133,34 @@ class Supervisor:
 
     # ---- mailbox ----
 
+    def feed_and_ack(self, message):
+        """Feed one message and ack it. A failed feed is not acked, so the
+        gateway redelivers it instead of dropping it."""
+        message_id = message.get("id")
+        try:
+            self.feed(message)
+        except Exception as exc:
+            log("feed failed for %s: %s" % (message_id, exc))
+            return
+        try:
+            self.gateway.ack([message_id])
+        except Exception as exc:
+            # A failed ack means redelivery, which is safe; never drop the
+            # message locally on the strength of an unconfirmed ack.
+            log("ack failed for %s: %s" % (message_id, exc))
+
     def drain_once(self):
         """One mailbox poll. Returns the number of messages fed."""
         self.revive()
         result = self.gateway.messages(self.wait)
         messages = result.get("messages") or []
         for message in messages:
-            self.feed(message)
-            try:
-                self.gateway.ack([message.get("id")])
-            except Exception as exc:
-                # A failed ack means redelivery, which is safe; never drop the
-                # message locally on the strength of an unconfirmed ack.
-                log("ack failed for %s: %s" % (message.get("id"), exc))
+            # A message with an attachment fetches and writes on the pool, so
+            # one file cannot stall the rest of the queue.
+            if message.get("files"):
+                self._file_pool.submit(self.feed_and_ack, message)
+            else:
+                self.feed_and_ack(message)
         return len(messages)
 
     # ---- session-addressed nudges ----
@@ -1201,6 +1251,7 @@ class Supervisor:
 
     def stop(self):
         self._stop.set()
+        self._file_pool.shutdown(wait=False)
         for sess in list(self.sessions.values()):
             if sess.rpc is not None:
                 sess.rpc.stop()

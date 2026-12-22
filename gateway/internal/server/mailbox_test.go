@@ -416,7 +416,6 @@ func TestInboundFileIsQueuedForTheWorker(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		s.Telegram.Deliver(context.Background(), telegram.NewClient(s.Telegram.HTTP), botToken, telegram.Update{Message: &msg})
-		t.Logf("deliver returned")
 		done <- nil
 	}()
 	select {
@@ -427,14 +426,58 @@ func TestInboundFileIsQueuedForTheWorker(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Deliver did not return; it may be waiting on the bot API")
 	}
+	// Delivery only queues the download. The background worker writes the file
+	// and enqueues the message; the update loop never waits on Telegram.
+	waitFor(t, func() bool { return len(s.Store.Mail()) == 1 })
 	mail := s.Store.Mail()
-	if len(mail) != 1 {
-		t.Fatalf("mailbox %+v", mail)
-	}
 	if len(mail[0].Files) != 1 || mail[0].Files[0].Name != "a.txt" {
 		t.Fatalf("files %+v", mail[0].Files)
 	}
 	if mail[0].Text != "look at this" {
 		t.Fatalf("text %q", mail[0].Text)
+	}
+	// The bytes live on disk, not in state.json.
+	body, err := s.Store.ReadMailFile(mail[0].Files[0].ID)
+	if err != nil {
+		t.Fatalf("read mail file: %v", err)
+	}
+	if string(body) != "hello from telegram" {
+		t.Fatalf("body %q", body)
+	}
+	if mail[0].Files[0].Size != int64(len(body)) {
+		t.Fatalf("size %d", mail[0].Files[0].Size)
+	}
+	// The worker fetches before it acks, so an ack deletes the file.
+	if err := s.Store.AckMail([]string{mail[0].ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Store.ReadMailFile(mail[0].Files[0].ID); err == nil {
+		t.Fatal("an acked file must be deleted")
+	}
+}
+
+// The worker fetches an attachment's bytes before it acks, so an ack can delete
+// the file without losing it on a redelivery.
+func TestWorkerFetchesMailFileBytes(t *testing.T) {
+	s := testServer(t)
+	setLiveSupervisor(t, s, mailWorker)
+	if err := s.Store.UpsertTelegramUser(store.TelegramUser{UserID: 9, ChatID: 9, ClaimedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	fileID := store.NewMailFileID()
+	if err := s.Store.SaveMailFile(fileID, []byte("attachment body")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Store.EnqueueMail(store.MailMessage{ChatID: 9, Files: []store.MailFile{{ID: fileID, Name: "a.txt", Kind: "document"}}}); err != nil {
+		t.Fatal(err)
+	}
+	w := doJSON(t, s.WorkerHandler(), "GET", "/api/v1/worker/file?worker="+mailWorker+"&id="+fileID, nil)
+	if w.Code != 200 || w.Body.String() != "attachment body" {
+		t.Fatalf("fetch %d %q", w.Code, w.Body.String())
+	}
+	// An unknown id is a 404, not a leak.
+	miss := doJSON(t, s.WorkerHandler(), "GET", "/api/v1/worker/file?worker="+mailWorker+"&id=deadbeefdeadbeef", nil)
+	if miss.Code != 404 {
+		t.Fatalf("missing id: %d", miss.Code)
 	}
 }

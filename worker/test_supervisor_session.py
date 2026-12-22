@@ -673,6 +673,14 @@ class GatewayClientTest(unittest.TestCase):
                     self._json(404, {"error": "not found"})
 
             def do_GET(self):
+                if self.path.startswith("/api/v1/worker/file"):
+                    raw = b"file body"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
                 if self.path.startswith("/api/v1/worker/nudges"):
                     state.setdefault("nudge_polls", []).append(self.path)
                     self._json(200, {"nudges": state.get("nudges", [])})
@@ -715,6 +723,28 @@ class GatewayClientTest(unittest.TestCase):
         gw = session.Gateway(self.base, "w", "s")
         with self.assertRaises(session.NotSupervisor):
             gw.messages(1)
+
+    def test_file_bytes_returns_raw_bytes(self):
+        gw = session.Gateway(self.base, "w", "s")
+        self.assertEqual(gw.file_bytes("abcd1234abcd1234"), b"file body")
+
+    def test_attach_files_writes_the_fetched_bytes(self):
+        session.INBOX_DIR = os.path.join(self.temp.name, "inbox")
+        gw = session.Gateway(self.base, "w", "s")
+        text = session.attach_files(gw, "cap", [
+            {"id": "abcd1234abcd1234", "name": "a.txt", "kind": "document"},
+        ])
+        written = os.listdir(session.INBOX_DIR)
+        self.assertEqual(len(written), 1)
+        with open(os.path.join(session.INBOX_DIR, written[0]), "rb") as fh:
+            self.assertEqual(fh.read(), b"file body")
+        self.assertEqual(text, "cap\n\n[file: %s (document)]" %
+                         os.path.join(session.INBOX_DIR, written[0]))
+
+    def test_attach_files_skips_a_missing_id(self):
+        session.INBOX_DIR = os.path.join(self.temp.name, "inbox")
+        gw = session.Gateway(self.base, "w", "s")
+        self.assertEqual(session.attach_files(gw, "cap", [{"name": "a.txt"}]), "cap")
 
 
 class EndToEndTest(unittest.TestCase):
