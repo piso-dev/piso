@@ -12,11 +12,14 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -117,8 +120,62 @@ type Message struct {
 	MessageID int64  `json:"message_id"`
 	Date      int64  `json:"date"`
 	Text      string `json:"text"`
+	Caption   string `json:"caption"`
 	Chat      Chat   `json:"chat"`
 	From      *User  `json:"from"`
+	// Document, Video and Photo are the attachments a user can send. Photo is
+	// a list because Telegram sends several sizes of the same image; the last
+	// one is the largest.
+	Document *File       `json:"document"`
+	Video    *File       `json:"video"`
+	Photo    []PhotoSize `json:"photo"`
+}
+
+// File is an attachment on an incoming message, or the getFile result.
+type File struct {
+	FileID       string `json:"file_id"`
+	FileUniqueID string `json:"file_unique_id"`
+	FileName     string `json:"file_name"`
+	MimeType     string `json:"mime_type"`
+	FileSize     int64  `json:"file_size"`
+	// FilePath is filled by getFile, not by the update.
+	FilePath string `json:"file_path"`
+}
+
+// PhotoSize is one size of a photo attachment.
+type PhotoSize struct {
+	FileID       string `json:"file_id"`
+	FileUniqueID string `json:"file_unique_id"`
+	FileSize     int64  `json:"file_size"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
+}
+
+// Attachment returns the file a message carries, if any: a document, a video
+// or the largest size of a photo. The name is what the chat shows; Telegram
+// gives videos and photos no file name, so a default is made from the kind.
+func (m *Message) Attachment() (kind string, file File, name string, ok bool) {
+	switch {
+	case m.Document != nil && m.Document.FileID != "":
+		name = m.Document.FileName
+		if name == "" {
+			name = "document"
+		}
+		return "document", *m.Document, name, true
+	case m.Video != nil && m.Video.FileID != "":
+		name = m.Video.FileName
+		if name == "" {
+			name = "video.mp4"
+		}
+		return "video", *m.Video, name, true
+	case len(m.Photo) > 0:
+		p := m.Photo[len(m.Photo)-1]
+		if p.FileID == "" {
+			return "", File{}, "", false
+		}
+		return "photo", File{FileID: p.FileID, FileUniqueID: p.FileUniqueID, FileSize: p.FileSize}, "photo.jpg", true
+	}
+	return "", File{}, "", false
 }
 
 // Chat is the conversation a message landed in.
@@ -173,6 +230,119 @@ func (c *Client) SendMessageID(ctx context.Context, token string, chatID int64, 
 	return m.MessageID, nil
 }
 
+// SendDocument uploads a file to a chat with sendDocument. It is a multipart
+// form rather than a url.Values form, because the Bot API takes the file as an
+// upload part. filename is what the chat shows; caption is optional and obeys
+// the same parse mode rule as SendMessage.
+func (c *Client) SendDocument(ctx context.Context, token string, chatID int64, filename string, content []byte, caption string, parseMode ...string) error {
+	return c.sendUpload(ctx, token, "sendDocument", "document", chatID, filename, content, caption, parseMode...)
+}
+
+// SendVideo uploads a video with sendVideo, so Telegram shows it as a playable
+// video instead of a document attachment. The limits are the same as
+// SendDocument.
+func (c *Client) SendVideo(ctx context.Context, token string, chatID int64, filename string, content []byte, caption string, parseMode ...string) error {
+	return c.sendUpload(ctx, token, "sendVideo", "video", chatID, filename, content, caption, parseMode...)
+}
+
+// SendPhoto uploads a photo with sendPhoto, so Telegram shows it inline with a
+// preview. The Bot API caps a photo at 10 MB.
+func (c *Client) SendPhoto(ctx context.Context, token string, chatID int64, filename string, content []byte, caption string, parseMode ...string) error {
+	return c.sendUpload(ctx, token, "sendPhoto", "photo", chatID, filename, content, caption, parseMode...)
+}
+
+// sendUpload is the shared multipart upload for sendDocument, sendVideo and
+// sendPhoto. field is the form part name the Bot API expects for the file.
+func (c *Client) sendUpload(ctx context.Context, token, method, field string, chatID int64, filename string, content []byte, caption string, parseMode ...string) error {
+	if !TokenPattern.MatchString(token) {
+		return &APIError{Code: 401, Description: "malformed bot token"}
+	}
+	if filename == "" {
+		filename = "file"
+	}
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("chat_id", strconv.FormatInt(chatID, 10))
+	if caption != "" {
+		_ = mw.WriteField("caption", caption)
+		if len(parseMode) > 0 && parseMode[0] == "HTML" {
+			_ = mw.WriteField("parse_mode", "HTML")
+		}
+	}
+	part, err := mw.CreateFormFile(field, filename)
+	if err != nil {
+		return ErrNoResponse
+	}
+	if _, err := part.Write(content); err != nil {
+		return ErrNoResponse
+	}
+	if err := mw.Close(); err != nil {
+		return ErrNoResponse
+	}
+	base := c.Base
+	if base == "" {
+		base = APIBase
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		base+"/bot"+token+"/"+method, &buf)
+	if err != nil {
+		return ErrNoResponse
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	return c.do(req)
+}
+
+// GetFile asks the Bot API where a file lives so DownloadFile can fetch it.
+func (c *Client) GetFile(ctx context.Context, token, fileID string) (File, error) {
+	return call[File](ctx, c, token, "getFile", url.Values{"file_id": {fileID}})
+}
+
+// DownloadFile fetches a file's bytes from the Bot API file endpoint. filePath
+// comes from GetFile and is checked so it cannot escape the bot's file prefix.
+func (c *Client) DownloadFile(ctx context.Context, token, filePath string) ([]byte, error) {
+	return c.DownloadFileLimit(ctx, token, filePath, 20<<20)
+}
+
+// DownloadFileLimit is DownloadFile with a caller-chosen size cap. The Bot API
+// serves files up to 20 MB, so the default cap is that limit.
+func (c *Client) DownloadFileLimit(ctx context.Context, token, filePath string, limit int64) ([]byte, error) {
+	if !TokenPattern.MatchString(token) {
+		return nil, &APIError{Code: 401, Description: "malformed bot token"}
+	}
+	if filePath == "" || strings.Contains(filePath, "..") || strings.HasPrefix(filePath, "/") {
+		return nil, ErrNoResponse
+	}
+	base := c.Base
+	if base == "" {
+		base = APIBase
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		base+"/file/bot"+token+"/"+filePath, nil)
+	if err != nil {
+		return nil, ErrNoResponse
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		log.Printf("telegram: download: %v", err)
+		return nil, ErrNoResponse
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, ErrNoResponse
+	}
+	if limit <= 0 {
+		limit = 20 << 20
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, ErrNoResponse
+	}
+	if int64(len(raw)) > limit {
+		return nil, ErrNoResponse
+	}
+	return raw, nil
+}
+
 // EditMessageText rewrites a message the bot already sent, which is how one
 // activity line follows a turn instead of one message per tool call.
 func (c *Client) EditMessageText(ctx context.Context, token string, chatID, messageID int64, text string, parseMode ...string) error {
@@ -216,8 +386,21 @@ func call[T any](ctx context.Context, c *Client, token, method string, form url.
 		return zero, ErrNoResponse
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return do[T](c, req)
+}
+
+// do sends one Bot API request and decodes its envelope. It is shared by the
+// form-encoded and multipart methods so both sanitize errors the same way.
+func (c *Client) do(req *http.Request) error {
+	_, err := do[bool](c, req)
+	return err
+}
+
+func do[T any](c *Client, req *http.Request) (T, error) {
+	var zero T
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
+		log.Printf("telegram: %v", err)
 		return zero, ErrNoResponse
 	}
 	defer resp.Body.Close()

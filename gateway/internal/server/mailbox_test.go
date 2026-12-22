@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -266,5 +267,174 @@ func TestStatusRequiresTheSupervisor(t *testing.T) {
 		map[string]any{"worker": mailWorker, "chatId": 9, "text": "working"})
 	if w.Code != 409 {
 		t.Fatalf("want 409, got %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestFileUploadsToAllowedChat(t *testing.T) {
+	s := testServer(t)
+	setLiveSupervisor(t, s, mailWorker)
+	if err := s.Store.AddSecret(store.SecretRec{
+		ID: "sec_bot", Name: "Telegram bot", Kind: model.SecretKindTelegram,
+		GatewayOnly: true, Value: botToken, CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Store.UpsertTelegramUser(store.TelegramUser{UserID: 9, ChatID: 9, ClaimedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	var method, gotName, gotChat, gotCaption string
+	var gotBody string
+	s.Telegram.HTTP = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method = r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Errorf("not multipart: %v", err)
+			w.WriteHeader(500)
+			return
+		}
+		gotChat = r.FormValue("chat_id")
+		gotCaption = r.FormValue("caption")
+		f, h, _ := r.FormFile("document")
+		if f != nil {
+			buf := make([]byte, 64)
+			n, _ := f.Read(buf)
+			gotBody = string(buf[:n])
+			gotName = h.Filename
+			f.Close()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+	})}}
+
+	var buf strings.Builder
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("worker", mailWorker)
+	_ = mw.WriteField("chatId", "9")
+	_ = mw.WriteField("caption", "report")
+	part, _ := mw.CreateFormFile("file", "report.txt")
+	_, _ = part.Write([]byte("hello file"))
+	_ = mw.Close()
+	req := httptest.NewRequest("POST", "/api/v1/worker/file", strings.NewReader(buf.String()))
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	s.WorkerHandler().ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("file %d %s", rec.Code, rec.Body.String())
+	}
+	if method != "sendDocument" || gotName != "report.txt" || gotChat != "9" || gotCaption != "report" || gotBody != "hello file" {
+		t.Fatalf("method=%q name=%q chat=%q caption=%q body=%q", method, gotName, gotChat, gotCaption, gotBody)
+	}
+}
+
+func TestFileKindPicksTheBotAPIMethod(t *testing.T) {
+	for _, tc := range []struct{ kind, name, want string }{
+		{"", "clip.mp4", "video"},
+		{"", "photo.JPG", "photo"},
+		{"", "report.pdf", "document"},
+		{"video", "clip.bin", "video"},
+		{"photo", "clip.bin", "photo"},
+		{"document", "clip.mp4", "document"},
+	} {
+		if got := telegramFileKind(tc.kind, tc.name); got != tc.want {
+			t.Fatalf("kind=%q name=%q: got %q want %q", tc.kind, tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestFileUploadsVideoWithSendVideo(t *testing.T) {
+	s := testServer(t)
+	setLiveSupervisor(t, s, mailWorker)
+	if err := s.Store.AddSecret(store.SecretRec{
+		ID: "sec_bot", Name: "Telegram bot", Kind: model.SecretKindTelegram,
+		GatewayOnly: true, Value: botToken, CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Store.UpsertTelegramUser(store.TelegramUser{UserID: 9, ChatID: 9, ClaimedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	var gotMethod, gotField string
+	s.Telegram.HTTP = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		_ = r.ParseMultipartForm(1 << 20)
+		if _, _, err := r.FormFile("video"); err == nil {
+			gotField = "video"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+	})}}
+
+	var buf strings.Builder
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("worker", mailWorker)
+	_ = mw.WriteField("chatId", "9")
+	part, _ := mw.CreateFormFile("file", "clip.mp4")
+	_, _ = part.Write([]byte("fake mp4"))
+	_ = mw.Close()
+	req := httptest.NewRequest("POST", "/api/v1/worker/file", strings.NewReader(buf.String()))
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	s.WorkerHandler().ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("file %d %s", rec.Code, rec.Body.String())
+	}
+	if gotMethod != "sendVideo" || gotField != "video" {
+		t.Fatalf("method=%q field=%q", gotMethod, gotField)
+	}
+}
+
+func TestInboundFileIsQueuedForTheWorker(t *testing.T) {
+	s := testServer(t)
+	s.attachTelegramMailbox()
+	setLiveSupervisor(t, s, mailWorker)
+	if err := s.Store.AddSecret(store.SecretRec{
+		ID: "sec_bot", Name: "Telegram bot", Kind: model.SecretKindTelegram,
+		GatewayOnly: true, Value: botToken, CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Store.UpsertTelegramUser(store.TelegramUser{UserID: 9, ChatID: 9, ClaimedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	s.Telegram.HTTP = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getFile"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"file_id":"f1","file_path":"documents/a.txt"}}`))
+		case strings.Contains(r.URL.Path, "/file/bot"):
+			_, _ = w.Write([]byte("hello from telegram"))
+		default:
+			w.WriteHeader(500)
+		}
+	})}}
+	msg := telegram.Message{
+		Chat: telegram.Chat{ID: 9, Type: "private"}, From: &telegram.User{ID: 9},
+		Caption:  "look at this",
+		Document: &telegram.File{FileID: "f1", FileName: "a.txt"},
+	}
+	// Deliver is the real entry point: the long poll calls it, and it is what
+	// fetches a file. Handle alone only sees text, so a file sent here would
+	// never be downloaded.
+	done := make(chan error, 1)
+	go func() {
+		s.Telegram.Deliver(context.Background(), telegram.NewClient(s.Telegram.HTTP), botToken, telegram.Update{Message: &msg})
+		t.Logf("deliver returned")
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Deliver did not return; it may be waiting on the bot API")
+	}
+	mail := s.Store.Mail()
+	if len(mail) != 1 {
+		t.Fatalf("mailbox %+v", mail)
+	}
+	if len(mail[0].Files) != 1 || mail[0].Files[0].Name != "a.txt" {
+		t.Fatalf("files %+v", mail[0].Files)
+	}
+	if mail[0].Text != "look at this" {
+		t.Fatalf("text %q", mail[0].Text)
 	}
 }

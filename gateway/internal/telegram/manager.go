@@ -115,6 +115,10 @@ type Manager struct {
 	// HTTP is the outbound client. Nil means http.DefaultClient, which is the
 	// production case: the gateway reaches Telegram directly.
 	HTTP *http.Client
+	// InboundFile, when set, receives a file a user sends to the bot: the
+	// manager downloads it with the bot token and hands the bytes over. Nil
+	// means attachments are ignored, as before.
+	InboundFile func(ctx context.Context, msg Message, kind, name string, content []byte) error
 	// Handle delivers an authorized message. Nil means no worker is attached
 	// yet, and the manager answers with an acknowledgement instead, so the
 	// front door can be verified end to end before delivery is wired in.
@@ -427,7 +431,7 @@ func (m *Manager) session(ctx context.Context, rec store.SecretRec, grant LeaseG
 			return err
 		}
 		for i := range updates {
-			m.deliver(sctx, c, token, updates[i])
+			m.Deliver(sctx, c, token, updates[i])
 		}
 		if n := len(updates); n > 0 {
 			// Updates arrive in ascending order, so the last one plus one
@@ -446,10 +450,10 @@ func (m *Manager) session(ctx context.Context, rec store.SecretRec, grant LeaseG
 	}
 }
 
-// deliver routes one update. It never returns an error: the cursor must keep
+// Deliver routes one update. It never returns an error: the cursor must keep
 // moving, because an update left unacknowledged is redelivered forever and
 // turns the long poll into a busy loop.
-func (m *Manager) deliver(ctx context.Context, c *Client, token string, u Update) {
+func (m *Manager) Deliver(ctx context.Context, c *Client, token string, u Update) {
 	msg := u.Message
 	if msg == nil || msg.From == nil || msg.From.IsBot {
 		return
@@ -461,6 +465,9 @@ func (m *Manager) deliver(ctx context.Context, c *Client, token string, u Update
 		return
 	}
 	text := strings.TrimSpace(msg.Text)
+	if text == "" {
+		text = strings.TrimSpace(msg.Caption)
+	}
 	userID := msg.From.ID
 
 	if code, ok := claimCode(text); ok {
@@ -481,6 +488,21 @@ func (m *Manager) deliver(ctx context.Context, c *Client, token string, u Update
 		return
 	}
 	m.refresh(ctx, userID, msg.From)
+	// A file is queued by the download itself, so the message is not handed on
+	// again: an echo would warn about "empty text" for every file. A failure is
+	// still reported to the user, because the download is where it happens and
+	// nothing downstream would otherwise notice.
+	if kind, file, name, ok := msg.Attachment(); ok && m.InboundFile != nil {
+		if err := m.ReceiveFile(ctx, token, *msg, kind, file, name); err != nil {
+			log.Printf("telegram: inbound file: %v", err)
+			if errors.Is(err, ErrNoRecipient) {
+				m.reply(ctx, c, token, msg.Chat.ID, noWorkerMessage)
+			} else {
+				m.reply(ctx, c, token, msg.Chat.ID, "That file could not be received.")
+			}
+		}
+		return
+	}
 	if m.Handle == nil {
 		m.reply(ctx, c, token, msg.Chat.ID, noWorkerMessage)
 		return
@@ -542,6 +564,25 @@ func (m *Manager) reply(ctx context.Context, c *Client, token string, chatID int
 	}
 }
 
+// receiveFile downloads an attachment a user sent and hands it to InboundFile.
+// The Bot API caps a bot's getFile download at 20 MB, so a larger file is
+// refused with a reply instead of a silent drop.
+func (m *Manager) ReceiveFile(ctx context.Context, token string, msg Message, kind string, file File, name string) error {
+	c := NewClient(m.HTTP)
+	info, err := c.GetFile(ctx, token, file.FileID)
+	if err != nil {
+		return err
+	}
+	if info.FilePath == "" {
+		return errors.New("telegram returned no file path")
+	}
+	content, err := c.DownloadFileLimit(ctx, token, info.FilePath, 20<<20)
+	if err != nil {
+		return err
+	}
+	return m.InboundFile(ctx, msg, kind, name, content)
+}
+
 // SendText posts a message to a chat. It is how a worker's reply reaches
 // Telegram: the worker never holds the token, so it hands the text to the
 // gateway and the gateway sends it. Callers restrict the chat to the
@@ -552,6 +593,34 @@ func (m *Manager) SendText(ctx context.Context, chatID int64, text string, parse
 		return errors.New("no telegram bot token is stored")
 	}
 	return NewClient(m.HTTP).SendMessage(ctx, rec.Value, chatID, text, parseMode...)
+}
+
+// SendDocument uploads a file to a chat with the bot token. Callers restrict
+// the chat to the allow-list, the same as SendText.
+func (m *Manager) SendDocument(ctx context.Context, chatID int64, filename string, content []byte, caption string, parseMode ...string) error {
+	rec, ok := m.bot()
+	if !ok {
+		return errors.New("no telegram bot token is stored")
+	}
+	return NewClient(m.HTTP).SendDocument(ctx, rec.Value, chatID, filename, content, caption, parseMode...)
+}
+
+// SendVideo uploads a video to a chat with the bot token.
+func (m *Manager) SendVideo(ctx context.Context, chatID int64, filename string, content []byte, caption string, parseMode ...string) error {
+	rec, ok := m.bot()
+	if !ok {
+		return errors.New("no telegram bot token is stored")
+	}
+	return NewClient(m.HTTP).SendVideo(ctx, rec.Value, chatID, filename, content, caption, parseMode...)
+}
+
+// SendPhoto uploads a photo to a chat with the bot token.
+func (m *Manager) SendPhoto(ctx context.Context, chatID int64, filename string, content []byte, caption string, parseMode ...string) error {
+	rec, ok := m.bot()
+	if !ok {
+		return errors.New("no telegram bot token is stored")
+	}
+	return NewClient(m.HTTP).SendPhoto(ctx, rec.Value, chatID, filename, content, caption, parseMode...)
 }
 
 // SendStatus writes one chat's live activity line and returns the id to edit on

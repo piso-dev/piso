@@ -50,6 +50,7 @@ func (s *Server) WorkerHandler() http.Handler {
 	mux.HandleFunc("GET /api/v1/worker/messages", s.handleWorkerGetMessages)
 	mux.HandleFunc("POST /api/v1/worker/messages/ack", s.handleWorkerAckMessages)
 	mux.HandleFunc("POST /api/v1/worker/reply", s.handleWorkerReply)
+	mux.HandleFunc("POST /api/v1/worker/file", s.handleWorkerFile)
 	mux.HandleFunc("POST /api/v1/worker/status", s.handleWorkerStatus)
 	mux.HandleFunc("GET /api/v1/worker/nudges", s.handleWorkerGetNudges)
 	mux.HandleFunc("POST /api/v1/worker/nudges/ack", s.handleWorkerAckNudges)
@@ -187,8 +188,10 @@ func (s *Server) handleWorkerPostPorts(w http.ResponseWriter, r *http.Request) {
 	}
 	// A registered worker's source IP must match the reported identity.
 	if reg, ok := s.Store.WorkerByIP(requestIP(r)); ok && reg.Name != in.Worker {
-		identityMismatch(w, r, reg, in.Worker, in.Slug)
-		return
+		if self, ok := s.Store.WorkerByName(in.Worker); !ok || !workerHasIP(self, requestIP(r)) {
+			identityMismatch(w, r, reg, in.Worker, in.Slug)
+			return
+		}
 	}
 	ports := make([]int, 0, len(in.Ports))
 	unreachable := make([]store.UnreachablePort, 0, len(in.Ports))
@@ -284,6 +287,19 @@ func (s *Server) handleWorkerCheckin(w http.ResponseWriter, r *http.Request) {
 		s.writeCheckinOK(w, reg) // already registered correctly; nothing to heal
 		return
 	}
+	// A shared vpc address (several workers behind one IP) has no single
+	// owner: when the caller's own record already lists this IP, the checkin
+	// is a no-op for the caller and must not steal the address from the
+	// other workers that share it. A different slug for the same name is
+	// still a spoof.
+	if self, selfOK := s.Store.WorkerByIPAmong(in.Worker, ip); selfOK {
+		if self.Slug != in.Slug {
+			identityMismatch(w, r, self, in.Worker, in.Slug)
+			return
+		}
+		s.writeCheckinOK(w, self)
+		return
+	}
 	// Same container name with a different slug is a real spoof — reject.
 	// A *different* name at this IP is Docker reusing the address after the
 	// previous occupant left; the source IP is the occupant (vpc cannot
@@ -292,8 +308,9 @@ func (s *Server) handleWorkerCheckin(w http.ResponseWriter, r *http.Request) {
 		identityMismatch(w, r, reg, in.Worker, in.Slug)
 		return
 	}
-	// IP unclaimed: append it to this worker's record, keeping any existing
-	// IPs (UpsertWorker replaces the IP set keyed by name, so merge first).
+	// IP unclaimed, or claimed by another worker that shares this address:
+	// append it to this worker's record, keeping any existing IPs
+	// (UpsertWorker replaces the IP set keyed by name, so merge first).
 	rec := store.WorkerRec{Name: in.Worker, Slug: in.Slug, IPs: make([]string, 0, 4)}
 	if existing, ok := s.Store.WorkerByName(in.Worker); ok {
 		rec.Dir = existing.Dir
@@ -309,6 +326,16 @@ func (s *Server) handleWorkerCheckin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
+	}
+	// A shared vpc address (several workers behind one IP) must stay listed
+	// for the previous owner too: UpsertWorker strips the IP from every other
+	// record, which would 403 them on their next call. AddWorkerIP puts it
+	// back without stripping it from this worker again.
+	if regOK && reg.Name != in.Worker {
+		if _, err := s.Store.AddWorkerIP(reg.Name, ip); err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
 	}
 	s.writeCheckinOK(w, out)
 }
@@ -446,8 +473,10 @@ func (s *Server) handleWorkerPostActivity(w http.ResponseWriter, r *http.Request
 	}
 	// A registered worker's source IP must match the reported identity.
 	if reg, ok := s.Store.WorkerByIP(requestIP(r)); ok && (reg.Name != in.Worker || reg.Slug != in.Slug) {
-		identityMismatch(w, r, reg, in.Worker, in.Slug)
-		return
+		if self, ok := s.Store.WorkerByName(in.Worker); !ok || !workerHasIP(self, requestIP(r)) || self.Slug != in.Slug {
+			identityMismatch(w, r, reg, in.Worker, in.Slug)
+			return
+		}
 	}
 	a := store.Activity{
 		Worker: in.Worker, Slug: in.Slug, Kind: in.Kind,
@@ -476,8 +505,10 @@ func (s *Server) handleWorkerCapabilities(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if reg, ok := s.Store.WorkerByIP(requestIP(r)); ok && reg.Name != worker {
-		identityMismatch(w, r, reg, worker, "")
-		return
+		if self, ok := s.Store.WorkerByName(worker); !ok || !workerHasIP(self, requestIP(r)) {
+			identityMismatch(w, r, reg, worker, "")
+			return
+		}
 	}
 	internet := true
 	slug := slugFromWorker(worker)
@@ -655,8 +686,10 @@ func (s *Server) handleWorkerGetActivities(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if reg, ok := s.Store.WorkerByIP(requestIP(r)); ok && reg.Name != worker {
-		identityMismatch(w, r, reg, worker, "")
-		return
+		if self, ok := s.Store.WorkerByName(worker); !ok || !workerHasIP(self, requestIP(r)) {
+			identityMismatch(w, r, reg, worker, "")
+			return
+		}
 	}
 	callerSlug := slugFromWorker(worker)
 	if reg, ok := s.Store.WorkerByName(worker); ok && reg.Slug != "" {
@@ -762,8 +795,10 @@ func (s *Server) handleWorkerRevokeActivity(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if reg, ok := s.Store.WorkerByIP(requestIP(r)); ok && reg.Name != in.Worker {
-		identityMismatch(w, r, reg, in.Worker, "")
-		return
+		if self, ok := s.Store.WorkerByName(in.Worker); !ok || !workerHasIP(self, requestIP(r)) {
+			identityMismatch(w, r, reg, in.Worker, "")
+			return
+		}
 	}
 	deleted, err := s.Store.DeleteOwnActivity(in.ID, in.Worker)
 	if err != nil {

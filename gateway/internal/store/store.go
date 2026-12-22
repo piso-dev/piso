@@ -1559,6 +1559,33 @@ func (s *Store) UpsertWorker(rec WorkerRec) (WorkerRec, error) {
 	return rec, nil
 }
 
+// AddWorkerIP appends ip to the named worker's IP set without stealing it
+// from other workers. UpsertWorker makes IPs exclusive, so a shared vpc
+// address (several workers behind one IP) needs this to stay listed for every
+// worker that reports it.
+func (s *Store) AddWorkerIP(name, ip string) (WorkerRec, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, r := range s.state.Workers {
+		if r.Name != name {
+			continue
+		}
+		for _, wip := range r.IPs {
+			if wip == ip {
+				return r, nil
+			}
+		}
+		r.IPs = append(append([]string{}, r.IPs...), ip)
+		r.UpdatedAt = time.Now().UTC()
+		s.state.Workers[i] = r
+		if err := s.save(); err != nil {
+			return WorkerRec{}, err
+		}
+		return r, nil
+	}
+	return WorkerRec{}, fmt.Errorf("worker %s not found", name)
+}
+
 // WorkerByIP returns the worker whose vpc IPs include ip (exact string match).
 func (s *Store) WorkerByIP(ip string) (WorkerRec, bool) {
 	s.mu.RLock()
@@ -1581,6 +1608,26 @@ func (s *Store) WorkerByName(name string) (WorkerRec, bool) {
 		if r.Name == name {
 			return r, true
 		}
+	}
+	return WorkerRec{}, false
+}
+
+// WorkerByIPAmong returns the worker named name when its IPs include ip. A
+// shared vpc address (several workers behind one IP) has no single owner, so
+// a caller that names its own worker must check its own record.
+func (s *Store) WorkerByIPAmong(name, ip string) (WorkerRec, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, r := range s.state.Workers {
+		if r.Name != name {
+			continue
+		}
+		for _, wip := range r.IPs {
+			if wip == ip {
+				return r, true
+			}
+		}
+		return WorkerRec{}, false
 	}
 	return WorkerRec{}, false
 }

@@ -21,16 +21,26 @@ const (
 // It is the durable queue between the poller (which owns the Telegram cursor)
 // and the worker (which may be absent, restarting, or busy).
 type MailMessage struct {
-	ID       string    `json:"id"`
-	ChatID   int64     `json:"chatId"`
-	UserID   int64     `json:"userId,omitempty"`
-	Text     string    `json:"text"`
-	State    MailState `json:"state"`
-	Received time.Time `json:"receivedAt"`
+	ID     string `json:"id"`
+	ChatID int64  `json:"chatId"`
+	UserID int64  `json:"userId,omitempty"`
+	Text   string `json:"text"`
+	// Files are attachments the user sent with the message. Content is the
+	// base64-encoded bytes, because the mailbox lives in state.json.
+	Files    []MailFile `json:"files,omitempty"`
+	State    MailState  `json:"state"`
+	Received time.Time  `json:"receivedAt"`
 	// DeliveredAt bounds the at-least-once redelivery window.
 	DeliveredAt time.Time `json:"deliveredAt,omitempty"`
 	// Attempts counts redeliveries, so a message that keeps failing is visible.
 	Attempts int `json:"attempts,omitempty"`
+}
+
+// MailFile is one attachment on an inbound message.
+type MailFile struct {
+	Name    string `json:"name"`
+	Kind    string `json:"kind"`
+	Content string `json:"content"`
 }
 
 const (

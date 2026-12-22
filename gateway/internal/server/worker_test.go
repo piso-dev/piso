@@ -88,7 +88,9 @@ func TestWorkerCheckinAppendsExistingIPs(t *testing.T) {
 }
 
 // Docker reuses vpc IPs. A checkin from an IP still registered to another
-// worker steals it so activity POSTs stop 403ing. Source IP is occupancy.
+// worker gives the address to the new worker so activity POSTs stop 403ing.
+// The address is shared: the previous owner keeps it, because several
+// workers can sit behind one vpc IP.
 func TestWorkerCheckinStealsReusedIP(t *testing.T) {
 	s := testServer(t)
 	if w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/workers", map[string]any{
@@ -101,15 +103,13 @@ func TestWorkerCheckinStealsReusedIP(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("reused-IP checkin %d %s", w.Code, w.Body.String())
 	}
-	rec, ok := s.Store.WorkerByIP("192.168.107.50")
-	if !ok || rec.Name != "piso-worker-other" || rec.Slug != "other" {
-		t.Fatalf("expected steal, got %+v ok=%v", rec, ok)
+	other, ok := s.Store.WorkerByName("piso-worker-other")
+	if !ok || other.Slug != "other" || !strings.Contains(strings.Join(other.IPs, ","), "192.168.107.50") {
+		t.Fatalf("expected new worker to hold IP, got %+v ok=%v", other, ok)
 	}
 	old, _ := s.Store.WorkerByName("piso-worker-demo")
-	for _, ip := range old.IPs {
-		if ip == "192.168.107.50" {
-			t.Fatalf("previous owner still has IP: %+v", old)
-		}
+	if !strings.Contains(strings.Join(old.IPs, ","), "192.168.107.50") {
+		t.Fatalf("previous owner lost shared IP: %+v", old)
 	}
 }
 
@@ -262,5 +262,60 @@ func TestWorkerCheckinValidation(t *testing.T) {
 	// name passes, but a slug *derived* from it is empty → 400
 	if w := postCheckin(t, wh, "", "piso-worker-", ""); w.Code != 400 {
 		t.Fatalf("bad derived slug %d", w.Code)
+	}
+}
+
+// Two workers can share one vpc address: piso-worker-monitor and
+// piso-worker-budget-v1 both register from 192.168.117.2. UpsertWorker makes
+// IPs exclusive, so whichever registered last owns the address and the other
+// used to get 403 identity mismatch on every call. A caller whose own record
+// lists its source IP is acting as itself and must be accepted on every
+// identity-checked route.
+func TestSharedIPWorkersAreBothAccepted(t *testing.T) {
+	s := testServer(t)
+	const ip = "192.168.117.2"
+	if w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/workers", map[string]any{
+		"name": "piso-worker-monitor", "slug": "monitor", "ips": []string{ip},
+	}); w.Code != 200 {
+		t.Fatalf("register monitor %d %s", w.Code, w.Body.String())
+	}
+	if w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/workers", map[string]any{
+		"name": "piso-worker-budget-v1", "slug": "budget-v1", "ips": []string{ip},
+	}); w.Code != 200 {
+		t.Fatalf("register budget %d %s", w.Code, w.Body.String())
+	}
+	// UpsertWorker strips the shared IP from the previous owner, so the
+	// monitor's own record no longer lists it — the checkin path re-adds it.
+	wh := s.WorkerHandler()
+	if w := postCheckin(t, wh, ip, "piso-worker-monitor", "monitor"); w.Code != 200 {
+		t.Fatalf("monitor checkin %d %s", w.Code, w.Body.String())
+	}
+	// The checkin steal took the address back from budget-v1; its next
+	// checkin re-claims it, which is what the fleet does on every boot.
+	if w := postCheckin(t, wh, ip, "piso-worker-budget-v1", "budget-v1"); w.Code != 200 {
+		t.Fatalf("budget checkin %d %s", w.Code, w.Body.String())
+	}
+	// Both records must now list the shared address.
+	for _, name := range []string{"piso-worker-monitor", "piso-worker-budget-v1"} {
+		rec, ok := s.Store.WorkerByName(name)
+		if !ok || !workerHasIP(rec, ip) {
+			t.Fatalf("%s lost the shared IP: %+v", name, rec.IPs)
+		}
+	}
+	// Both names now claim the shared address; neither may 403.
+	for _, name := range []string{"piso-worker-monitor", "piso-worker-budget-v1"} {
+		w := getFrom(t, wh, ip, "/api/v1/worker/capabilities?worker="+name)
+		if w.Code != 200 {
+			t.Fatalf("capabilities for %s: %d %s", name, w.Code, w.Body.String())
+		}
+	}
+	// A third worker that does NOT list the IP is still rejected.
+	if w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/workers", map[string]any{
+		"name": "piso-worker-other", "slug": "other", "ips": []string{"192.168.117.9"},
+	}); w.Code != 200 {
+		t.Fatalf("register other %d %s", w.Code, w.Body.String())
+	}
+	if w := getFrom(t, wh, ip, "/api/v1/worker/capabilities?worker=piso-worker-other"); w.Code != 403 {
+		t.Fatalf("unrelated worker should 403: %d %s", w.Code, w.Body.String())
 	}
 }

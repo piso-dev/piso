@@ -104,3 +104,79 @@ func TestNonEnvelopeBodyIsErrNoResponse(t *testing.T) {
 		t.Fatalf("want ErrNoResponse, got %v", err)
 	}
 }
+
+func TestUploadMethodsUseTheirBotAPIFields(t *testing.T) {
+	for _, tc := range []struct {
+		method, field string
+		send          func(*Client, context.Context, string, int64, string, []byte, string, ...string) error
+	}{
+		{"sendDocument", "document", (*Client).SendDocument},
+		{"sendVideo", "video", (*Client).SendVideo},
+		{"sendPhoto", "photo", (*Client).SendPhoto},
+	} {
+		var gotPath, gotField, gotName, gotCaption string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			_ = r.ParseMultipartForm(1 << 20)
+			gotCaption = r.FormValue("caption")
+			f, h, err := r.FormFile(tc.field)
+			if err != nil {
+				t.Errorf("%s: form file %q: %v", tc.method, tc.field, err)
+			} else {
+				gotName = h.Filename
+				gotField = tc.field
+				f.Close()
+			}
+			io.WriteString(w, `{"ok":true,"result":true}`)
+		}))
+		c := NewClient(ts.Client())
+		c.Base = ts.URL
+		if err := tc.send(c, context.Background(), goodToken, 7, "clip.bin", []byte("data"), "cap"); err != nil {
+			t.Fatalf("%s: %v", tc.method, err)
+		}
+		ts.Close()
+		if gotPath != "/bot"+goodToken+"/"+tc.method || gotField != tc.field || gotName != "clip.bin" || gotCaption != "cap" {
+			t.Fatalf("%s: path=%q field=%q name=%q caption=%q", tc.method, gotPath, gotField, gotName, gotCaption)
+		}
+	}
+}
+
+func TestAttachmentPicksTheLargestPhotoAndNamesTheFile(t *testing.T) {
+	msg := Message{Photo: []PhotoSize{{FileID: "small"}, {FileID: "large"}}}
+	kind, file, name, ok := msg.Attachment()
+	if !ok || kind != "photo" || file.FileID != "large" || name != "photo.jpg" {
+		t.Fatalf("kind=%q file=%+v name=%q ok=%v", kind, file, name, ok)
+	}
+	doc := Message{Document: &File{FileID: "d", FileName: "report.pdf"}}
+	if kind, _, name, ok := doc.Attachment(); !ok || kind != "document" || name != "report.pdf" {
+		t.Fatalf("document: kind=%q name=%q ok=%v", kind, name, ok)
+	}
+	vid := Message{Video: &File{FileID: "v"}}
+	if kind, _, name, ok := vid.Attachment(); !ok || kind != "video" || name != "video.mp4" {
+		t.Fatalf("video: kind=%q name=%q ok=%v", kind, name, ok)
+	}
+	if _, _, _, ok := (&Message{Text: "hi"}).Attachment(); ok {
+		t.Fatal("a text message has no attachment")
+	}
+}
+
+func TestDownloadFileFetchesFromTheFileEndpoint(t *testing.T) {
+	var path string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		w.Write([]byte("file bytes"))
+	}))
+	defer ts.Close()
+	c := NewClient(ts.Client())
+	c.Base = ts.URL
+	raw, err := c.DownloadFile(context.Background(), goodToken, "documents/file_1.pdf")
+	if err != nil || string(raw) != "file bytes" {
+		t.Fatalf("raw=%q err=%v", raw, err)
+	}
+	if path != "/file/bot"+goodToken+"/documents/file_1.pdf" {
+		t.Fatalf("path %q", path)
+	}
+	if _, err := c.DownloadFile(context.Background(), goodToken, "../etc/passwd"); err == nil {
+		t.Fatal("a path escape must be refused")
+	}
+}
