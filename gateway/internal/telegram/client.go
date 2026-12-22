@@ -22,9 +22,11 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -40,16 +42,45 @@ var TokenPattern = regexp.MustCompile(`^[0-9]{5,}:[A-Za-z0-9_-]{30,}$`)
 // no detail, for the reason in the package comment.
 var ErrNoResponse = errors.New("telegram did not return a Bot API response")
 
-// APIError is a rejection by the Bot API itself (ok:false). Description is
-// Telegram's own text ("Unauthorized", "Not Found"); it never contains the
-// token.
+// APIError is a rejection by the Bot API itself (ok:false), or a failure that
+// arrived with no Bot API envelope at all, labelled with what actually broke.
+// Description is Telegram's own text ("Unauthorized", "Not Found"), or the HTTP
+// status when no envelope came back. It never contains the token: a transport
+// error embeds the request URL, so the full cause goes to the gateway log and
+// only a summary is kept here.
 type APIError struct {
 	Code        int
 	Description string
 }
 
 func (e *APIError) Error() string {
-	return fmt.Sprintf("telegram: %s (error %d)", e.Description, e.Code)
+	desc := e.Description
+	if desc == "" {
+		desc = "no Bot API response"
+	}
+	return fmt.Sprintf("telegram: %s (error %d)", desc, e.Code)
+}
+
+// lastLog rate-limits the gateway log line. The token rides in the request URL,
+// so a line per failure would write it hundreds of times; once a minute is
+// enough to find the cause and short enough to read.
+var (
+	lastLogMu sync.Mutex
+	lastLog   time.Time
+)
+
+const logInterval = time.Minute
+
+// note writes a detail-free failure to the gateway log, at most once per
+// logInterval. A suppressed line is marked so a burst is never invisible.
+func note(format string, args ...any) {
+	lastLogMu.Lock()
+	defer lastLogMu.Unlock()
+	if time.Since(lastLog) < logInterval {
+		return
+	}
+	lastLog = time.Now()
+	log.Printf("telegram: "+format, args...)
 }
 
 // Bot is the getMe result.
@@ -86,13 +117,16 @@ type envelope[T any] struct {
 	Description string `json:"description"`
 }
 
-// ClientMessage renders err for a human. ErrNoResponse is already detail-free,
-// and an *APIError carries only Telegram's own text, so neither can echo the
-// token that rides in the request URL.
+// ClientMessage renders err for a human. It never echoes the token that rides
+// in the request URL: the description is Telegram's own text and a bare detail
+// is a status or a JSON syntax error, neither of which contains the URL.
 func ClientMessage(err error) string {
 	var api *APIError
 	if errors.As(err, &api) {
-		return api.Error()
+		if api.Code > 0 {
+			return fmt.Sprintf("%s (HTTP %d)", api.Description, api.Code)
+		}
+		return api.Description
 	}
 	return "Telegram is unreachable right now."
 }
@@ -323,22 +357,24 @@ func (c *Client) DownloadFileLimit(ctx context.Context, token, filePath string, 
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		log.Printf("telegram: download: %v", err)
+		note("download: %v", err)
 		return nil, ErrNoResponse
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, ErrNoResponse
+		note("download: %s", resp.Status)
+		return nil, &APIError{Code: resp.StatusCode, Description: resp.Status}
 	}
 	if limit <= 0 {
 		limit = 20 << 20
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return nil, ErrNoResponse
+		note("download: read: %v", err)
+		return nil, &APIError{Code: resp.StatusCode, Description: "read failed"}
 	}
 	if int64(len(raw)) > limit {
-		return nil, ErrNoResponse
+		return nil, &APIError{Code: http.StatusRequestEntityTooLarge, Description: fmt.Sprintf("file over %d bytes", limit)}
 	}
 	return raw, nil
 }
@@ -398,25 +434,36 @@ func (c *Client) do(req *http.Request) error {
 
 func do[T any](c *Client, req *http.Request) (T, error) {
 	var zero T
+	method := path.Base(req.URL.Path)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		log.Printf("telegram: %v", err)
-		return zero, ErrNoResponse
+		note("%s: transport: %v", method, err)
+		return zero, &APIError{Description: "transport failure"}
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return zero, ErrNoResponse
+		note("%s: read %s: %v", method, resp.Status, err)
+		return zero, &APIError{Code: resp.StatusCode, Description: "read failed"}
 	}
 	var env envelope[T]
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return zero, ErrNoResponse
+		// A non-envelope body is normally an HTTP error page, so the status and
+		// the head of the body carry the cause; the URL (and so the token) does
+		// not appear in a JSON syntax error.
+		clipped := raw
+		if len(clipped) > 200 {
+			clipped = clipped[:200]
+		}
+		note("%s: %s is not a Bot API envelope: %v: %q", method, resp.Status, err, clipped)
+		return zero, &APIError{Code: resp.StatusCode, Description: resp.Status + " (not a Bot API envelope)"}
 	}
 	if !env.OK {
 		desc := env.Description
 		if desc == "" {
-			desc = resp.Status
+			desc = resp.Status + " (not a Bot API envelope)"
 		}
+		note("%s: %s (error %d)", method, desc, env.ErrorCode)
 		return zero, &APIError{Code: env.ErrorCode, Description: desc}
 	}
 	return env.Result, nil

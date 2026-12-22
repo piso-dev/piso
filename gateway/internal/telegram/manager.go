@@ -52,6 +52,17 @@ const leaseRenew = LeaseTTL / 3
 // jittered so a fleet that lost a holder does not stampede the coordinator.
 const leaseRetry = 15 * time.Second
 
+// Inbound files are downloaded by a background pool, never by the update loop.
+// One slow or wedged file must delay only itself, not every later message.
+const (
+	// fileDownloadTimeout bounds one attachment download.
+	fileDownloadTimeout = 30 * time.Second
+	// fileDownloadWorkers and fileQueueDepth bound the pool, so a burst of
+	// attachments cannot grow without limit.
+	fileDownloadWorkers = 4
+	fileQueueDepth      = 16
+)
+
 // errLeaseLost ends a polling session when the coordinator stops granting this
 // gateway the lease: another gateway holds it now, so continuing to poll would
 // only make the two terminate each other's getUpdates.
@@ -140,11 +151,25 @@ type Manager struct {
 	status        Status
 	cancelSession context.CancelFunc
 	now           func() time.Time
+
+	// fileCh queues inbound attachments for the background download workers.
+	// The update loop only copies a reference here and moves on.
+	fileCh   chan fileJob
+	fileOnce sync.Once
+}
+
+// fileJob is one attachment queued for a background download.
+type fileJob struct {
+	token string
+	msg   Message
+	kind  string
+	file  File
+	name  string
 }
 
 // NewManager returns a manager over st. Nothing runs until Run is called.
 func NewManager(st *store.Store, h *http.Client) *Manager {
-	m := &Manager{Store: st, HTTP: h, now: time.Now}
+	m := &Manager{Store: st, HTTP: h, now: time.Now, fileCh: make(chan fileJob, fileQueueDepth)}
 	// The local front door reads this manager's clock, so a test that swaps now
 	// still controls claim expiry.
 	m.Local = NewLocalFrontDoor(st, m.clock)
@@ -488,18 +513,12 @@ func (m *Manager) Deliver(ctx context.Context, c *Client, token string, u Update
 		return
 	}
 	m.refresh(ctx, userID, msg.From)
-	// A file is queued by the download itself, so the message is not handed on
-	// again: an echo would warn about "empty text" for every file. A failure is
-	// still reported to the user, because the download is where it happens and
-	// nothing downstream would otherwise notice.
+	// A file is queued for a background download, so the update loop never waits
+	// on Telegram. The message is not handed on again: the queue entry already
+	// holds the bytes, and a failure is reported from the download worker.
 	if kind, file, name, ok := msg.Attachment(); ok && m.InboundFile != nil {
-		if err := m.ReceiveFile(ctx, token, *msg, kind, file, name); err != nil {
-			log.Printf("telegram: inbound file: %v", err)
-			if errors.Is(err, ErrNoRecipient) {
-				m.reply(ctx, c, token, msg.Chat.ID, noWorkerMessage)
-			} else {
-				m.reply(ctx, c, token, msg.Chat.ID, "That file could not be received.")
-			}
+		if !m.submitFile(fileJob{token: token, msg: *msg, kind: kind, file: file, name: name}) {
+			m.reply(ctx, c, token, msg.Chat.ID, "The file queue is full. Try again in a moment.")
 		}
 		return
 	}
@@ -581,6 +600,47 @@ func (m *Manager) ReceiveFile(ctx context.Context, token string, msg Message, ki
 		return err
 	}
 	return m.InboundFile(ctx, msg, kind, name, content)
+}
+
+// submitFile queues one attachment for download. It never blocks. A full queue
+// returns false, so the caller answers the chat instead of stalling the poller.
+func (m *Manager) submitFile(job fileJob) bool {
+	m.fileOnce.Do(func() {
+		for i := 0; i < fileDownloadWorkers; i++ {
+			go m.fileWorker()
+		}
+	})
+	select {
+	case m.fileCh <- job:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *Manager) fileWorker() {
+	for job := range m.fileCh {
+		m.downloadFile(job)
+	}
+}
+
+// downloadFile fetches one attachment and hands the bytes to InboundFile. It
+// runs off the update loop with its own deadline, so a slow download delays
+// only this file.
+func (m *Manager) downloadFile(job fileJob) {
+	ctx, cancel := context.WithTimeout(context.Background(), fileDownloadTimeout)
+	defer cancel()
+	c := NewClient(m.HTTP)
+	if err := m.ReceiveFile(ctx, job.token, job.msg, job.kind, job.file, job.name); err != nil {
+		log.Printf("telegram: inbound file: %v", err)
+		rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer rcancel()
+		if errors.Is(err, ErrNoRecipient) {
+			m.reply(rctx, c, job.token, job.msg.Chat.ID, noWorkerMessage)
+		} else {
+			m.reply(rctx, c, job.token, job.msg.Chat.ID, "That file could not be received.")
+		}
+	}
 }
 
 // SendText posts a message to a chat. It is how a worker's reply reaches

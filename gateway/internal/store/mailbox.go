@@ -3,6 +3,9 @@ package store
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -36,11 +39,14 @@ type MailMessage struct {
 	Attempts int `json:"attempts,omitempty"`
 }
 
-// MailFile is one attachment on an inbound message.
+// MailFile is one attachment on an inbound message. The bytes live on disk
+// (see SaveMailFile) and the mailbox keeps only this reference, so a state save
+// never carries the file body.
 type MailFile struct {
-	Name    string `json:"name"`
-	Kind    string `json:"kind"`
-	Content string `json:"content"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+	Size int64  `json:"size,omitempty"`
 }
 
 const (
@@ -58,6 +64,74 @@ func newMailID() string {
 		return time.Now().UTC().Format("20060102150405.000000000")
 	}
 	return hex.EncodeToString(b[:])
+}
+
+// NewMailFileID returns an opaque id for an on-disk mailbox attachment.
+func NewMailFileID() string { return newMailID() }
+
+// mailFilesDir is where mailbox attachments live: next to the state file, so a
+// backup of the config directory carries them, but outside state.json.
+func (s *Store) mailFilesDir() string {
+	return filepath.Join(filepath.Dir(s.path), "mailfiles")
+}
+
+// validMailID accepts only a 16-hex-digit id, so an id can never name a path
+// outside the mailfiles directory or a temporary fallback name.
+func validMailID(id string) bool {
+	if len(id) != 16 {
+		return false
+	}
+	for _, r := range id {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// SaveMailFile writes one attachment to disk. An invalid id is refused, so the
+// write can only land inside the mailfiles directory.
+func (s *Store) SaveMailFile(id string, data []byte) error {
+	if !validMailID(id) {
+		return fmt.Errorf("mail file: bad id")
+	}
+	dir := s.mailFilesDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, id), data, 0o600)
+}
+
+// ReadMailFile returns an attachment's bytes.
+func (s *Store) ReadMailFile(id string) ([]byte, error) {
+	if !validMailID(id) {
+		return nil, fmt.Errorf("mail file: bad id")
+	}
+	return os.ReadFile(filepath.Join(s.mailFilesDir(), id))
+}
+
+// DeleteMailFile removes an attachment. A missing file is not an error: the
+// worker may already have fetched it, or a previous ack may have removed it.
+func (s *Store) DeleteMailFile(id string) {
+	if !validMailID(id) {
+		return
+	}
+	_ = os.Remove(filepath.Join(s.mailFilesDir(), id))
+}
+
+// MailFileByID finds an attachment in the mailbox and the message that owns it,
+// so the fetch route can check the owning chat against the allow-list.
+func (s *Store) MailFileByID(id string) (MailFile, MailMessage, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, m := range s.state.Mailbox {
+		for _, f := range m.Files {
+			if f.ID == id {
+				return f, m, true
+			}
+		}
+	}
+	return MailFile{}, MailMessage{}, false
 }
 
 // EnqueueMail appends an authorized message for the supervisor and wakes any
@@ -122,7 +196,8 @@ func (s *Store) TakeMail(now time.Time, limit int) []MailMessage {
 }
 
 // AckMail removes messages by id. Unknown ids are ignored, so a redelivered
-// message acked twice is harmless.
+// message acked twice is harmless. The worker fetches an attachment before it
+// acks, so an ack also deletes the on-disk file.
 func (s *Store) AckMail(ids []string) error {
 	if len(ids) == 0 {
 		return nil
@@ -132,16 +207,24 @@ func (s *Store) AckMail(ids []string) error {
 		want[id] = true
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	kept := make([]MailMessage, 0, len(s.state.Mailbox))
+	var files []string
 	for _, m := range s.state.Mailbox {
 		if want[m.ID] {
+			for _, f := range m.Files {
+				files = append(files, f.ID)
+			}
 			continue
 		}
 		kept = append(kept, m)
 	}
 	s.state.Mailbox = kept
-	return s.save()
+	err := s.save()
+	s.mu.Unlock()
+	for _, id := range files {
+		s.DeleteMailFile(id)
+	}
+	return err
 }
 
 // Mail returns a copy of the mailbox, for the dashboard.

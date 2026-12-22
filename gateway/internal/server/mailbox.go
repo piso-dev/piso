@@ -2,9 +2,9 @@ package server
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"path"
 	"strconv"
@@ -52,22 +52,31 @@ func (s *Server) attachTelegramMailbox() {
 		})
 		return err
 	}
-	// A file a user sends is downloaded with the bot token and queued with the
-	// message, so the worker gets the bytes and never needs the token.
+	// A file a user sends is downloaded with the bot token and written next to
+	// the state file, so the worker gets the bytes over its own route and never
+	// needs the token. The mailbox holds only the file reference.
 	s.Telegram.InboundFile = func(_ context.Context, m telegram.Message, kind, name string, content []byte) error {
 		if !s.hasLiveSupervisor() {
 			return telegram.ErrNoRecipient
+		}
+		fileID := store.NewMailFileID()
+		if err := s.Store.SaveMailFile(fileID, content); err != nil {
+			return err
 		}
 		_, err := s.Store.EnqueueMail(store.MailMessage{
 			ChatID: m.Chat.ID,
 			UserID: m.From.ID,
 			Text:   strings.TrimSpace(m.Caption),
 			Files: []store.MailFile{{
-				Name:    name,
-				Kind:    kind,
-				Content: base64.StdEncoding.EncodeToString(content),
+				ID:   fileID,
+				Name: name,
+				Kind: kind,
+				Size: int64(len(content)),
 			}},
 		})
+		if err != nil {
+			s.Store.DeleteMailFile(fileID)
+		}
 		return err
 	}
 }
@@ -194,6 +203,42 @@ func (s *Server) handleWorkerAckMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "acked": len(in.IDs)})
+}
+
+// handleWorkerGetFile serves one mailbox attachment to the live supervisor. The
+// worker fetches the bytes before it acks, so an ack can delete the file without
+// losing it on a redelivery. The owning chat is checked against the allow-list,
+// the same gate as the text replies.
+func (s *Server) handleWorkerGetFile(w http.ResponseWriter, r *http.Request) {
+	worker := strings.TrimSpace(r.URL.Query().Get("worker"))
+	if !workerNameRe.MatchString(worker) {
+		writeJSON(w, 400, map[string]string{"error": "worker required"})
+		return
+	}
+	if !s.workerIdentityOK(w, r, worker) {
+		return
+	}
+	if !s.liveSupervisor(worker) {
+		writeJSON(w, 409, map[string]string{"error": "not the supervisor"})
+		return
+	}
+	file, msg, ok := s.Store.MailFileByID(strings.TrimSpace(r.URL.Query().Get("id")))
+	if !ok {
+		writeJSON(w, 404, map[string]string{"error": "no such file"})
+		return
+	}
+	if _, allowed := s.Store.TelegramAllowed(msg.ChatID); !allowed {
+		writeJSON(w, 403, map[string]string{"error": "chat is not in the allow-list"})
+		return
+	}
+	content, err := s.Store.ReadMailFile(file.ID)
+	if err != nil {
+		writeJSON(w, 404, map[string]string{"error": "no such file"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+	_, _ = w.Write(content)
 }
 
 // handleWorkerReply posts a supervisor's answer to the chat. The worker never
@@ -362,7 +407,10 @@ func (s *Server) handleWorkerFile(w http.ResponseWriter, r *http.Request) {
 		sendErr = s.Telegram.SendDocument(r.Context(), chatID, name, content, caption, parseMode)
 	}
 	if sendErr != nil {
-		writeJSON(w, 502, map[string]string{"error": "telegram is unreachable right now"})
+		// ClientMessage adds the cause (transport, read, decode, or the HTTP
+		// status) without ever carrying the token.
+		log.Printf("telegram: upload %s: %v", name, sendErr)
+		writeJSON(w, 502, map[string]string{"error": telegram.ClientMessage(sendErr)})
 		return
 	}
 	writeJSON(w, 200, map[string]bool{"ok": true})
