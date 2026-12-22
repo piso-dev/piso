@@ -90,6 +90,10 @@ HISTORY_LINES = int(os.environ.get("PISO_SUPERVISOR_HISTORY", "12"))
 # mailbox drain thread, so one file cannot stall the rest of the queue.
 FILE_WORKERS = int(os.environ.get("PISO_SUPERVISOR_FILE_WORKERS", "4"))
 FILE_MAX = int(os.environ.get("PISO_SUPERVISOR_FILE_MAX", str(20 << 20)))
+# Outbound uploads wait while the gateway sends the file to Telegram, and
+# Telegram can take much longer to accept and process a video than a small API
+# call. Keep this separate from the short control-request timeout.
+FILE_SEND_TIMEOUT = float(os.environ.get("PISO_SUPERVISOR_FILE_SEND_TIMEOUT", "120"))
 
 # Control words a chat can send to drive the session the way the TUI does.
 INTERRUPT_WORDS = {"/stop", "/interrupt", "/abort", "/cancel"}
@@ -306,10 +310,11 @@ class NotSupervisor(Exception):
 class Gateway:
     """Worker mailbox API: local source-IP identity or cloud forwarder auth."""
 
-    def __init__(self, base, worker, slug, context=None, timeout=10):
+    def __init__(self, base, worker, slug, context=None, timeout=10, upload_timeout=None):
         self.base = base.rstrip("/")
         self.worker = worker
         self.slug = slug
+        self.upload_timeout = FILE_SEND_TIMEOUT if upload_timeout is None else upload_timeout
         self.opener = None
         if (os.environ.get("PISO_EGRESS_UPSTREAM") or "").strip() and (os.environ.get("PISO_WORKER_TOKEN") or "").strip():
             # Origin-form requests reach the gateway control mux, not its
@@ -425,7 +430,7 @@ class Gateway:
             headers={"Content-Type": "multipart/form-data; boundary=" + boundary},
         )
         opener = self.opener or urllib.request.build_opener(urllib.request.HTTPSHandler(context=self.context))
-        with opener.open(req, timeout=self.timeout) as resp:
+        with opener.open(req, timeout=self.upload_timeout) as resp:
             raw = resp.read()
         return json.loads(raw.decode("utf-8")) if raw else {}
 

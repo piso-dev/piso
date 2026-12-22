@@ -747,6 +747,52 @@ class GatewayClientTest(unittest.TestCase):
         self.assertEqual(session.attach_files(gw, "cap", [{"name": "a.txt"}]), "cap")
 
 
+class FileSendTest(unittest.TestCase):
+    def test_upload_uses_the_file_send_timeout(self):
+        received = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                received["path"] = self.path
+                received["type"] = self.headers.get("Content-Type", "")
+                received["body"] = self.rfile.read(length)
+                # Longer than the control-request timeout, shorter than the
+                # upload timeout: a small-request timeout would abort here.
+                time.sleep(0.2)
+                raw = json.dumps({"ok": True}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+
+        with tempfile.NamedTemporaryFile(dir=Path(__file__).parent, delete=False) as fh:
+            fh.write(b"video bytes")
+            path = fh.name
+        self.addCleanup(os.unlink, path)
+
+        with patch.object(session, "FILE_SEND_TIMEOUT", 1.0):
+            gw = session.Gateway(base, "w", "s", timeout=0.05)
+            result = gw.file(9, path, caption="clip", kind="video")
+
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(received["path"], "/api/v1/worker/file")
+        self.assertIn("multipart/form-data", received["type"])
+        self.assertIn(b"video bytes", received["body"])
+        self.assertIn(b'name="chatId"\r\n\r\n9', received["body"])
+        self.assertIn(b'name="kind"\r\n\r\nvideo', received["body"])
+
+
 class EndToEndTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
