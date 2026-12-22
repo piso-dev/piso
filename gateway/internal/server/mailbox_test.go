@@ -302,7 +302,9 @@ func TestFileUploadsToAllowedChat(t *testing.T) {
 			f.Close()
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		// sendDocument returns a Message, not a bool. A bool here would hide
+		// a decoder that rejects a valid envelope (the real bug).
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":1,"date":1,"chat":{"id":9,"type":"private"}}}`))
 	})}}
 
 	var buf strings.Builder
@@ -360,7 +362,7 @@ func TestFileUploadsVideoWithSendVideo(t *testing.T) {
 			gotField = "video"
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":2,"date":1,"chat":{"id":9,"type":"private"}}}`))
 	})}}
 
 	var buf strings.Builder

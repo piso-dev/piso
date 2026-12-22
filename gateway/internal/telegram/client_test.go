@@ -192,7 +192,10 @@ func TestUploadMethodsUseTheirBotAPIFields(t *testing.T) {
 				gotField = tc.field
 				f.Close()
 			}
-			io.WriteString(w, `{"ok":true,"result":true}`)
+			// The upload methods answer with a Message object. Mocking a bool
+			// here is what let the decoder bug through: a correct envelope was
+			// rejected because result did not fit a bool.
+			io.WriteString(w, `{"ok":true,"result":{"message_id":1,"date":1,"chat":{"id":7,"type":"private"}}}`)
 		}))
 		c := NewClient(ts.Client())
 		c.Base = ts.URL
