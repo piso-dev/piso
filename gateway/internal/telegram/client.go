@@ -427,8 +427,13 @@ func call[T any](ctx context.Context, c *Client, token, method string, form url.
 
 // do sends one Bot API request and decodes its envelope. It is shared by the
 // form-encoded and multipart methods so both sanitize errors the same way.
+//
+// The result is discarded, and its type is not known here: the upload methods
+// return a Message, not a bool. Decoding into json.RawMessage accepts whatever
+// valid envelope arrives, so a successful upload is never mistaken for a
+// malformed response (which is what a concrete result type would do).
 func (c *Client) do(req *http.Request) error {
-	_, err := do[bool](c, req)
+	_, err := do[json.RawMessage](c, req)
 	return err
 }
 
