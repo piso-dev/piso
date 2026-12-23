@@ -214,3 +214,37 @@ func TestMissingPlanInputsSkipsSucceededSteps(t *testing.T) {
 		t.Fatalf("a succeeded step must not gate the run: %v", missing)
 	}
 }
+
+// A Run-all plan whose last step succeeds must move to complete; the runner
+// used to drop out and leave it "running".
+func TestRunPlanPassCompletesAPlanWhenAllStepsSucceed(t *testing.T) {
+	s := testServer(t)
+	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
+	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	plan, _, err := s.Store.ProposePlan(caller, "req-complete", "", "Finish a plan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, _, _, err = s.Store.PlanAddStep(caller, plan.ID, plan.Version,
+		store.ProviderCoolify, store.ActionRestart, connection.ID, "Restart api",
+		json.RawMessage(`{"applicationUuid":"app-1"}`), "complete test", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Store.PlanSetRunning(plan.ID); err != nil {
+		t.Fatal(err)
+	}
+	s.HTTP = &http.Client{Transport: coolifyTestTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+	})}
+	// The first pass runs the step; the second sees every step succeeded.
+	s.runPlanPass(context.Background())
+	s.runPlanPass(context.Background())
+	got, ok := s.Store.Plan(plan.ID)
+	if !ok {
+		t.Fatal("plan disappeared")
+	}
+	if got.Status != store.PlanStatusComplete {
+		t.Fatalf("plan status = %q, want %q", got.Status, store.PlanStatusComplete)
+	}
+}

@@ -317,6 +317,11 @@ func (s *Server) runPlanPass(ctx context.Context) {
 			}
 		}
 		if current == nil {
+			// Every step succeeded: the plan is done. Without this it stays
+			// "running" after its last step.
+			if s.Store.PlanAllDone(plan) {
+				s.Store.PlanComplete(plan.ID)
+			}
 			continue
 		}
 		step := *current
