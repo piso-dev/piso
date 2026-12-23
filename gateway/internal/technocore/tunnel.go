@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,7 +18,20 @@ import (
 	tc "piso/internal/technocore"
 )
 
-const tunnelPoolSize = 8
+// tunnelPoolSize is how many reverse connections the gateway parks at the
+// coordinator. A worker link holds one for its whole lifetime, so this must
+// exceed the number of linked workers plus a few for transient control
+// requests. Override with PISO_TUNNEL_POOL.
+var tunnelPoolSize = envInt("PISO_TUNNEL_POOL", 32)
+
+func envInt(name string, def int) int {
+	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return def
+}
 
 // RelayNeeded reports whether remote workers still depend on the coordinator
 // relay. The gateway process injects this so the pool stays up after a

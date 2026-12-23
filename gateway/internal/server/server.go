@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"piso/gateway/internal/aiboost"
+	"piso/gateway/internal/diagnostics"
+	"piso/gateway/internal/link"
 	"piso/gateway/internal/model"
 	"piso/gateway/internal/proxy"
 	"piso/gateway/internal/store"
@@ -50,6 +52,16 @@ type Server struct {
 	boost        *aiboost.Client
 	boostTickets map[string]time.Time
 
+	// Diagnostics is the bounded, per-gateway event ring for the supervisor
+	// path. It is in memory on purpose: the dashboard shows the gateway that
+	// actually manages the supervisor, with no coordinator change. Nil is
+	// safe; the ring methods handle it.
+	Diagnostics *diagnostics.Ring
+	// Link is the multiplexed worker channel. One link per worker replaces the
+	// connection-per-request relay hop and the fixed tunnel pool.
+	Link     *link.Server
+	linkOnce sync.Once
+
 	// directMu guards workers that have checked in on the public URL.
 	// Not persisted: a gateway restart must see a fresh direct check-in
 	// before it drops the relay pool.
@@ -69,9 +81,14 @@ type Server struct {
 // New assembles the server.
 func New(st *store.Store, pat *patterns.Compiled, pr *proxy.Handler, ca *proxy.CA) *Server {
 	s := &Server{Store: st, Patterns: pat, Proxy: pr, CA: ca}
+	s.Diagnostics = diagnostics.New(500)
+	s.initLink()
 	// The manager is created here but does not run until main starts it, so a
 	// Server in a test is inert: nothing reaches out to Telegram on its own.
 	s.Telegram = telegram.NewManager(st, nil)
+	s.Telegram.Note = func(format string, args ...any) {
+		s.Diagnostics.Info(diagnostics.SubsystemTelegram, "", format, args...)
+	}
 	s.attachTelegramMailbox()
 	return s
 }

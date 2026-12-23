@@ -1017,5 +1017,111 @@ class NudgeTest(unittest.TestCase):
         self.assertEqual(sup.sessions[chat].rpc.sent[-1]["message"], "plan complete")
 
 
+class LinkIntegrationTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
+        self.addCleanup(self.temp.cleanup)
+        session.STATE_DIR = self.temp.name
+        session.STATE_FILE = os.path.join(self.temp.name, "supervisor.json")
+        session.STATE_PLAIN = os.path.join(self.temp.name, "supervisor.state")
+        session.INBOX_DIR = os.path.join(self.temp.name, "inbox")
+
+    def make(self):
+        gw = FakeGateway()
+
+        def spawn(chat_id, on_event, on_response):
+            return FakePi(on_event, on_response)
+
+        return gw, session.Supervisor(gw, spawn)
+
+    def test_ack_routes_over_the_link(self):
+        class FakeLink:
+            def __init__(self):
+                self.ids = []
+
+            def ack(self, ids):
+                self.ids.extend(ids)
+
+        gw = session.Gateway("http://127.0.0.1:1", "w", "s")
+        gw.link = FakeLink()
+        gw.ack(["m1"])
+        gw.ack_nudges(["n1"])
+        self.assertEqual(gw.link.ids, ["m1", "n1"])
+
+    def test_link_work_feeds_a_message(self):
+        _gw, sup = self.make()
+        sup.on_link_work({"id": "m1", "kind": "message", "chatId": 9, "text": "hi", "files": []})
+        sent = last_sent(sup, 9)
+        self.assertEqual(sent["type"], "prompt")
+        self.assertEqual(sent["message"], "hi")
+
+    def test_link_stream_stages_a_file(self):
+        _gw, sup = self.make()
+        link = session.piso_link
+        sup.on_link_stream_begin(link.Frame(link.STREAM_BEGIN, 0, 1, b'{"id":"f1","name":"a.txt"}'))
+        sup.on_link_stream_data(link.Frame(link.STREAM_DATA, 0, 1, b"hello"))
+        sup.on_link_stream_end(link.Frame(link.STREAM_END, 0, 1, b""))
+        self.assertIn("f1", sup._staged_files)
+        with open(sup._staged_files["f1"], "rb") as fh:
+            self.assertEqual(fh.read(), b"hello")
+
+    def test_reply_and_status_route_over_the_link(self):
+        class FakeLink:
+            def __init__(self):
+                self.frames = []
+                self.requests = []
+
+            def send_json(self, type_, obj, flags=0, stream=0):
+                self.frames.append((type_, obj))
+
+            def request(self, kind, payload=None, timeout=10.0):
+                self.requests.append((kind, payload))
+                return {"data": {"messageId": 55}}
+
+        gw = session.Gateway("http://127.0.0.1:1", "w", "s")
+        gw.link = FakeLink()
+        gw.reply(9, "hi")
+        self.assertEqual(gw.link.frames[-1][0], session.piso_link.RESULT)
+        self.assertEqual(gw.link.frames[-1][1]["kind"], "reply")
+        self.assertEqual(gw.status(9, "working"), 55)
+        self.assertEqual(gw.link.requests[-1][0], "status")
+
+    def test_send_file_cli_writes_an_outbox_job(self):
+        session.OUTBOX_DIR = os.path.join(self.temp.name, "outbox")
+        path = os.path.join(self.temp.name, "report.txt")
+        with open(path, "w") as fh:
+            fh.write("data")
+        os.environ["PISO_SUPERVISOR_CHAT_ID"] = "9"
+        self.addCleanup(os.environ.pop, "PISO_SUPERVISOR_CHAT_ID", None)
+        self.assertEqual(session.send_file_cli([path, "--caption", "cap", "--kind", "document"]), 0)
+        names = [n for n in os.listdir(session.OUTBOX_DIR) if n.endswith(".json")]
+        self.assertEqual(len(names), 1)
+        with open(os.path.join(session.OUTBOX_DIR, names[0])) as fh:
+            job = json.load(fh)
+        self.assertEqual(job["path"], os.path.abspath(path))
+        self.assertEqual(job["chatId"], 9)
+        self.assertEqual(job["caption"], "cap")
+
+    def test_outbox_file_streams_over_the_link(self):
+        _gw, sup = self.make()
+
+        class FakeLink:
+            def __init__(self):
+                self.sent = []
+
+            def send_file(self, ref, content):
+                self.sent.append((ref, content))
+
+        sup.gateway.link = FakeLink()
+        path = os.path.join(self.temp.name, "clip.mp4")
+        with open(path, "wb") as fh:
+            fh.write(b"video")
+        self.assertTrue(sup.send_outbox_file({"path": path, "chatId": 9, "kind": "video"}))
+        ref, content = sup.gateway.link.sent[-1]
+        self.assertEqual(ref["chatId"], 9)
+        self.assertEqual(ref["kind"], "video")
+        self.assertEqual(content, b"video")
+
+
 if __name__ == "__main__":
     unittest.main()

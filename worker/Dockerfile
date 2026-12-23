@@ -198,6 +198,7 @@ ENV HTTPS_PROXY=http://127.0.0.1:18080 \
     GIT_SSL_CAINFO=/piso-ca.pem \
     REQUESTS_CA_BUNDLE=/piso-ca.pem \
     NODE_EXTRA_CA_CERTS=/piso-ca.pem \
+    PISO_WORKER_LINK=1 \
     TMPDIR=/root/.pi/agent/tmp \
     NODE_COMPILE_CACHE=/root/.pi/agent/.node-compile-cache
 
@@ -236,6 +237,7 @@ COPY placeholders-sync.py /usr/local/bin/piso-placeholders-sync
 COPY supervisor-session.py /usr/local/bin/piso-supervisor-session
 COPY whitenoise-prompt.md /usr/local/bin/whitenoise-prompt.md
 COPY telegram_format.py /usr/local/bin/telegram_format.py
+COPY piso_link.py /usr/local/bin/piso_link.py
 COPY telegram-prompt.md /usr/local/bin/telegram-prompt.md
 COPY monitor-loop.sh /usr/local/bin/piso-monitor-loop
 RUN chmod +x /usr/local/bin/piso-monitor-loop

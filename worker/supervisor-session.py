@@ -53,6 +53,10 @@ from concurrent.futures import ThreadPoolExecutor
 # Installed alongside this script; also supports file-based test loaders.
 sys.path.insert(0, os.path.dirname(__file__))
 import telegram_format as tg
+try:
+    import piso_link
+except ImportError:  # an older image without the link module
+    piso_link = None
 
 STATE_DIR = os.environ.get("PISO_SUPERVISOR_DIR", "/root/.pi/agent/piso")
 CHANNEL = os.environ.get("PISO_SUPERVISOR_CHANNEL", "telegram")
@@ -65,6 +69,7 @@ STATE_PLAIN = os.path.join(STATE_DIR, "supervisor.state")
 RENEW_SECS = int(os.environ.get("PISO_SUPERVISOR_RENEW_SECS", "40"))
 RETRY_SECS = int(os.environ.get("PISO_SUPERVISOR_RETRY_SECS", "20"))
 POLL_WAIT = int(os.environ.get("PISO_SUPERVISOR_WAIT", "25"))
+LINK_RETRY_SECS = int(os.environ.get("PISO_SUPERVISOR_LINK_RETRY", "5"))
 REPLY_MAX = 4096
 # Which session-addressed queues this process serves. The pi session id carries
 # its channel prefix, and a session must be served by the process that owns its
@@ -235,6 +240,10 @@ def status_text(data):
 
 
 INBOX_DIR = os.environ.get("PISO_SUPERVISOR_INBOX", os.path.join(STATE_DIR, "inbox"))
+# The agent's `--file` runs in the pi child, which cannot reach the supervisor's
+# link. It drops a job here; the supervisor streams it (or POSTs it) and deletes
+# the job. This is also what makes `--file` return at once.
+OUTBOX_DIR = os.environ.get("PISO_SUPERVISOR_OUTBOX", os.path.join(STATE_DIR, "outbox"))
 
 
 def attach_files(gateway, text, files):
@@ -245,6 +254,12 @@ def attach_files(gateway, text, files):
     lines = []
     for f in files:
         name = os.path.basename(f.get("name") or "file") or "file"
+        # A staged path means the bytes already arrived over the link, so there
+        # is nothing to fetch.
+        staged = (f.get("path") or "").strip()
+        if staged and os.path.exists(staged):
+            lines.append("[file: %s (%s)]" % (staged, f.get("kind") or "file"))
+            continue
         file_id = (f.get("id") or "").strip()
         if not file_id:
             log("inbound file %s has no id" % name)
@@ -315,6 +330,9 @@ class Gateway:
         self.worker = worker
         self.slug = slug
         self.upload_timeout = FILE_SEND_TIMEOUT if upload_timeout is None else upload_timeout
+        # Set to a LinkClient when the multiplexed channel is active. Acks then
+        # travel over it instead of a short HTTP request.
+        self.link = None
         self.opener = None
         if (os.environ.get("PISO_EGRESS_UPSTREAM") or "").strip() and (os.environ.get("PISO_WORKER_TOKEN") or "").strip():
             # Origin-form requests reach the gateway control mux, not its
@@ -363,6 +381,9 @@ class Gateway:
         )
 
     def ack(self, ids):
+        if self.link is not None:
+            self.link.ack(ids)
+            return {}
         return self._request(
             "POST", "/api/v1/worker/messages/ack",
             {"worker": self.worker, "ids": list(ids)},
@@ -399,12 +420,20 @@ class Gateway:
         )
 
     def ack_nudges(self, ids):
+        if self.link is not None:
+            self.link.ack(ids)
+            return {}
         return self._request(
             "POST", "/api/v1/worker/nudges/ack",
             {"worker": self.worker, "ids": list(ids)},
         )
 
     def reply(self, chat_id, text):
+        if self.link is not None:
+            self.link.send_json(piso_link.RESULT, {
+                "kind": "reply", "chatId": chat_id, "text": text, "parseMode": "HTML",
+            }, piso_link.FLAG_FINAL)
+            return {}
         return self._request(
             "POST", "/api/v1/worker/reply",
             {"worker": self.worker, "chatId": chat_id, "text": text, "parseMode": "HTML"},
@@ -438,6 +467,17 @@ class Gateway:
         """Write the chat's one activity line and return the id to edit next
         time. A gateway too old for the route answers 404; None then means
         "stay quiet", so a new worker still works against an old gateway."""
+        if self.link is not None:
+            try:
+                out = self.link.request("status", {
+                    "chatId": chat_id, "text": text, "parseMode": "HTML",
+                    "messageId": message_id or 0,
+                })
+            except Exception as exc:
+                log("link status failed: %s" % exc)
+                return None
+            data = (out or {}).get("data") or {}
+            return int(data.get("messageId") or 0)
         try:
             out = self._request("POST", "/api/v1/worker/status", {
                 "worker": self.worker,
@@ -650,6 +690,13 @@ class Supervisor:
         # Attachments are written on a pool, so a slow fetch never holds the
         # mailbox drain thread.
         self._file_pool = ThreadPoolExecutor(max_workers=FILE_WORKERS)
+        # The multiplexed link replaces the mailbox and nudge long-polls when it
+        # is enabled and connected. HTTP remains the fallback.
+        self.link_enabled = bool(os.environ.get("PISO_WORKER_LINK", "").strip()) and piso_link is not None
+        self._link_client = None
+        self._link_streams = {}
+        self._staged_files = {}
+        self._outbox_attempts = {}
 
     # ---- lease ----
 
@@ -1155,18 +1202,199 @@ class Supervisor:
             log("ack failed for %s: %s" % (message_id, exc))
 
     def drain_once(self):
-        """One mailbox poll. Returns the number of messages fed."""
+        """One mailbox poll. Returns the number of messages fed. The link, when
+        connected, pushes work instead."""
+        if getattr(self.gateway, "link", None) is not None:
+            return 0
         self.revive()
         result = self.gateway.messages(self.wait)
         messages = result.get("messages") or []
         for message in messages:
-            # A message with an attachment fetches and writes on the pool, so
-            # one file cannot stall the rest of the queue.
-            if message.get("files"):
-                self._file_pool.submit(self.feed_and_ack, message)
-            else:
-                self.feed_and_ack(message)
+            self._submit_message(message)
         return len(messages)
+
+    def _submit_message(self, message):
+        # A message with an attachment writes on the pool, so one file cannot
+        # stall the rest of the queue.
+        if message.get("files"):
+            self._file_pool.submit(self.feed_and_ack, message)
+        else:
+            self.feed_and_ack(message)
+
+    # ---- multiplexed link ----
+
+    def _link_target(self):
+        """Return (host, port, token) for the link, or None when there is no
+        gateway address to reach. A cloud ship goes through the local forwarder;
+        the local hull dials GATEWAY_URL directly."""
+        base = (os.environ.get("GATEWAY_URL") or "").strip()
+        if not base:
+            return None
+        token = (os.environ.get("PISO_WORKER_TOKEN") or "").strip()
+        if (os.environ.get("PISO_EGRESS_UPSTREAM") or "").strip() and token:
+            return ("127.0.0.1", int(os.environ.get("PISO_EGRESS_LISTEN_PORT") or "18080"), token)
+        parsed = urllib.parse.urlparse(base)
+        if not parsed.hostname:
+            return None
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return (parsed.hostname, port, token)
+
+    def connect_link(self):
+        target = self._link_target()
+        if target is None:
+            return False
+        host, port, token = target
+        try:
+            sock = piso_link.upgrade(host, port, "/api/v1/worker/link", token)
+            piso_link.handshake(sock, {
+                "worker": self.gateway.worker, "slug": self.gateway.slug,
+                "token": token, "version": piso_link.VERSION,
+                "channels": list(NUDGE_CHANNELS),
+            })
+            client = piso_link.LinkClient(
+                sock,
+                on_work=self.on_link_work,
+                on_stream_begin=self.on_link_stream_begin,
+                on_stream_data=self.on_link_stream_data,
+                on_stream_end=self.on_link_stream_end,
+            )
+            client.start()
+            self._link_client = client
+            self.gateway.link = client
+            log("link connected to %s:%d" % (host, port))
+            return True
+        except Exception as exc:
+            log("link connect failed: %s" % exc)
+            return False
+
+    def link_loop(self):
+        while not self._stop.is_set():
+            if self.gateway.link is not None and not self.gateway.link.alive():
+                log("link disconnected")
+                self.gateway.link = None
+                self._link_client = None
+            if self.gateway.link is None:
+                self.connect_link()
+            self._stop.wait(2 if self.gateway.link is not None else LINK_RETRY_SECS)
+
+    def on_link_work(self, item):
+        item = item or {}
+        if item.get("kind") == "nudge":
+            self.deliver_nudge({
+                "id": item.get("id"), "session": item.get("session"),
+                "kind": item.get("command"), "text": item.get("text"),
+            })
+            return
+        files = item.get("files") or []
+        for f in files:
+            staged = self._staged_files.pop(f.get("id"), None)
+            if staged:
+                f["path"] = staged
+        self._submit_message({
+            "id": item.get("id"), "chatId": item.get("chatId"),
+            "text": item.get("text"), "files": files,
+        })
+
+    def on_link_stream_begin(self, frame):
+        self._link_streams[frame.stream] = {"ref": frame.decode() or {}, "buf": bytearray()}
+
+    def on_link_stream_data(self, frame):
+        entry = self._link_streams.get(frame.stream)
+        if entry is None:
+            return
+        if len(entry["buf"]) + len(frame.payload) > FILE_MAX:
+            entry["over"] = True
+            return
+        entry["buf"].extend(frame.payload)
+
+    def on_link_stream_end(self, frame):
+        entry = self._link_streams.pop(frame.stream, None)
+        if entry is None or entry.get("over"):
+            return
+        ref = entry["ref"]
+        name = os.path.basename(ref.get("name") or "file") or "file"
+        os.makedirs(INBOX_DIR, exist_ok=True)
+        target = os.path.join(INBOX_DIR, uuid.uuid4().hex[:8] + "-" + name)
+        try:
+            with open(target, "wb") as fh:
+                fh.write(bytes(entry["buf"]))
+        except OSError as exc:
+            log("link file %s could not be saved: %s" % (name, exc))
+            return
+        self._staged_files[ref.get("id")] = target
+
+    # ---- outbound file outbox ----
+
+    def outbox_loop(self):
+        while not self._stop.is_set():
+            self.drain_outbox()
+            self._stop.wait(1)
+
+    def drain_outbox(self):
+        try:
+            names = sorted(os.listdir(OUTBOX_DIR))
+        except OSError:
+            return
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            full = os.path.join(OUTBOX_DIR, name)
+            try:
+                with open(full) as fh:
+                    job = json.load(fh)
+            except (OSError, ValueError) as exc:
+                log("outbox job %s unreadable: %s" % (name, exc))
+                self._outbox_done(full, True)
+                continue
+            self._outbox_done(full, self.send_outbox_file(job))
+
+    def _outbox_done(self, path, ok):
+        if ok:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            self._outbox_attempts.pop(path, None)
+            return
+        attempts = self._outbox_attempts.get(path, 0) + 1
+        self._outbox_attempts[path] = attempts
+        if attempts >= 3:
+            try:
+                os.replace(path, path + ".failed")
+            except OSError:
+                pass
+            log("outbox job %s failed after %d attempts" % (path, attempts))
+
+    def send_outbox_file(self, job):
+        path = job.get("path") or ""
+        try:
+            chat = int(job.get("chatId"))
+        except (TypeError, ValueError):
+            return True
+        if not path or not os.path.exists(path):
+            log("outbox file %s is gone" % path)
+            return True
+        if getattr(self.gateway, "link", None) is not None:
+            try:
+                with open(path, "rb") as fh:
+                    content = fh.read()
+                if len(content) > FILE_MAX:
+                    log("outbox file %s over %d bytes" % (path, FILE_MAX))
+                    return True
+                self.gateway.link.send_file({
+                    "id": uuid.uuid4().hex, "name": os.path.basename(path),
+                    "kind": job.get("kind") or "", "size": len(content), "chatId": chat,
+                }, content)
+                return True
+            except Exception as exc:
+                log("link file send failed: %s" % exc)
+                return False
+        try:
+            self.gateway.file(chat, path, job.get("caption") or "", job.get("kind") or "")
+            return True
+        except Exception as exc:
+            log("file send failed: %s" % exc)
+            return False
 
     # ---- session-addressed nudges ----
 
@@ -1215,6 +1443,8 @@ class Supervisor:
         threads spawn pi for the same session at once, and a nudge that lands on
         a just-dead session is redelivered by the visibility window anyway.
         """
+        if getattr(self.gateway, "link", None) is not None:
+            return 0
         result = self.gateway.nudges(self.wait, NUDGE_CHANNELS)
         items = result.get("nudges") or []
         for item in items:
@@ -1242,7 +1472,14 @@ class Supervisor:
         threading.Thread(target=self.lease_loop, daemon=True).start()
         threading.Thread(target=self.status_loop, daemon=True).start()
         threading.Thread(target=self.nudge_loop, daemon=True).start()
+        if self.link_enabled:
+            threading.Thread(target=self.link_loop, daemon=True).start()
+        threading.Thread(target=self.outbox_loop, daemon=True).start()
         while not self._stop.is_set():
+            if getattr(self.gateway, "link", None) is not None:
+                # Work arrives on the link reader thread; nothing to poll.
+                self._stop.wait(1)
+                continue
             try:
                 self.drain_once()
             except NotSupervisor:
@@ -1316,16 +1553,19 @@ def send_file_cli(argv):
         i = argv.index("--kind")
         kind = argv[i + 1] if i + 1 < len(argv) else ""
     chat = os.environ.get("PISO_SUPERVISOR_CHAT_ID", "").strip()
-    base = os.environ.get("GATEWAY_URL", "").strip()
-    worker = os.environ.get("PISO_WORKER_NAME", "").strip()
-    slug = os.environ.get("PISO_WORKER_SLUG", "").strip()
-    if not path or not chat or not base or not worker or not slug:
-        log("file send needs a path and PISO_SUPERVISOR_CHAT_ID/GATEWAY_URL/PISO_WORKER_NAME/PISO_WORKER_SLUG")
+    if not path or not chat:
+        log("file send needs a path and PISO_SUPERVISOR_CHAT_ID")
         return 2
     try:
-        Gateway(base, worker, slug).file(int(chat), path, caption, kind)
-    except Exception as exc:
-        log("file send failed: %s" % exc)
+        job = {"id": uuid.uuid4().hex, "path": os.path.abspath(path), "chatId": int(chat),
+               "caption": caption, "kind": kind}
+        os.makedirs(OUTBOX_DIR, exist_ok=True)
+        tmp = os.path.join(OUTBOX_DIR, "." + job["id"] + ".tmp")
+        with open(tmp, "w") as fh:
+            json.dump(job, fh)
+        os.replace(tmp, os.path.join(OUTBOX_DIR, job["id"] + ".json"))
+    except (OSError, ValueError) as exc:
+        log("file send enqueue failed: %s" % exc)
         return 1
     return 0
 

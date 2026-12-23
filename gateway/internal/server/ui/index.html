@@ -196,6 +196,12 @@
       .telegram-meta dd { margin: 0; overflow-wrap: anywhere; }
       .telegram-claim { background: var(--inset); border-left: 3px solid var(--blue); margin-top: 20px; padding: 16px; }
       .telegram-claim p { margin-top: 8px; }
+      .telegram-diagnostics { list-style: none; padding: 0; margin: 16px 0 0; max-height: 280px; overflow: auto; }
+      .telegram-diagnostics > li { padding: 8px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+      .telegram-diagnostics > li:first-child { border-top: 0; }
+      .telegram-state.warn { color: var(--amber); }
+      .telegram-state.error { color: var(--red); }
+      .telegram-state.info { color: var(--green); }
       @media (max-width: 1050px) {
         .telegram-connections { grid-template-columns: 1fr; }
       }
@@ -3544,6 +3550,7 @@
         whitenoise: "whitenoise",
         telegram: "telegram",
         telegramAssignments: "telegram/assignments",
+        telegramDiagnostics: "telegram/diagnostics",
         secrets: "secrets",
         secretGroups: "secret-groups",
         provider: "pi-provider",
@@ -4362,7 +4369,7 @@
         return job;
       }
       async function refresh(keys = Object.keys(endpoints)) {
-        const wanted = [...new Set([...keys, ...(keys.includes("telegram") ? ["telegramAssignments"] : []), ...(keys.includes("secrets") ? ["secretGroups"] : [])])];
+        const wanted = [...new Set([...keys, ...(keys.includes("telegram") ? ["telegramAssignments", "telegramDiagnostics"] : []), ...(keys.includes("secrets") ? ["secretGroups"] : [])])];
         const wasReady = coordinatorState().ready;
         // Learn the pairing state first, so an unpaired gateway never sends a
         // request for a coordinator-owned view that can only be refused.
@@ -9670,7 +9677,20 @@ function gitBindInputs() {
             (supervisor ? '<dl class="telegram-meta"><dt>Connected through</dt><dd>' + esc(supervisor.gatewayName || 'Unknown gateway') + '</dd><dt>Last confirmed</dt><dd>' + esc(supervisor.lastPoll ? age(supervisor.lastPoll) : 'Not yet') + '</dd></dl>' : '') + '</section></div>';
         }).join('');
         const notice = failed ? '<div class="notice error" role="alert">Shared connection status is unavailable. ' + (shared.length ? 'Showing the last known names; connection states are unknown.' : 'Connection states cannot be confirmed.') + '</div>' : '';
-        return replaceContent(intro + notice + (panels || (failed ? '' : '<section class="telegram-panel"><h3>No Telegram bot connected</h3><p>Connect a bot to link your Telegram account with the supervisor.</p><div class="telegram-controls">' + button("Connect bot", "telegram-connect", "", "primary") + '</div></section>')));
+        const diag = data.telegramDiagnostics;
+        const diagPanel = diag ? (() => {
+          const m = diag.mailbox || {};
+          const events = (diag.events || []).slice(-50).reverse();
+          const rows = events.length ? events.map(e =>
+            '<li><span class="muted">' + esc(new Date(e.time).toLocaleTimeString()) + '</span> ' +
+            '<span class="telegram-state ' + esc(e.level) + '">' + esc(e.level) + '</span> ' +
+            '<span class="muted">' + esc(e.subsystem) + (e.worker ? ' \u00b7 ' + esc(e.worker) : '') + '</span> ' + esc(e.text) + '</li>'
+          ).join('') : '<li class="muted">No recent events.</li>';
+          return '<section class="telegram-panel" aria-label="Supervisor diagnostics"><header><h3>Supervisor diagnostics</h3></header>' +
+            '<p class="muted">Mailbox: ' + (m.pending || 0) + ' pending, ' + (m.delivered || 0) + ' awaiting ack, ' + (m.attempts || 0) + ' redeliveries.</p>' +
+            '<ul class="telegram-diagnostics">' + rows + '</ul></section>';
+        })() : '';
+        return replaceContent(intro + notice + diagPanel + (panels || (failed ? '' : '<section class="telegram-panel"><h3>No Telegram bot connected</h3><p>Connect a bot to link your Telegram account with the supervisor.</p><div class="telegram-controls">' + button("Connect bot", "telegram-connect", "", "primary") + '</div></section>')));
       }
       // telegramCode groups a claim code for reading aloud. The code itself has
       // no separator; the gateway accepts it with or without.

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"piso/gateway/internal/diagnostics"
 	"piso/gateway/internal/store"
 	"piso/gateway/internal/telegram"
 )
@@ -50,6 +51,9 @@ func (s *Server) attachTelegramMailbox() {
 			UserID: m.From.ID,
 			Text:   text,
 		})
+		if err == nil {
+			s.Diagnostics.Info(diagnostics.SubsystemMailbox, "", "message queued for chat %d", m.Chat.ID)
+		}
 		return err
 	}
 	// A file a user sends is downloaded with the bot token and written next to
@@ -76,6 +80,8 @@ func (s *Server) attachTelegramMailbox() {
 		})
 		if err != nil {
 			s.Store.DeleteMailFile(fileID)
+		} else {
+			s.Diagnostics.Info(diagnostics.SubsystemFile, "", "inbound %s %q queued (%d bytes)", kind, name, len(content))
 		}
 		return err
 	}
@@ -307,6 +313,11 @@ const telegramFileMax = 50 << 20
 // telegramPhotoMax is the Bot API's sendPhoto limit.
 const telegramPhotoMax = 10 << 20
 
+// telegramUploadTimeout bounds one upload to the Bot API. Telegram can take a
+// while with a large video, but a stalled call must not hold the worker's relay
+// slot or this goroutine forever. A var, not a const, so a test can shorten it.
+var telegramUploadTimeout = 10 * time.Minute
+
 // telegramFileKind picks the Bot API method for an upload: "photo" uses
 // sendPhoto, "video" uses sendVideo, and anything else uses sendDocument. An
 // explicit kind wins; otherwise the file extension decides, so a .mp4 arrives
@@ -397,22 +408,27 @@ func (s *Server) handleWorkerFile(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 413, map[string]string{"error": "photo too large; Telegram caps sendPhoto at 10 MB"})
 		return
 	}
+	s.Diagnostics.Info(diagnostics.SubsystemFile, worker, "upload %s (%d bytes, %s)", name, len(content), kind)
+	ctx, cancel := context.WithTimeout(r.Context(), telegramUploadTimeout)
+	defer cancel()
 	var sendErr error
 	switch kind {
 	case "photo":
-		sendErr = s.Telegram.SendPhoto(r.Context(), chatID, name, content, caption, parseMode)
+		sendErr = s.Telegram.SendPhoto(ctx, chatID, name, content, caption, parseMode)
 	case "video":
-		sendErr = s.Telegram.SendVideo(r.Context(), chatID, name, content, caption, parseMode)
+		sendErr = s.Telegram.SendVideo(ctx, chatID, name, content, caption, parseMode)
 	default:
-		sendErr = s.Telegram.SendDocument(r.Context(), chatID, name, content, caption, parseMode)
+		sendErr = s.Telegram.SendDocument(ctx, chatID, name, content, caption, parseMode)
 	}
 	if sendErr != nil {
 		// ClientMessage adds the cause (transport, read, decode, or the HTTP
 		// status) without ever carrying the token.
 		log.Printf("telegram: upload %s: %v", name, sendErr)
+		s.Diagnostics.Error(diagnostics.SubsystemFile, worker, "upload %s failed: %s", name, telegram.ClientMessage(sendErr))
 		writeJSON(w, 502, map[string]string{"error": telegram.ClientMessage(sendErr)})
 		return
 	}
+	s.Diagnostics.Info(diagnostics.SubsystemFile, worker, "upload %s sent (%d bytes, %s)", name, len(content), kind)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 

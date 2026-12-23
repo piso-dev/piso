@@ -141,7 +141,9 @@ func (r *relay) pool(id string) chan net.Conn {
 	defer r.mu.Unlock()
 	ch, ok := r.idle[id]
 	if !ok {
-		ch = make(chan net.Conn, 8)
+		// Each parked connection carries one worker link for its lifetime, so the
+		// buffer must cover the gateway's parked pool (PISO_TUNNEL_POOL).
+		ch = make(chan net.Conn, 64)
 		r.idle[id] = ch
 	}
 	return ch
