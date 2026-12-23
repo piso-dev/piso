@@ -92,6 +92,9 @@ func TestCoolifyDeployHealthGateSkipsWithoutURL(t *testing.T) {
 	if !strings.Contains(string(state.Result), `"healthProbed":false`) || !strings.Contains(string(state.Result), "no healthPath") {
 		t.Fatalf("result = %s", state.Result)
 	}
+	if !strings.Contains(string(state.Result), `"applicationUuid":"app-1"`) {
+		t.Fatalf("the deploy result must carry the application identity: %s", state.Result)
+	}
 }
 
 func TestCoolifyDeployHealthGateSkipsWhenComposeAppHasNoFQDN(t *testing.T) {

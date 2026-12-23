@@ -43,14 +43,21 @@ type coolifySetDomainsTarget struct {
 //	add    - append one URL to the service, if it is not already present.
 //	remove - drop one URL from the service; a remove that matches nothing is an
 //	         error, because the map the worker believed it was changing moved.
+//	rename - move every URL from service From to service To. The old key is
+//	         dropped and To must not already carry domains, so a rename is a
+//	         move and never a silent merge.
 //
-// Ops are applied in the order remove, set, add, matching the DNS delta. A
-// service no op names is preserved.
+// Ops are applied in the order rename, remove, set, add, matching the DNS
+// delta. A service no op names is preserved.
 type coolifyDomainOp struct {
 	Op       string `json:"op"`
 	Service  string `json:"service"`
 	Domain   string `json:"domain,omitempty"`
 	Redirect string `json:"redirect,omitempty"`
+	// From and To are the rename form: rename moves every URL from From to To.
+	// They are exclusive with Service, Domain and Redirect.
+	From string `json:"from,omitempty"`
+	To   string `json:"to,omitempty"`
 }
 
 // coolifyDomainDiff is what changed for one service, for the approval card.
@@ -222,10 +229,22 @@ func validateCoolifyDomainOps(ops []coolifyDomainOp) error {
 	}
 	for i, op := range ops {
 		at := fmt.Sprintf("op %d", i+1)
-		switch strings.ToLower(strings.TrimSpace(op.Op)) {
+		name := strings.ToLower(strings.TrimSpace(op.Op))
+		switch name {
 		case "add", "set", "remove":
+		case "rename":
+			if strings.TrimSpace(op.From) == "" || strings.TrimSpace(op.To) == "" {
+				return fmt.Errorf("%s: rename needs from and to", at)
+			}
+			if strings.EqualFold(strings.TrimSpace(op.From), strings.TrimSpace(op.To)) {
+				return fmt.Errorf("%s: rename from and to name the same service", at)
+			}
+			if strings.TrimSpace(op.Service) != "" || strings.TrimSpace(op.Domain) != "" || strings.TrimSpace(op.Redirect) != "" {
+				return fmt.Errorf("%s: rename takes only from and to", at)
+			}
+			continue
 		default:
-			return fmt.Errorf("%s: op must be add, set or remove", at)
+			return fmt.Errorf("%s: op must be add, set, remove or rename", at)
 		}
 		if strings.TrimSpace(op.Service) == "" {
 			return fmt.Errorf("%s: service is required", at)
@@ -233,7 +252,7 @@ func validateCoolifyDomainOps(ops []coolifyDomainOp) error {
 		if !validRedirect(op.Redirect) {
 			return fmt.Errorf("%s: redirect must be www, non-www, or both", at)
 		}
-		switch strings.ToLower(strings.TrimSpace(op.Op)) {
+		switch name {
 		case "set":
 			if err := validateDomainList(op.Domain); err != nil {
 				return fmt.Errorf("%s: %w", at, err)
@@ -312,6 +331,9 @@ func applyCoolifyDomainOps(live map[string]coolify.ComposeDomain, services []str
 		known[name] = true
 	}
 	for _, op := range ops {
+		if strings.ToLower(strings.TrimSpace(op.Op)) == "rename" {
+			continue
+		}
 		if known[op.Service] {
 			continue
 		}
@@ -324,6 +346,29 @@ func applyCoolifyDomainOps(live map[string]coolify.ComposeDomain, services []str
 			continue
 		}
 		return nil, nil, fmt.Errorf("service %s is not in this compose application", op.Service)
+	}
+
+	// rename: move every URL from one service key to another. The old key is
+	// dropped and the new key must not already carry domains, so a rename is a
+	// move and never a silent merge.
+	for _, op := range ops {
+		if strings.ToLower(strings.TrimSpace(op.Op)) != "rename" {
+			continue
+		}
+		from := strings.TrimSpace(op.From)
+		to := strings.TrimSpace(op.To)
+		cur, ok := out[from]
+		if !ok {
+			return nil, nil, fmt.Errorf("rename %s: the service has no domains", from)
+		}
+		if _, exists := out[to]; exists {
+			return nil, nil, fmt.Errorf("rename %s to %s: %s already has domains", from, to, to)
+		}
+		if len(services) > 0 && !known[to] {
+			return nil, nil, fmt.Errorf("rename %s to %s: %s is not in this compose application", from, to, to)
+		}
+		out[to] = cur
+		delete(out, from)
 	}
 
 	// remove: drop one URL; a remove that matches nothing is a mistake.
