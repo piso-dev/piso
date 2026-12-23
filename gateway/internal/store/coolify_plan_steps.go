@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"piso/gateway/internal/coolify"
+	"piso/gateway/internal/gitaccess"
 )
 
 // The two Coolify plan steps the generic plan needs beyond the existing
@@ -92,6 +94,11 @@ type coolifyComposeCreateTarget struct {
 	// list). Coolify forces "80" on a dockercompose create, so the provider
 	// PATCHes it after create; blank leaves Coolify's default.
 	PortsExposes string `json:"portsExposes,omitempty"`
+	// ServicePrefix is the application prefix every compose service must carry,
+	// for example signaltracker. The gateway reads the compose file from the
+	// repository and refuses the step when a service does not start with it, so
+	// its log lines carry the application name and are selectable.
+	ServicePrefix string `json:"servicePrefix,omitempty"`
 	// The underscored spellings are accepted too, so a worker that copies
 	// Coolify's field names is not silently ignored.
 	GitConnectionIDSnake       string `json:"git_connection_id,omitempty"`
@@ -99,6 +106,7 @@ type coolifyComposeCreateTarget struct {
 	GitBranchSnake             string `json:"git_branch,omitempty"`
 	DockerComposeLocationSnake string `json:"docker_compose_location,omitempty"`
 	PortsExposesSnake          string `json:"ports_exposes,omitempty"`
+	ServicePrefixSnake         string `json:"service_prefix,omitempty"`
 }
 
 type coolifyComposeCreateProvider struct{}
@@ -134,6 +142,9 @@ func (coolifyComposeCreateProvider) Validate(target json.RawMessage) error {
 	if loc := firstNonEmpty(t.DockerComposeLocation, t.DockerComposeLocationSnake); strings.Contains(loc, "..") {
 		return fmt.Errorf("dockerComposeLocation must not contain ..")
 	}
+	if strings.TrimSpace(firstNonEmpty(t.ServicePrefix, t.ServicePrefixSnake)) == "" {
+		return fmt.Errorf("servicePrefix is required, so every compose service is named <servicePrefix>-<service> and is selectable in logs")
+	}
 	return nil
 }
 
@@ -159,7 +170,7 @@ func (coolifyComposeCreateProvider) Execute(ctx context.Context, client *http.Cl
 	return nil, fmt.Errorf("git compose create requires a resolved git credential")
 }
 
-func (coolifyComposeCreateProvider) ExecuteWithGitCredential(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, _ func(string) (string, bool), resolveGit func(connectionID, repoURL string) (string, bool)) (json.RawMessage, error) {
+func (coolifyComposeCreateProvider) ExecuteWithGitCredential(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, _ func(string) (string, bool), resolveGit func(connectionID, repoURL string) (GitCredential, bool)) (json.RawMessage, error) {
 	var t coolifyComposeCreateTarget
 	if err := json.Unmarshal(rec.Target, &t); err != nil {
 		return nil, fmt.Errorf("invalid compose target")
@@ -173,11 +184,20 @@ func (coolifyComposeCreateProvider) ExecuteWithGitCredential(ctx context.Context
 	connectionID := firstNonEmpty(t.GitConnectionID, t.GitConnectionIDSnake)
 	location := firstNonEmpty(t.DockerComposeLocation, t.DockerComposeLocationSnake)
 	portsExposes := firstNonEmpty(t.PortsExposes, t.PortsExposesSnake)
-	token, ok := resolveGit(connectionID, repo)
+	cred, ok := resolveGit(connectionID, repo)
 	if !ok {
 		// The connection is missing, out of scope, or does not cover this host.
 		// A later run may succeed, so the step is retryable.
 		return nil, &ActionError{Retryable: true, Err: fmt.Errorf("the git connection for %s is unavailable", repo)}
+	}
+	// Fail closed: a create step must name its application prefix, so the gate
+	// cannot be skipped by a record that predates the field.
+	prefix := strings.TrimSpace(firstNonEmpty(t.ServicePrefix, t.ServicePrefixSnake))
+	if prefix == "" {
+		return nil, &ActionError{Retryable: false, Err: fmt.Errorf("servicePrefix is required; re-author this step with the application prefix")}
+	}
+	if err := checkComposeServicePrefix(ctx, client, cred, repo, branch, location, prefix); err != nil {
+		return nil, err
 	}
 	// Reconcile by name within the project. A reused application gets the
 	// current credential written back, because Coolify keeps an encrypted copy
@@ -200,7 +220,7 @@ func (coolifyComposeCreateProvider) ExecuteWithGitCredential(ctx context.Context
 				// not the one this step owns. A human must resolve it.
 				return nil, &ActionError{Retryable: false, Err: fmt.Errorf("application %s already exists as %s (%s), not the requested compose app", app.Name, got.BuildPack, got.GitRepository)}
 			}
-			if err := coolify.SetGitHTTPSCredential(ctx, client, cfg, secret.Value, app.UUID, coolify.GitHTTPSUsername, token); err != nil {
+			if err := coolify.SetGitHTTPSCredential(ctx, client, cfg, secret.Value, app.UUID, coolify.GitHTTPSUsername, cred.Token); err != nil {
 				if errors.Is(err, coolify.ErrGitCredentialNotStored) {
 					return nil, &ActionError{Retryable: true, Err: err}
 				}
@@ -209,7 +229,7 @@ func (coolifyComposeCreateProvider) ExecuteWithGitCredential(ctx context.Context
 			if err := coolify.SetApplicationPortsExposes(ctx, client, cfg, secret.Value, app.UUID, portsExposes); err != nil {
 				return nil, err
 			}
-			return json.Marshal(app)
+			return composeCreateResult(ctx, client, cfg, cred.Token, app, prefix)
 		}
 	}
 	app, err := coolify.CreateGitComposeApplication(ctx, client, cfg, secret.Value, coolify.GitComposeApplicationRequest{
@@ -223,7 +243,7 @@ func (coolifyComposeCreateProvider) ExecuteWithGitCredential(ctx context.Context
 		GitBranch:             branch,
 		DockerComposeLocation: location,
 		GitHTTPSUsername:      coolify.GitHTTPSUsername,
-		GitHTTPSPassword:      token,
+		GitHTTPSPassword:      cred.Token,
 	})
 	if err != nil {
 		if errors.Is(err, coolify.ErrGitCredentialNotStored) {
@@ -234,7 +254,7 @@ func (coolifyComposeCreateProvider) ExecuteWithGitCredential(ctx context.Context
 	if err := coolify.SetApplicationPortsExposes(ctx, client, cfg, secret.Value, app.UUID, portsExposes); err != nil {
 		return nil, err
 	}
-	return json.Marshal(app)
+	return composeCreateResult(ctx, client, cfg, cred.Token, app, prefix)
 }
 
 // sameRepoBasename compares the last path segment of two repository URLs,
@@ -251,6 +271,93 @@ func repoBasename(repo string) string {
 		return repo[i+1:]
 	}
 	return repo
+}
+
+// repoOwnerName extracts "owner/name" from a clone URL or from an already
+// split "owner/name". It refuses a nested path, which the git API helpers do
+// not support.
+func repoOwnerName(repoURL string) (string, string, bool) {
+	value := strings.TrimSpace(repoURL)
+	if u, err := url.Parse(value); err == nil && u.Host != "" {
+		value = u.Path
+	}
+	value = strings.TrimSuffix(strings.Trim(value, "/"), ".git")
+	parts := strings.Split(value, "/")
+	if len(parts) != 2 {
+		return "", "", false
+	}
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return "", "", false
+		}
+	}
+	return parts[0], parts[1], true
+}
+
+// composePrefixProblems returns the services that do not carry the application
+// prefix. An empty service list means the compose document could not be read;
+// callers treat that as unknown, not as a failure.
+func composePrefixProblems(services []string, prefix string) []string {
+	prefix = strings.ToLower(strings.TrimSpace(prefix))
+	if prefix == "" || len(services) == 0 {
+		return nil
+	}
+	var out []string
+	for _, service := range services {
+		name := strings.ToLower(strings.TrimSpace(service))
+		if name == prefix || strings.HasPrefix(name, prefix+"-") {
+			continue
+		}
+		out = append(out, service)
+	}
+	return out
+}
+
+// checkComposeServicePrefix reads the compose file from the repository and
+// refuses the step when a service does not carry the application prefix. A
+// document it cannot parse yields no names, which is treated as unknown and
+// does not fail: an empty result for a guessed document must not become a hard
+// error. A missing file is a hard error, because the compose must be pushed
+// before the application is created.
+func checkComposeServicePrefix(ctx context.Context, client *http.Client, cred GitCredential, repo, branch, location, prefix string) error {
+	owner, name, ok := repoOwnerName(repo)
+	if !ok {
+		return &ActionError{Retryable: false, Err: fmt.Errorf("gitRepository must be a clone URL or owner/name, got %q", repo)}
+	}
+	path := strings.TrimSpace(location)
+	if path == "" {
+		path = "docker-compose.yaml"
+	}
+	path = strings.TrimPrefix(path, "/")
+	raw, err := gitaccess.ReadFile(ctx, client, cred.Config, cred.Token, owner+"/"+name, branch, path)
+	if err != nil {
+		if errors.Is(err, gitaccess.ErrFileNotFound) {
+			return &ActionError{Retryable: false, Err: fmt.Errorf("compose file %q was not found on branch %q of %s; commit and push it before this step", path, branch, owner+"/"+name)}
+		}
+		return &ActionError{Retryable: true, Err: err}
+	}
+	if problems := composePrefixProblems(coolify.ComposeServiceNames(string(raw)), prefix); len(problems) > 0 {
+		return &ActionError{Retryable: false, Err: fmt.Errorf("compose services %s do not carry the application prefix %q; name every service %s-<service>", strings.Join(problems, ", "), prefix, prefix)}
+	}
+	return nil
+}
+
+// composeCreateResult adds an advisory naming check to the created or reused
+// application. It reads the live compose document through Coolify, so a first
+// create that has not deployed yet yields no services and no warning. The check
+// never fails the step; the pre-create check is the hard gate.
+func composeCreateResult(ctx context.Context, client *http.Client, cfg coolify.Config, token string, app coolify.Application, prefix string) (json.RawMessage, error) {
+	warnings := []string{}
+	if strings.TrimSpace(prefix) != "" {
+		if view, err := coolify.GetComposeDomains(ctx, client, cfg, token, app.UUID); err == nil {
+			warnings = composePrefixProblems(view.Services, prefix)
+		}
+	}
+	result := struct {
+		coolify.Application
+		NamingWarnings []string `json:"namingWarnings,omitempty"`
+	}{Application: app, NamingWarnings: warnings}
+	return json.Marshal(result)
 }
 
 // coolifyAppReadProvider reads an application's live state. It is the refresh

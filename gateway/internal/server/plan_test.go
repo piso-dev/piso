@@ -37,7 +37,7 @@ func TestPlanViewCarriesLiteralTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	target := json.RawMessage(`{"projectUuid":"p1","serverUuid":"s1","name":"db","gitConnectionId":"git-1","gitRepository":"https://git.example.com/ns23-dev/v1-mono.git","gitBranch":"main","dockerComposeLocation":"deploy/docker-compose.yaml","envs":[{"key":"DB_URL","value":"postgres://user:pw@db/app"}]}`)
+	target := json.RawMessage(`{"projectUuid":"p1","serverUuid":"s1","name":"db","gitConnectionId":"git-1","gitRepository":"https://git.example.com/ns23-dev/v1-mono.git","gitBranch":"main","servicePrefix":"db","dockerComposeLocation":"deploy/docker-compose.yaml","envs":[{"key":"DB_URL","value":"postgres://user:pw@db/app"}]}`)
 	plan, _, _, err = s.Store.PlanAddStep(caller, plan.ID, plan.Version,
 		store.ProviderCoolify, store.ActionCreateComposeApp, connection.ID, "Create db", target, "test step", nil, nil)
 	if err != nil {
