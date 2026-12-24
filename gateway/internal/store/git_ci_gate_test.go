@@ -93,6 +93,69 @@ func TestGitWaitCIGateFailsAtDeadline(t *testing.T) {
 	}
 }
 
+func TestCIWorkflowMatches(t *testing.T) {
+	cases := []struct {
+		path, want string
+		ok         bool
+	}{
+		{"release.yml@refs/heads/main", ".gitea/workflows/release.yml", true},
+		{"release.yml@refs/heads/main", "release.yml", true},
+		{".gitea/workflows/release.yml", "release.yml", true},
+		{".github/workflows/release.yml", ".github/workflows/release.yml", true},
+		{".github/workflows/release.yml", "release.yml", true},
+		{"other.yml@refs/heads/main", ".gitea/workflows/release.yml", false},
+		{"release.yml@refs/heads/main", "", true},
+	}
+	for _, tc := range cases {
+		if got := ciWorkflowMatches(tc.path, tc.want); got != tc.ok {
+			t.Errorf("ciWorkflowMatches(%q, %q) = %v, want %v", tc.path, tc.want, got, tc.ok)
+		}
+	}
+}
+
+// Gitea reports a run path as "<workflow file>@<ref>", not the file path. A
+// target with the full path must still match, and an in-progress run (empty
+// conclusion) must not be read as a failure.
+func TestGitWaitCIGateGiteaPathAndFailure(t *testing.T) {
+	cfg := gitaccess.Config{Provider: "gitea", BaseURL: "https://git.test"}
+	secret := SecretRec{Kind: gitaccess.Kind, Git: &cfg, Value: "tok"}
+	rec := ExternalActionRec{
+		Provider: ProviderGit, Action: ActionWaitCI,
+		Target: json.RawMessage(`{"repository":"org/app","commit":"abc","workflow":".gitea/workflows/release.yml"}`),
+	}
+	conclusion := ""
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/actions/runs"):
+			status := "in_progress"
+			if conclusion != "" {
+				status = "completed"
+			}
+			return ciResponse(200, `{"total_count":1,"workflow_runs":[{"id":7,"path":"release.yml@refs/heads/main","status":"`+status+`","conclusion":"`+conclusion+`","head_sha":"abc"}]}`), nil
+		default:
+			return ciResponse(404, ""), nil
+		}
+	})}
+	p := gitWaitCIProvider{}
+	ctx := context.Background()
+	handle, err := p.Submit(ctx, client, secret, rec)
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	state, err := p.Poll(ctx, client, secret, rec, handle)
+	if err != nil || !state.Running || state.Failed {
+		t.Fatalf("an in-progress run must keep waiting: %+v err=%v", state, err)
+	}
+	conclusion = "failure"
+	state, err = p.Poll(ctx, client, secret, rec, handle)
+	if err != nil || !state.Failed {
+		t.Fatalf("a failed run must fail the gate: %+v err=%v", state, err)
+	}
+	if !strings.Contains(state.Detail, "failure") {
+		t.Fatalf("the detail must name the failed conclusion: %q", state.Detail)
+	}
+}
+
 func TestGitActionsVariablesProvider(t *testing.T) {
 	cfg := gitaccess.Config{Provider: "gitea", BaseURL: "https://git.test"}
 	secret := SecretRec{Kind: gitaccess.Kind, Git: &cfg, Value: "tok"}
