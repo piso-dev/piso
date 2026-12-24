@@ -552,6 +552,335 @@ func GetDateRange(ctx context.Context, client *http.Client, cfg Config, key, id 
 	return out, nil
 }
 
+// ---- Phase 1: extra website reads -----------------------------------------
+
+// Value is one distinct value of a filter field.
+type Value struct {
+	Value string `json:"value"`
+}
+
+// GetValues reads the distinct values of one filter field for a bounded range.
+// type names a filter column, for example path, browser or country.
+func GetValues(ctx context.Context, client *http.Client, cfg Config, key, id, valueType string, r Range, limit int) ([]Value, error) {
+	norm, err := cfg.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	websiteID, err := NormalizeID(id)
+	if err != nil {
+		return nil, err
+	}
+	query := r.values()
+	query.Set("type", valueType)
+	path := "/websites/" + url.PathEscape(websiteID) + "/values"
+	raw, err := call(ctx, client, norm, key, http.MethodGet, path, query, nil)
+	if err != nil {
+		return nil, err
+	}
+	var out []Value
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, &APIError{Method: http.MethodGet, Path: path, Message: "response was not the expected JSON"}
+	}
+	if out == nil {
+		out = []Value{}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// GetEvents reads the event rows for a bounded range. The row shape is Umami's
+// own; the caller bounds the count.
+func GetEvents(ctx context.Context, client *http.Client, cfg Config, key, id string, r Range, limit int) ([]map[string]any, error) {
+	return getRows(ctx, client, cfg, key, id, "events", r, limit)
+}
+
+// GetSessions reads the session rows for a bounded range.
+func GetSessions(ctx context.Context, client *http.Client, cfg Config, key, id string, r Range, limit int) ([]map[string]any, error) {
+	return getRows(ctx, client, cfg, key, id, "sessions", r, limit)
+}
+
+func getRows(ctx context.Context, client *http.Client, cfg Config, key, id, section string, r Range, limit int) ([]map[string]any, error) {
+	norm, err := cfg.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	websiteID, err := NormalizeID(id)
+	if err != nil {
+		return nil, err
+	}
+	query := r.values()
+	if limit > 0 {
+		query.Set("pageSize", fmt.Sprint(limit))
+	}
+	path := "/websites/" + url.PathEscape(websiteID) + "/" + section
+	raw, err := call(ctx, client, norm, key, http.MethodGet, path, query, nil)
+	if err != nil {
+		return nil, err
+	}
+	var out []map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, &APIError{Method: http.MethodGet, Path: path, Message: "response was not the expected JSON"}
+	}
+	if out == nil {
+		out = []map[string]any{}
+	}
+	return out, nil
+}
+
+// GetRealtime reads the realtime report for one website. Umami bounds the
+// window to the last 30 minutes, so there is no range argument.
+func GetRealtime(ctx context.Context, client *http.Client, cfg Config, key, id, timezone string) (json.RawMessage, error) {
+	norm, err := cfg.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	websiteID, err := NormalizeID(id)
+	if err != nil {
+		return nil, err
+	}
+	query := url.Values{}
+	if strings.TrimSpace(timezone) != "" {
+		query.Set("timezone", strings.TrimSpace(timezone))
+	}
+	path := "/realtime/" + url.PathEscape(websiteID)
+	return call(ctx, client, norm, key, http.MethodGet, path, query, nil)
+}
+
+// ---- Phase 2: links --------------------------------------------------------
+
+// Link is one tracked short link.
+type Link struct {
+	ID        string `json:"id"`
+	UserID    string `json:"userId,omitempty"`
+	CreatedAt string `json:"createdAt,omitempty"`
+	Name      string `json:"name"`
+	TeamID    string `json:"teamId,omitempty"`
+	URL       string `json:"url"`
+	Slug      string `json:"slug"`
+}
+
+// LinkList is one page of links.
+type LinkList struct {
+	Count int    `json:"count"`
+	Data  []Link `json:"data"`
+}
+
+// LinkQuery bounds a link list.
+type LinkQuery struct {
+	Page     int
+	PageSize int
+	Search   string
+}
+
+// LinkInput is the link-create payload.
+type LinkInput struct {
+	ID     string
+	Name   string
+	URL    string
+	Slug   string
+	TeamID string
+}
+
+// LinkUpdate is the link-update payload.
+type LinkUpdate struct {
+	Name string
+	URL  string
+	Slug string
+}
+
+// LinkShare is one public share of a link.
+type LinkShare struct {
+	ID   string `json:"id"`
+	Slug string `json:"slug"`
+	Name string `json:"name"`
+}
+
+// ListLinks lists the links on the account.
+func ListLinks(ctx context.Context, client *http.Client, cfg Config, key string, q LinkQuery) (LinkList, error) {
+	norm, err := cfg.Normalize()
+	if err != nil {
+		return LinkList{}, err
+	}
+	query := url.Values{}
+	if q.Page > 0 {
+		query.Set("page", fmt.Sprint(q.Page))
+	}
+	if q.PageSize > 0 {
+		query.Set("pageSize", fmt.Sprint(q.PageSize))
+	}
+	if strings.TrimSpace(q.Search) != "" {
+		query.Set("search", strings.TrimSpace(q.Search))
+	}
+	raw, err := call(ctx, client, norm, key, http.MethodGet, "/links", query, nil)
+	if err != nil {
+		return LinkList{}, err
+	}
+	var out LinkList
+	if err := json.Unmarshal(raw, &out); err != nil || out.Data == nil {
+		var arr []Link
+		if aerr := json.Unmarshal(raw, &arr); aerr == nil {
+			out = LinkList{Data: arr, Count: len(arr)}
+		} else if err != nil {
+			return LinkList{}, &APIError{Method: http.MethodGet, Path: "/links", Message: "response was not the expected JSON"}
+		}
+	}
+	if out.Data == nil {
+		out.Data = []Link{}
+	}
+	return out, nil
+}
+
+// GetLink reads one link by id.
+func GetLink(ctx context.Context, client *http.Client, cfg Config, key, id string) (Link, error) {
+	norm, err := cfg.Normalize()
+	if err != nil {
+		return Link{}, err
+	}
+	linkID, err := NormalizeID(id)
+	if err != nil {
+		return Link{}, err
+	}
+	path := "/links/" + url.PathEscape(linkID)
+	raw, err := call(ctx, client, norm, key, http.MethodGet, path, nil, nil)
+	if err != nil {
+		return Link{}, err
+	}
+	var out Link
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return Link{}, &APIError{Method: http.MethodGet, Path: path, Message: "response was not the expected JSON"}
+	}
+	return out, nil
+}
+
+// CreateLink adds a link. The id is used as given when set; a duplicate id is
+// refused, so the caller finds before it creates.
+func CreateLink(ctx context.Context, client *http.Client, cfg Config, key string, in LinkInput) (Link, error) {
+	norm, err := cfg.Normalize()
+	if err != nil {
+		return Link{}, err
+	}
+	body := map[string]any{
+		"name": strings.TrimSpace(in.Name),
+		"url":  strings.TrimSpace(in.URL),
+		"slug": strings.TrimSpace(in.Slug),
+	}
+	if in.ID != "" {
+		id, err := NormalizeID(in.ID)
+		if err != nil {
+			return Link{}, err
+		}
+		body["id"] = id
+	}
+	if strings.TrimSpace(in.TeamID) != "" {
+		body["teamId"] = strings.TrimSpace(in.TeamID)
+	}
+	raw, err := call(ctx, client, norm, key, http.MethodPost, "/links", nil, body)
+	if err != nil {
+		return Link{}, err
+	}
+	var out Link
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return Link{}, &APIError{Method: http.MethodPost, Path: "/links", Message: "response was not the expected JSON"}
+	}
+	return out, nil
+}
+
+// UpdateLink changes a link's name, url or slug.
+func UpdateLink(ctx context.Context, client *http.Client, cfg Config, key, id string, in LinkUpdate) (Link, error) {
+	norm, err := cfg.Normalize()
+	if err != nil {
+		return Link{}, err
+	}
+	linkID, err := NormalizeID(id)
+	if err != nil {
+		return Link{}, err
+	}
+	body := map[string]any{}
+	if strings.TrimSpace(in.Name) != "" {
+		body["name"] = strings.TrimSpace(in.Name)
+	}
+	if strings.TrimSpace(in.URL) != "" {
+		body["url"] = strings.TrimSpace(in.URL)
+	}
+	if strings.TrimSpace(in.Slug) != "" {
+		body["slug"] = strings.TrimSpace(in.Slug)
+	}
+	path := "/links/" + url.PathEscape(linkID)
+	raw, err := call(ctx, client, norm, key, http.MethodPost, path, nil, body)
+	if err != nil {
+		return Link{}, err
+	}
+	var out Link
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return Link{}, &APIError{Method: http.MethodPost, Path: path, Message: "response was not the expected JSON"}
+	}
+	return out, nil
+}
+
+// DeleteLink removes one link.
+func DeleteLink(ctx context.Context, client *http.Client, cfg Config, key, id string) error {
+	norm, err := cfg.Normalize()
+	if err != nil {
+		return err
+	}
+	linkID, err := NormalizeID(id)
+	if err != nil {
+		return err
+	}
+	_, err = call(ctx, client, norm, key, http.MethodDelete, "/links/"+url.PathEscape(linkID), nil, nil)
+	return err
+}
+
+// CreateLinkShare adds a public share to a link.
+func CreateLinkShare(ctx context.Context, client *http.Client, cfg Config, key, id, name string) (LinkShare, error) {
+	norm, err := cfg.Normalize()
+	if err != nil {
+		return LinkShare{}, err
+	}
+	linkID, err := NormalizeID(id)
+	if err != nil {
+		return LinkShare{}, err
+	}
+	body := map[string]any{"name": strings.TrimSpace(name)}
+	path := "/links/" + url.PathEscape(linkID) + "/shares"
+	raw, err := call(ctx, client, norm, key, http.MethodPost, path, nil, body)
+	if err != nil {
+		return LinkShare{}, err
+	}
+	var out LinkShare
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return LinkShare{}, &APIError{Method: http.MethodPost, Path: path, Message: "response was not the expected JSON"}
+	}
+	return out, nil
+}
+
+// GetLinkCharts reads the visitor charts for up to 20 links over a raw range.
+// The charts route takes startAt/endAt only, not a period.
+func GetLinkCharts(ctx context.Context, client *http.Client, cfg Config, key string, ids []string, startAt, endAt int64) (json.RawMessage, error) {
+	norm, err := cfg.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	clean := make([]string, 0, len(ids))
+	for _, id := range ids {
+		normalized, err := NormalizeID(id)
+		if err != nil {
+			return nil, err
+		}
+		clean = append(clean, normalized)
+	}
+	query := url.Values{"ids": {strings.Join(clean, ",")}}
+	if startAt > 0 {
+		query.Set("startAt", fmt.Sprint(startAt))
+	}
+	if endAt > 0 {
+		query.Set("endAt", fmt.Sprint(endAt))
+	}
+	return call(ctx, client, norm, key, http.MethodGet, "/links/charts", query, nil)
+}
+
 // call performs one Umami request and returns its JSON body. The key is sent in
 // the Authorization header and is never logged.
 func call(ctx context.Context, client *http.Client, cfg Config, key, method, path string, query url.Values, body any) (json.RawMessage, error) {
