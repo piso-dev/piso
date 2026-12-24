@@ -46,7 +46,10 @@ func (gitActionsSecretsProvider) ValidateRawTarget(target json.RawMessage) error
 	}
 	for _, s := range t.Secrets {
 		v := strings.TrimSpace(s.Value)
-		if v == "" || !isPlanReference(v) {
+		// Only $input: and $secret: supply a value that is not already in the
+		// plan record. A $step: value is a producer's public result, so it is
+		// not a secret source and must not stand in for one.
+		if v == "" || !isSecretReference(v) {
 			return fmt.Errorf("secret %s must use a $input: or $secret: reference; a plaintext value is never stored in a plan", s.Name)
 		}
 	}
