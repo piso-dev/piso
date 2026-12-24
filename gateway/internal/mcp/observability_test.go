@@ -244,6 +244,43 @@ func TestObservabilityErrorsGetParsesFramesAndTags(t *testing.T) {
 	}
 }
 
+// A glitchtip/create_project plan step needs an existing team slug. No other
+// read returns one, so the teams list carries the slug and each team's projects
+// so the plan can also reuse a project that already exists.
+func TestObservabilityTeamsListReturnsSlugsAndProjects(t *testing.T) {
+	st := activityStore(t)
+	cfg := observability.Config{Provider: observability.ProviderGlitchTip, BaseURL: "https://errors.internal", Org: "finite-complexity"}
+	if err := st.AddSecret(store.SecretRec{
+		ID: "gt1", Name: "glitchtip", Kind: observability.Kind, Observability: &cfg,
+		Value: "tok", GatewayOnly: true, Workers: []string{"demo"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var path string
+	h := New(st, nil, t.TempDir())
+	h.Now = fixedNow
+	h.ObservabilityHTTPClient = &http.Client{Transport: obsTransport(func(r *http.Request) (*http.Response, error) {
+		path = r.URL.Path
+		return obsReply(`[{"id":"1","slug":"finite-complexity","dateCreated":"2026-01-01T00:00:00Z","isMember":true,"memberCount":2,"projects":[{"id":"10","slug":"signaltracker","name":"signaltracker"}]}]`), nil
+	})}
+	// The connection's org is used when the call does not name one.
+	result, rpcErr := h.toolGlitchTipTeamsList(store.WorkerRec{Slug: "demo"}, json.RawMessage(`{}`))
+	if rpcErr != nil {
+		t.Fatalf("glitchtip_teams_list: %s", rpcErr.Message)
+	}
+	if path != "/api/0/organizations/finite-complexity/teams/" {
+		t.Fatalf("path = %q", path)
+	}
+	out := result.(map[string]any)
+	teams := out["teams"].([]observability.Team)
+	if len(teams) != 1 || teams[0].Slug != "finite-complexity" || len(teams[0].Projects) != 1 || teams[0].Projects[0].Slug != "signaltracker" {
+		t.Fatalf("teams = %+v", teams)
+	}
+	if out["org"] != "finite-complexity" {
+		t.Fatalf("org = %v", out["org"])
+	}
+}
+
 // The deployment tools read the Coolify connector, so the same connection that
 // lists servers also answers about applications and history.
 func TestDeploymentsListUsesTheCoolifyConnector(t *testing.T) {
@@ -281,6 +318,7 @@ func TestObservabilityToolsAreRegisteredReadOnly(t *testing.T) {
 	want := []string{
 		"metrics_labels", "metrics_query", "logs_labels", "logs_query",
 		"errors_list", "errors_get",
+		"glitchtip_teams_list",
 		"grafana_annotations", "grafana_alerts", "grafana_dashboards",
 		"deployments_list", "deployments_get",
 	}

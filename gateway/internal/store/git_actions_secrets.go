@@ -13,8 +13,9 @@ import (
 )
 
 // gitActionsSecretsTarget names the repository and the Actions secrets to
-// write. Each value is a $input: or $secret: reference resolved at execute, so
-// a plaintext secret never enters the plan record.
+// write. A value is a $step: reference to an earlier step's public result, or a
+// $input:/$secret: reference resolved at execute, so a plaintext secret never
+// enters the plan record.
 type gitActionsSecretsTarget struct {
 	Repository string                 `json:"repository"`
 	Secrets    []gitActionsSecretSpec `json:"secrets"`
@@ -46,11 +47,11 @@ func (gitActionsSecretsProvider) ValidateRawTarget(target json.RawMessage) error
 	}
 	for _, s := range t.Secrets {
 		v := strings.TrimSpace(s.Value)
-		// Only $input: and $secret: supply a value that is not already in the
-		// plan record. A $step: value is a producer's public result, so it is
-		// not a secret source and must not stand in for one.
-		if v == "" || !isSecretReference(v) {
-			return fmt.Errorf("secret %s must use a $input: or $secret: reference; a plaintext value is never stored in a plan", s.Name)
+		// A reference is the whole point: $step: is an earlier step's public
+		// result, and $input:/$secret: is a value supplied at execute. A
+		// plaintext value is refused so a secret never enters the plan record.
+		if v == "" || !isPlanReference(v) {
+			return fmt.Errorf("secret %s must use a $step:, $input: or $secret: reference; a plaintext value is never stored in a plan", s.Name)
 		}
 	}
 	return nil

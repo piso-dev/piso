@@ -273,11 +273,11 @@ func TestGitActionsSecretsValidateAndRaw(t *testing.T) {
 	if err := p.ValidateRawTarget(literal); err == nil {
 		t.Fatal("a plaintext value was accepted at proposal time")
 	}
-	// A $step: value is a producer's public result, already in the plan record,
-	// so it is not a secret source; only $input: and $secret: are allowed.
-	stepRef := json.RawMessage(`{"repository":"acme/app","secrets":[{"name":"NPM_TOKEN","value":"$step:s1.token"}]}`)
-	if err := p.ValidateRawTarget(stepRef); err == nil {
-		t.Fatal("a $step: value was accepted as a secret")
+	// A $step: value is an earlier step's public result, so the raw check
+	// accepts it. A genuinely secret value uses $input: or $secret:.
+	stepRef := json.RawMessage(`{"repository":"acme/app","secrets":[{"name":"NEXT_PUBLIC_SENTRY_DSN","value":"$step:gt.dsn"}]}`)
+	if err := p.ValidateRawTarget(stepRef); err != nil {
+		t.Fatalf("a $step: value was refused: %v", err)
 	}
 	dup := json.RawMessage(`{"repository":"acme/app","secrets":[{"name":"K","value":"$input:K"},{"name":"K","value":"$input:K"}]}`)
 	if err := p.Validate(dup); err == nil {

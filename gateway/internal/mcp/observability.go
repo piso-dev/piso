@@ -135,6 +135,19 @@ func (h *Handler) registerObservability() {
 		Call: h.toolErrorsGet,
 	})
 	h.Register(Tool{
+		Name:        "glitchtip_teams_list",
+		Description: "List the teams of one GlitchTip organisation, each with the projects it already owns. GlitchTip identifies a team by its slug and has no display name. A glitchtip/create_project plan step needs an existing team slug, and no other read returns one. Read-only.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"org":          map[string]any{"type": "string", "description": "Organisation slug. Defaults to the connection's."},
+				"connectionId": map[string]any{"type": "string", "description": "Optional GlitchTip connection id."},
+			},
+			"additionalProperties": false,
+		},
+		Call: h.toolGlitchTipTeamsList,
+	})
+	h.Register(Tool{
 		Name:        "grafana_annotations",
 		Description: "List Grafana annotations in a time window, optionally filtered by tags. Deploy markers and incident notes are the fastest way to line a symptom up with a change. Read-only.",
 		InputSchema: map[string]any{
@@ -701,6 +714,34 @@ func (h *Handler) toolErrorsGet(caller store.WorkerRec, args json.RawMessage) (a
 		return nil, &rpcError{Code: codeServer, Message: err.Error()}
 	}
 	return map[string]any{"connectionId": rec.ID, "event": event}, nil
+}
+
+func (h *Handler) toolGlitchTipTeamsList(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		Org          string `json:"org"`
+		ConnectionID string `json:"connectionId"`
+	}
+	if err := observabilityArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if rpcErr := h.observabilityReady(caller); rpcErr != nil {
+		return nil, rpcErr
+	}
+	session, rec, rpcErr := h.observabilitySession(caller, observability.ProviderGlitchTip, in.ConnectionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	org := strings.TrimSpace(in.Org)
+	if org == "" {
+		org = strings.TrimSpace(session.Config().Org)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), observability.DefaultTimeout)
+	defer cancel()
+	teams, err := session.TeamsList(ctx, org)
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	return map[string]any{"connectionId": rec.ID, "org": org, "teams": teams, "count": len(teams)}, nil
 }
 
 func (h *Handler) toolGrafanaAnnotations(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
