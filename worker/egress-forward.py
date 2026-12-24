@@ -14,7 +14,6 @@
 from __future__ import print_function
 
 import os
-import select
 import socket
 import ssl
 import sys
@@ -158,7 +157,11 @@ def dial_upstream(deadline):
         scheme, host, port, path = current_upstream()
         try:
             raw = socket.create_connection((host, port), timeout=min(5.0, remaining))
-            raw.settimeout(None)
+            # Keep a bounded timeout on the socket through the TLS handshake and
+            # the relay prelude. The dial retry budget must cover them too: a
+            # half-open public URL or a silent relay must not hang the forwarder
+            # past its deadline. Clear it only when the splice is ready.
+            raw.settimeout(max(0.5, min(remaining, 10.0)))
             if scheme == "https":
                 up = _ssl_wrap(raw, host)
             else:
@@ -179,6 +182,7 @@ def dial_upstream(deadline):
                     except Exception:
                         pass
                     raise OSError("relay prelude failed: %s" % head.split(b"\r\n", 1)[0])
+            up.settimeout(None)
             return up
         except OSError as exc:
             # A learned public URL that is not reachable yet must not strand
@@ -219,27 +223,41 @@ def send_all(sock, data):
         view = view[n:]
 
 
-def pipe(a, b):
+def _pump(src, dst):
+    """Copy one direction to EOF, then half-close the peer's write side.
+
+    One thread per direction. The old single-threaded select loop could not
+    read the gateway's answer while it was blocked writing a request body, so
+    an early response (auth failure, bad multipart) froze the connection until
+    the client gave up. Half-close lets the other direction finish normally.
+    """
     try:
         while True:
-            readable, _, _ = select.select([a, b], [], [], 120)
-            if not readable:
-                continue
-            for src, dst in ((a, b), (b, a)):
-                if src not in readable:
-                    continue
-                data = src.recv(65536)
-                if not data:
-                    return
-                send_all(dst, data)
+            data = src.recv(65536)
+            if not data:
+                break
+            send_all(dst, data)
     except Exception:
-        return
+        pass
     finally:
-        for sock in (a, b):
-            try:
-                sock.close()
-            except Exception:
-                pass
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except Exception:
+            pass
+
+
+def pipe(a, b):
+    t1 = threading.Thread(target=_pump, args=(a, b), daemon=True)
+    t2 = threading.Thread(target=_pump, args=(b, a), daemon=True)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    for sock in (a, b):
+        try:
+            sock.close()
+        except Exception:
+            pass
 
 
 def reject(client, status, reason):

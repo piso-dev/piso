@@ -37,6 +37,7 @@ const (
 	ProviderBrevo      = "brevo"
 	ProviderZoho       = "zoho"
 	ProviderUmami      = "umami"
+	ProviderGlitchTip  = "glitchtip"
 
 	ActionCreateRepo          = "create_repo"
 	ActionSetActionsSecrets   = "set_actions_secrets"
@@ -55,6 +56,10 @@ const (
 	ActionCreateApp           = "create_app"
 	ActionDeleteApp           = "delete_app"
 	ActionCreateProject       = "create_project"
+	ActionUpdateProject       = "update_project"
+	ActionDeleteProject       = "delete_project"
+	ActionRotateKey           = "rotate_key"
+	ActionSetAlert            = "set_alert"
 	ActionCreateComposeApp    = "create_compose_app"
 	ActionSetEnvMany          = "set_env_many"
 	ActionSetDomains          = "set_domains"
@@ -244,13 +249,20 @@ type ActionProvider interface {
 	MaxDuration() time.Duration
 }
 
+// GitCredential is the resolved configuration and token of a git connection.
+// The token is gateway-only and is never written to a record.
+type GitCredential struct {
+	Config gitaccess.Config
+	Token  string
+}
+
 // GitCredentialActionProvider is an ActionProvider that needs a git credential
 // resolved at execution. The executor binds resolveGit to the store, which
 // checks the connection kind, the repository host, and the worker scope. The
 // token is gateway-only and is never written to the record.
 type GitCredentialActionProvider interface {
 	ActionProvider
-	ExecuteWithGitCredential(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, resolve func(secretID string) (string, bool), resolveGit func(connectionID, repoURL string) (string, bool)) (json.RawMessage, error)
+	ExecuteWithGitCredential(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec, resolve func(secretID string) (string, bool), resolveGit func(connectionID, repoURL string) (GitCredential, bool)) (json.RawMessage, error)
 }
 
 // AsyncActionProvider is a provider whose operation is submitted and then
@@ -516,8 +528,8 @@ func (s *Store) ExecuteExternalAction(ctx context.Context, client *http.Client, 
 	var result json.RawMessage
 	var execErr error
 	if gcp, ok := provider.(GitCredentialActionProvider); ok {
-		result, execErr = gcp.ExecuteWithGitCredential(ctx, client, secret, exec, resolve, func(connectionID, repoURL string) (string, bool) {
-			return s.ResolveGitToken(exec.Slug, connectionID, repoURL)
+		result, execErr = gcp.ExecuteWithGitCredential(ctx, client, secret, exec, resolve, func(connectionID, repoURL string) (GitCredential, bool) {
+			return s.ResolveGitCredential(exec.Slug, connectionID, repoURL)
 		})
 	} else {
 		result, execErr = provider.Execute(ctx, client, secret, exec, resolve)
@@ -709,25 +721,35 @@ func (s *Store) secretByIDLocked(id string) (SecretRec, bool) {
 // git credential, its host covers the repository URL, and it is in the scope of
 // the worker the action runs for. It is gateway-only: the value never reaches a
 // worker or a proposal card.
-func (s *Store) ResolveGitToken(slug, connectionID, repoURL string) (string, bool) {
+// ResolveGitCredential resolves the config and token of the git connection that
+// covers repoURL and is in the worker's scope. It is the credential guard for a
+// provider that must read the repository: the connection kind, the repository
+// host, and the worker scope are all checked before the token is returned.
+func (s *Store) ResolveGitCredential(slug, connectionID, repoURL string) (GitCredential, bool) {
 	host := repoHost(repoURL)
 	if host == "" {
-		return "", false
+		return GitCredential{}, false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rec, ok := s.secretByIDLocked(connectionID)
 	if !ok || rec.Kind != gitaccess.Kind || rec.Git == nil || rec.Value == "" {
-		return "", false
+		return GitCredential{}, false
 	}
 	_, hosts, err := rec.Git.Normalize()
 	if err != nil || !hostInList(host, hosts) {
-		return "", false
+		return GitCredential{}, false
 	}
 	if !s.secretAssignedLocked(rec, slug) {
-		return "", false
+		return GitCredential{}, false
 	}
-	return rec.Value, true
+	return GitCredential{Config: *rec.Git, Token: rec.Value}, true
+}
+
+// ResolveGitToken is the token-only form of ResolveGitCredential.
+func (s *Store) ResolveGitToken(slug, connectionID, repoURL string) (string, bool) {
+	cred, ok := s.ResolveGitCredential(slug, connectionID, repoURL)
+	return cred.Token, ok
 }
 
 func repoHost(repoURL string) string {

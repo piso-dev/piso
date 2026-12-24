@@ -80,6 +80,10 @@ the prefixed name puts the application in the label. Select its logs with
 `{container=~"signaltracker-.*"}`. Use a regular expression, because the uuid
 and the deploy timestamp remain in the name.
 
+A `coolify/create_compose_app` step requires `servicePrefix`. The gateway reads
+the compose file from the repository and refuses the step when a service does
+not start with that prefix, so a plan fails before the application exists.
+
 ## Where to install things (never the repo, never /tmp)
 
 `/workspace` is the host's checkout: a toolchain downloaded there is one more

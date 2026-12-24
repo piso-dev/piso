@@ -134,6 +134,9 @@ type Manager struct {
 	// yet, and the manager answers with an acknowledgement instead, so the
 	// front door can be verified end to end before delivery is wired in.
 	Handle func(ctx context.Context, m Message) error
+	// Note, when set, receives short diagnostic lines for the dashboard ring,
+	// alongside log.Printf. It carries no credential.
+	Note func(format string, args ...any)
 	// Lease asks the coordinator for the single-poller lease on a bot resource.
 	// Nil means this gateway polls without one: a standalone gateway has no
 	// coordinator to ask, and a test drives the poller directly. A bot that was
@@ -174,6 +177,15 @@ func NewManager(st *store.Store, h *http.Client) *Manager {
 	// still controls claim expiry.
 	m.Local = NewLocalFrontDoor(st, m.clock)
 	return m
+}
+
+// note logs one diagnostic line to the process log and, when set, the
+// dashboard ring.
+func (m *Manager) note(format string, args ...any) {
+	log.Printf(format, args...)
+	if m.Note != nil {
+		m.Note(format, args...)
+	}
 }
 
 func (m *Manager) clock() time.Time {
@@ -305,7 +317,7 @@ func (m *Manager) Run(ctx context.Context) {
 			}
 			continue
 		}
-		log.Printf("telegram: %v", err)
+		m.note("telegram: %v", err)
 		m.setFailed(err)
 		if !sleep(ctx, jitter(backoff)) {
 			return
@@ -465,7 +477,7 @@ func (m *Manager) session(ctx context.Context, rec store.SecretRec, grant LeaseG
 			// whoever consumes it.
 			offset = updates[n-1].UpdateID + 1
 			if err := m.Store.SetTelegramOffset(offset); err != nil {
-				log.Printf("telegram: offset: %v", err)
+				m.note("telegram: offset: %v", err)
 			}
 		}
 		m.setStatus(func(s *Status) {
@@ -531,7 +543,7 @@ func (m *Manager) Deliver(ctx context.Context, c *Client, token string, u Update
 			m.reply(ctx, c, token, msg.Chat.ID, noWorkerMessage)
 			return
 		}
-		log.Printf("telegram: handle: %v", err)
+		m.note("telegram: handle: %v", err)
 		m.reply(ctx, c, token, msg.Chat.ID, "That message could not be delivered to the worker.")
 	}
 }
@@ -632,7 +644,7 @@ func (m *Manager) downloadFile(job fileJob) {
 	defer cancel()
 	c := NewClient(m.HTTP)
 	if err := m.ReceiveFile(ctx, job.token, job.msg, job.kind, job.file, job.name); err != nil {
-		log.Printf("telegram: inbound file: %v", err)
+		m.note("telegram: inbound file: %v", err)
 		rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer rcancel()
 		if errors.Is(err, ErrNoRecipient) {

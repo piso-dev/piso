@@ -384,6 +384,42 @@ func TestFileUploadsVideoWithSendVideo(t *testing.T) {
 	}
 }
 
+func TestFileUploadTimesOutAStalledBotAPI(t *testing.T) {
+	s := testServer(t)
+	setLiveSupervisor(t, s, mailWorker)
+	if err := s.Store.AddSecret(store.SecretRec{
+		ID: "sec_bot", Name: "Telegram bot", Kind: model.SecretKindTelegram,
+		GatewayOnly: true, Value: botToken, CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Store.UpsertTelegramUser(store.TelegramUser{UserID: 9, ChatID: 9, ClaimedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	old := telegramUploadTimeout
+	telegramUploadTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { telegramUploadTimeout = old })
+	// The Bot API never answers. The handler must not wait forever.
+	s.Telegram.HTTP = &http.Client{Transport: handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	})}}
+
+	var buf strings.Builder
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("worker", mailWorker)
+	_ = mw.WriteField("chatId", "9")
+	part, _ := mw.CreateFormFile("file", "report.txt")
+	_, _ = part.Write([]byte("hello file"))
+	_ = mw.Close()
+	req := httptest.NewRequest("POST", "/api/v1/worker/file", strings.NewReader(buf.String()))
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	s.WorkerHandler().ServeHTTP(rec, req)
+	if rec.Code != 502 {
+		t.Fatalf("stalled upload: got %d %s, want 502", rec.Code, rec.Body.String())
+	}
+}
+
 func TestInboundFileIsQueuedForTheWorker(t *testing.T) {
 	s := testServer(t)
 	s.attachTelegramMailbox()

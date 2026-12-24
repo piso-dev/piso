@@ -142,7 +142,7 @@ func (p coolifyDeployProvider) Poll(ctx context.Context, client *http.Client, se
 	}
 	healthURL, skip := coolify.ApplicationHealthURL(ctx, client, cfg, secret.Value, t.ApplicationUUID, t.HealthURL, t.HealthPath)
 	if healthURL == "" {
-		return PollState{Detail: d.Status, Result: healthResultJSON(d.Status, false, skip, nil)}, nil
+		return PollState{Detail: d.Status, Result: healthResultJSON(d.Status, t.ApplicationUUID, false, skip, nil)}, nil
 	}
 	health, herr := coolify.ProbeApplicationHealth(ctx, client, healthURL)
 	if herr != nil {
@@ -160,14 +160,14 @@ func (p coolifyDeployProvider) Poll(ctx context.Context, client *http.Client, se
 		}
 		return PollState{Running: true, Detail: fmt.Sprintf("%s; waiting for stability (%ds/%ds)", d.Status, health.UptimeSeconds, t.StabilitySeconds)}, nil
 	}
-	return PollState{Detail: d.Status, Result: healthResultJSON(d.Status, true, "", &health)}, nil
+	return PollState{Detail: d.Status, Result: healthResultJSON(d.Status, t.ApplicationUUID, true, "", &health)}, nil
 }
 
 // healthResultJSON is the step result for a finished deployment. It records
 // which gate applied, so a plan can tell a verified release from one gated only
 // on Coolify's status.
-func healthResultJSON(status string, probed bool, skip string, health *coolify.AppHealth) json.RawMessage {
-	out := map[string]any{"deploymentStatus": status, "healthProbed": probed}
+func healthResultJSON(status, applicationUUID string, probed bool, skip string, health *coolify.AppHealth) json.RawMessage {
+	out := map[string]any{"deploymentStatus": status, "applicationUuid": applicationUUID, "healthProbed": probed}
 	if skip != "" {
 		out["healthSkipReason"] = skip
 	}

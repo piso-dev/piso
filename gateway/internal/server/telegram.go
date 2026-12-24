@@ -112,6 +112,7 @@ func (s *Server) registerTelegram(mux *http.ServeMux) {
 	mount := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, csrf.Handler(h)) }
 	mount("GET /api/v1/telegram/assignments", s.handleTelegramAssignments)
 	mount("GET /api/v1/telegram", s.handleTelegramStatus)
+	mount("GET /api/v1/telegram/diagnostics", s.handleTelegramDiagnostics)
 	mount("POST /api/v1/telegram", s.handleTelegramConnect)
 	mount("DELETE /api/v1/telegram", s.handleTelegramDisconnect)
 	mount("POST /api/v1/telegram/claim", s.handleTelegramClaim)
@@ -181,6 +182,44 @@ func (s *Server) handleTelegramStatus(w http.ResponseWriter, r *http.Request) {
 		out.Warning += "Showing the cached allow-list: the coordinator could not be reached."
 	}
 	writeJSON(w, 200, out)
+}
+
+// handleTelegramDiagnostics returns the per-gateway supervisor event ring and a
+// mailbox summary. It is the data behind the dashboard diagnostics panel and
+// carries no credential.
+func (s *Server) handleTelegramDiagnostics(w http.ResponseWriter, r *http.Request) {
+	serviceHeaders(w)
+	writeJSON(w, 200, map[string]any{
+		"events":  s.Diagnostics.List(),
+		"mailbox": s.mailboxSummary(),
+	})
+}
+
+// mailboxSummary counts the durable queue, so the panel can show a growing
+// backlog or a redelivery loop without reading state.json.
+func (s *Server) mailboxSummary() map[string]any {
+	var pending, delivered, attempts int
+	var oldest time.Time
+	for _, m := range s.Store.Mail() {
+		switch m.State {
+		case store.MailPending:
+			pending++
+		case store.MailDelivered:
+			delivered++
+		}
+		attempts += m.Attempts
+		if !m.Received.IsZero() && (oldest.IsZero() || m.Received.Before(oldest)) {
+			oldest = m.Received
+		}
+	}
+	out := map[string]any{
+		"pending": pending, "delivered": delivered, "attempts": attempts,
+		"total": pending + delivered,
+	}
+	if !oldest.IsZero() {
+		out["oldest"] = oldest
+	}
+	return out
 }
 
 func (s *Server) handleTelegramConnect(w http.ResponseWriter, r *http.Request) {

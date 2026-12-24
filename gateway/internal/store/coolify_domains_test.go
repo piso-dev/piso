@@ -278,3 +278,54 @@ func asActionError(err error, target **ActionError) bool {
 	}
 	return false
 }
+
+func TestApplyCoolifyDomainOpsRenameMovesEveryURL(t *testing.T) {
+	live := map[string]coolify.ComposeDomain{
+		"api": {Domain: "https://api.example.com:3000,https://api2.example.com:3000", Redirect: "both"},
+	}
+	out, changes, err := applyCoolifyDomainOps(live, []string{"signaltracker-api"}, []coolifyDomainOp{{Op: "rename", From: "api", To: "signaltracker-api"}})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if _, ok := out["api"]; ok {
+		t.Fatal("the old service key was kept")
+	}
+	if out["signaltracker-api"].Domain != live["api"].Domain || out["signaltracker-api"].Redirect != "both" {
+		t.Fatalf("renamed service = %+v", out["signaltracker-api"])
+	}
+	if len(changes) != 2 {
+		t.Fatalf("a rename must report both keys changed: %+v", changes)
+	}
+	if live["api"].Domain != "https://api.example.com:3000,https://api2.example.com:3000" {
+		t.Fatal("the live map was mutated")
+	}
+}
+
+func TestApplyCoolifyDomainOpsRenameRefusals(t *testing.T) {
+	live := map[string]coolify.ComposeDomain{"api": {Domain: "https://api.example.com"}}
+	if _, _, err := applyCoolifyDomainOps(live, []string{"signaltracker-api"}, []coolifyDomainOp{{Op: "rename", From: "ghost", To: "signaltracker-api"}}); err == nil {
+		t.Fatal("a rename from a service with no domains was accepted")
+	}
+	both := map[string]coolify.ComposeDomain{"api": {Domain: "https://api.example.com"}, "ui": {Domain: "https://ui.example.com"}}
+	if _, _, err := applyCoolifyDomainOps(both, []string{"ui"}, []coolifyDomainOp{{Op: "rename", From: "api", To: "ui"}}); err == nil {
+		t.Fatal("a rename onto a key that already has domains was accepted")
+	}
+	if _, _, err := applyCoolifyDomainOps(live, []string{"other"}, []coolifyDomainOp{{Op: "rename", From: "api", To: "signaltracker-api"}}); err == nil {
+		t.Fatal("a rename to a service not in the compose was accepted")
+	}
+}
+
+func TestValidateCoolifyDomainOpsRenameShape(t *testing.T) {
+	if err := validateCoolifyDomainOps([]coolifyDomainOp{{Op: "rename", From: "api", To: "signaltracker-api"}}); err != nil {
+		t.Fatalf("a valid rename was refused: %v", err)
+	}
+	if err := validateCoolifyDomainOps([]coolifyDomainOp{{Op: "rename", From: "api"}}); err == nil {
+		t.Fatal("a rename without to was accepted")
+	}
+	if err := validateCoolifyDomainOps([]coolifyDomainOp{{Op: "rename", From: "api", To: "api"}}); err == nil {
+		t.Fatal("a rename to the same service was accepted")
+	}
+	if err := validateCoolifyDomainOps([]coolifyDomainOp{{Op: "rename", From: "api", To: "x", Service: "api"}}); err == nil {
+		t.Fatal("a rename carrying service was accepted")
+	}
+}

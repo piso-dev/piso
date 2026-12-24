@@ -52,6 +52,7 @@ func (s *Server) WorkerHandler() http.Handler {
 	mux.HandleFunc("POST /api/v1/worker/reply", s.handleWorkerReply)
 	mux.HandleFunc("GET /api/v1/worker/file", s.handleWorkerGetFile)
 	mux.HandleFunc("POST /api/v1/worker/file", s.handleWorkerFile)
+	mux.HandleFunc("POST /api/v1/worker/link", s.handleWorkerLink)
 	mux.HandleFunc("POST /api/v1/worker/status", s.handleWorkerStatus)
 	mux.HandleFunc("GET /api/v1/worker/nudges", s.handleWorkerGetNudges)
 	mux.HandleFunc("POST /api/v1/worker/nudges/ack", s.handleWorkerAckNudges)

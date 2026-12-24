@@ -37,7 +37,7 @@ func TestPlanViewCarriesLiteralTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	target := json.RawMessage(`{"projectUuid":"p1","serverUuid":"s1","name":"db","gitConnectionId":"git-1","gitRepository":"https://git.example.com/ns23-dev/v1-mono.git","gitBranch":"main","dockerComposeLocation":"deploy/docker-compose.yaml","envs":[{"key":"DB_URL","value":"postgres://user:pw@db/app"}]}`)
+	target := json.RawMessage(`{"projectUuid":"p1","serverUuid":"s1","name":"db","gitConnectionId":"git-1","gitRepository":"https://git.example.com/ns23-dev/v1-mono.git","gitBranch":"main","servicePrefix":"db","dockerComposeLocation":"deploy/docker-compose.yaml","envs":[{"key":"DB_URL","value":"postgres://user:pw@db/app"}]}`)
 	plan, _, _, err = s.Store.PlanAddStep(caller, plan.ID, plan.Version,
 		store.ProviderCoolify, store.ActionCreateComposeApp, connection.ID, "Create db", target, "test step", nil, nil)
 	if err != nil {
@@ -212,5 +212,39 @@ func TestMissingPlanInputsSkipsSucceededSteps(t *testing.T) {
 	in := planRunInput{Values: map[string]string{"s2.OLD_SECRET": "x"}, Options: map[string]bool{}}
 	if missing := missingPlanInputs([]store.ExternalActionRec{done, pending}, in, ""); len(missing) != 0 {
 		t.Fatalf("a succeeded step must not gate the run: %v", missing)
+	}
+}
+
+// A Run-all plan whose last step succeeds must move to complete; the runner
+// used to drop out and leave it "running".
+func TestRunPlanPassCompletesAPlanWhenAllStepsSucceed(t *testing.T) {
+	s := testServer(t)
+	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
+	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	plan, _, err := s.Store.ProposePlan(caller, "req-complete", "", "Finish a plan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, _, _, err = s.Store.PlanAddStep(caller, plan.ID, plan.Version,
+		store.ProviderCoolify, store.ActionRestart, connection.ID, "Restart api",
+		json.RawMessage(`{"applicationUuid":"app-1"}`), "complete test", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Store.PlanSetRunning(plan.ID); err != nil {
+		t.Fatal(err)
+	}
+	s.HTTP = &http.Client{Transport: coolifyTestTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+	})}
+	// The first pass runs the step; the second sees every step succeeded.
+	s.runPlanPass(context.Background())
+	s.runPlanPass(context.Background())
+	got, ok := s.Store.Plan(plan.ID)
+	if !ok {
+		t.Fatal("plan disappeared")
+	}
+	if got.Status != store.PlanStatusComplete {
+		t.Fatalf("plan status = %q, want %q", got.Status, store.PlanStatusComplete)
 	}
 }
