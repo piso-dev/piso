@@ -37,6 +37,7 @@ const (
 	ProviderBrevo      = "brevo"
 	ProviderZoho       = "zoho"
 	ProviderUmami      = "umami"
+	ProviderGlitchTip  = "glitchtip"
 
 	ActionCreateRepo          = "create_repo"
 	ActionSetActionsSecrets   = "set_actions_secrets"
@@ -55,6 +56,10 @@ const (
 	ActionCreateApp           = "create_app"
 	ActionDeleteApp           = "delete_app"
 	ActionCreateProject       = "create_project"
+	ActionUpdateProject       = "update_project"
+	ActionDeleteProject       = "delete_project"
+	ActionRotateKey           = "rotate_key"
+	ActionSetAlert            = "set_alert"
 	ActionCreateComposeApp    = "create_compose_app"
 	ActionSetEnvMany          = "set_env_many"
 	ActionSetDomains          = "set_domains"
