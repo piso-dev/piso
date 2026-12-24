@@ -243,11 +243,16 @@ type SecretRec struct {
 	Name          string                `json:"name"`
 	Placeholder   string                `json:"placeholder"`
 	Value         string                `json:"value"`
-	Kind          string                `json:"kind,omitempty"` // opaque or provider-specific token
-	EnvKey        string                `json:"envKey,omitempty"`
-	AllowedHosts  []string              `json:"allowedHosts,omitempty"`
-	Workers       []string              `json:"workers,omitempty"` // empty or "*" = all workers
-	CreatedAt     time.Time             `json:"createdAt"`
+	// AdminValue is an optional second Git token with owner/admin rights on the
+	// original repository. It is gateway-only: never returned by a view, never
+	// substituted into worker traffic, and used only for operations the Git
+	// server guards with admin. Empty falls back to Value.
+	AdminValue   string    `json:"adminValue,omitempty"`
+	Kind         string    `json:"kind,omitempty"` // opaque or provider-specific token
+	EnvKey       string    `json:"envKey,omitempty"`
+	AllowedHosts []string  `json:"allowedHosts,omitempty"`
+	Workers      []string  `json:"workers,omitempty"` // empty or "*" = all workers
+	CreatedAt    time.Time `json:"createdAt"`
 	// ContentVersion is the coordinator version this copy was synced at. 0
 	// means the secret has never been published, so it has no base to be
 	// stale against.
@@ -753,6 +758,7 @@ func (s *Store) RevokeSecret(id string, version int) error {
 		rec := s.state.Secrets[i]
 		old := rec.ContentVersion
 		rec.Value = ""
+		rec.AdminValue = ""
 		rec.Revoked = true
 		rec.ContentVersion = version
 		s.state.Secrets[i] = rec
@@ -1993,6 +1999,16 @@ func recordOnlyPattern(r Record, patternID string) bool {
 // equal and no concurrent write was ever detected. copyRecs had the same problem
 // one level down, so Secrets() handed out shared slices too, including to the
 // publish pass that iterates it.
+// GitToken returns the token to use for an operation. An admin operation uses
+// AdminValue when it is set and falls back to the default Value, so a
+// single-token connection keeps working.
+func (r SecretRec) GitToken(admin bool) string {
+	if admin && strings.TrimSpace(r.AdminValue) != "" {
+		return r.AdminValue
+	}
+	return r.Value
+}
+
 func cloneSecretRec(rec SecretRec) SecretRec {
 	out := rec
 	out.AllowedHosts = append([]string(nil), rec.AllowedHosts...)

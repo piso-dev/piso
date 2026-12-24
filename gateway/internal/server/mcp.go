@@ -189,6 +189,7 @@ func (s *Server) handleRevokeMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	if sec, ok := s.Store.SecretByID(rec.SecretID); ok {
 		sec.Value = ""
+		sec.AdminValue = ""
 		if err := s.Store.ReplaceSecret(sec); err != nil {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return

@@ -94,7 +94,7 @@ func (gitRepoProvider) Execute(ctx context.Context, client *http.Client, secret 
 	if err != nil {
 		return nil, err
 	}
-	repo, err := gitaccess.Create(ctx, client, *secret.Git, secret.Value, secret.ID, t.Creation)
+	repo, err := gitaccess.Create(ctx, client, *secret.Git, secret.GitToken(true), secret.ID, t.Creation)
 	if err != nil {
 		var ce *gitaccess.CreationError
 		if errors.As(err, &ce) {

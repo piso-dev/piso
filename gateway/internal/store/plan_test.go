@@ -301,6 +301,67 @@ func TestGitActionsSecretsRequiresConnectionGrant(t *testing.T) {
 	}
 }
 
+// The plan page must show the grant refusal before a human clicks Run. The
+// execution-time Revalidate error is only logged, so without Ready the page
+// shows a blocked plan with no reason.
+func TestGitActionsReadyReportsTheGrant(t *testing.T) {
+	without := SecretRec{Kind: gitaccess.Kind, Git: &gitaccess.Config{Provider: "gitea", BaseURL: "https://git.test"}}
+	if ready, reason := (gitActionsSecretsProvider{}).Ready(without, ExternalActionRec{}, nil); ready || !strings.Contains(reason, "Actions secrets") {
+		t.Fatalf("secrets Ready = %v, %q", ready, reason)
+	}
+	if ready, reason := (gitActionsVariablesProvider{}).Ready(without, ExternalActionRec{}, nil); ready || !strings.Contains(reason, "Actions variables") {
+		t.Fatalf("variables Ready = %v, %q", ready, reason)
+	}
+	granted := SecretRec{Kind: gitaccess.Kind, Git: &gitaccess.Config{Provider: "gitea", BaseURL: "https://git.test", AllowActionsSecrets: true, AllowActionsVariables: true}}
+	if ready, reason := (gitActionsSecretsProvider{}).Ready(granted, ExternalActionRec{}, nil); !ready {
+		t.Fatalf("granted secrets Ready = false: %q", reason)
+	}
+	if ready, reason := (gitActionsVariablesProvider{}).Ready(granted, ExternalActionRec{}, nil); !ready {
+		t.Fatalf("granted variables Ready = false: %q", reason)
+	}
+}
+
+// A connection the worker is not scoped to passes SecretByID but fails at
+// execution. Readiness must catch it, so the page names the reason.
+func TestPlanStepReadinessNamesAnUnassignedConnection(t *testing.T) {
+	st := planStore(t)
+	cfg := gitaccess.Config{Provider: "gitea", BaseURL: "https://git.test", AllowActionsSecrets: true}
+	if err := st.AddSecret(SecretRec{ID: "git-other", Kind: gitaccess.Kind, Git: &cfg, Value: "tok", Workers: []string{"other"}}); err != nil {
+		t.Fatal(err)
+	}
+	step := ExternalActionRec{
+		ID: "s1", PlanID: "plan_x", Provider: ProviderGit, Action: ActionSetActionsSecrets,
+		ConnectionID: "git-other", Slug: "demo",
+		Target: json.RawMessage(`{"repository":"acme/app","secrets":[{"name":"K","value":"$input:K"}]}`),
+	}
+	ready, reason := st.PlanStepReadiness(step)
+	if ready || !strings.Contains(reason, "not assigned") {
+		t.Fatalf("ready=%v reason=%q", ready, reason)
+	}
+}
+
+// The step-run route re-checks the execution-time conditions synchronously, so
+// a missing grant is an error the page shows instead of a run that starts and
+// refuses silently.
+func TestPlanStepPreflightReturnsTheGrantRefusal(t *testing.T) {
+	st := planStore(t)
+	cfg := gitaccess.Config{Provider: "gitea", BaseURL: "https://git.test"}
+	if err := st.AddSecret(SecretRec{ID: "git", Kind: gitaccess.Kind, Git: &cfg, Value: "tok", Workers: []string{"demo"}}); err != nil {
+		t.Fatal(err)
+	}
+	step := ExternalActionRec{
+		ID: "s1", RequestID: "req-s1", Worker: "piso-worker-demo", Slug: "demo",
+		ConnectionID: "git", Provider: ProviderGit, Action: ActionSetActionsSecrets,
+		Status: ActionStatusProposed, Revision: 1,
+		Target: json.RawMessage(`{"repository":"acme/app","secrets":[{"name":"K","value":"$input:K"}]}`),
+	}
+	st.state.ExternalActions = append(st.state.ExternalActions, step)
+	err := st.PlanStepPreflight(step.ID, step.Revision)
+	if err == nil || !strings.Contains(err.Error(), "Actions secrets") {
+		t.Fatalf("preflight = %v", err)
+	}
+}
+
 // An edit keeps the step id and position, so a later $step: reference still
 // resolves, and it bumps the revision so an earlier approval cannot run.
 func TestPlanEditStepKeepsIdentityAndBumpsRevision(t *testing.T) {

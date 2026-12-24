@@ -89,14 +89,15 @@ func (c Config) APIBase() string {
 // Bundle lives inside the existing sealed secret envelope, not in public
 // coordinator metadata. The vault still holds just the token for substitution.
 type Bundle struct {
-	Version int      `json:"version"`
-	Config  Config   `json:"config"`
-	Token   string   `json:"token"`
-	Workers []string `json:"workers,omitempty"`
+	Version    int      `json:"version"`
+	Config     Config   `json:"config"`
+	Token      string   `json:"token"`
+	AdminToken string   `json:"adminToken,omitempty"`
+	Workers    []string `json:"workers,omitempty"`
 }
 
-func Encode(c Config, token string, workers []string) (string, error) {
-	b, err := json.Marshal(Bundle{Version: 1, Config: c, Token: token, Workers: workers})
+func Encode(c Config, token, adminToken string, workers []string) (string, error) {
+	b, err := json.Marshal(Bundle{Version: 1, Config: c, Token: token, AdminToken: adminToken, Workers: workers})
 	return string(b), err
 }
 func Decode(plain string) (Bundle, error) {

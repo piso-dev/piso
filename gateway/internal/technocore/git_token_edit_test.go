@@ -15,8 +15,13 @@ import (
 
 func gitEnvelope(t *testing.T, id tc.Identity, resourceID, token string) envelope {
 	t.Helper()
+	return gitEnvelopeTokens(t, id, resourceID, token, "")
+}
+
+func gitEnvelopeTokens(t *testing.T, id tc.Identity, resourceID, token, adminToken string) envelope {
+	t.Helper()
 	cfg := gitaccess.Config{Provider: "gitea", TokenType: "user", BaseURL: "https://git.example.test"}
-	bundle, err := gitaccess.Encode(cfg, token, []string{"demo"})
+	bundle, err := gitaccess.Encode(cfg, token, adminToken, []string{"demo"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,6 +44,23 @@ func gitEnvelope(t *testing.T, id tc.Identity, resourceID, token string) envelop
 	}
 }
 
+func TestGitAdminTokenReplicatesToAPeer(t *testing.T) {
+	id, err := tc.Generate("https://s", "gw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj := gitEnvelopeTokens(t, id, "rid-admin", "user-token", "admin-token")
+	obj.ContentVersion = 1
+	peer := testStore(t)
+	if _, err := applyEnvelope(peer, id, obj); err != nil {
+		t.Fatal(err)
+	}
+	rec, ok := peer.SecretByID("tc_rid-admin")
+	if !ok || rec.Value != "user-token" || rec.AdminValue != "admin-token" {
+		t.Fatalf("peer tokens = %q / %q (ok=%v)", rec.Value, rec.AdminValue, ok)
+	}
+}
+
 func TestGitTokenEditSurvivesNewerRewrap(t *testing.T) {
 	st := testStore(t)
 	id, err := tc.Generate("https://s", "gw")
@@ -46,7 +68,7 @@ func TestGitTokenEditSurvivesNewerRewrap(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := gitaccess.Config{Provider: "gitea", TokenType: "user", BaseURL: "https://git.example.test"}
-	oldBundle, _ := gitaccess.Encode(cfg, "old-token", []string{"demo"})
+	oldBundle, _ := gitaccess.Encode(cfg, "old-token", "", []string{"demo"})
 	if err := st.AddSecret(store.SecretRec{
 		ID: "tc_rid-1", Name: "Gitea", Kind: gitaccess.Kind, Git: &cfg,
 		Placeholder: "piso_git_x", EnvKey: "TEA_TOKEN", Workers: []string{"demo"},

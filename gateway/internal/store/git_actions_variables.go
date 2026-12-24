@@ -68,6 +68,10 @@ func (gitActionsVariablesProvider) Validate(target json.RawMessage) error {
 	return nil
 }
 
+func (gitActionsVariablesProvider) Ready(secret SecretRec, _ ExternalActionRec, _ map[string]json.RawMessage) (bool, string) {
+	return gitActionsReady(secret, false)
+}
+
 func (gitActionsVariablesProvider) Revalidate(secret SecretRec, rec ExternalActionRec, human bool) error {
 	if secret.Kind != gitaccess.Kind || secret.Git == nil {
 		return fmt.Errorf("Git connection is unavailable to this worker")
@@ -92,7 +96,7 @@ func (gitActionsVariablesProvider) Execute(ctx context.Context, client *http.Cli
 		specs = append(specs, gitaccess.VariableSpec{Name: v.Name, Value: v.Value})
 		names = append(names, v.Name)
 	}
-	if err := gitaccess.SetActionsVariables(ctx, client, *secret.Git, secret.Value, secret.ID, t.Repository, specs); err != nil {
+	if err := gitaccess.SetActionsVariables(ctx, client, *secret.Git, secret.GitToken(true), secret.ID, t.Repository, specs); err != nil {
 		var ve *gitaccess.VariableError
 		if errors.As(err, &ve) {
 			return nil, &ActionError{Retryable: ve.Retryable, Ambiguous: ve.Ambiguous, Err: err}

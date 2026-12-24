@@ -90,6 +90,10 @@ func (gitActionsSecretsProvider) Validate(target json.RawMessage) error {
 	return nil
 }
 
+func (gitActionsSecretsProvider) Ready(secret SecretRec, _ ExternalActionRec, _ map[string]json.RawMessage) (bool, string) {
+	return gitActionsReady(secret, true)
+}
+
 func (gitActionsSecretsProvider) Revalidate(secret SecretRec, rec ExternalActionRec, human bool) error {
 	if secret.Kind != gitaccess.Kind || secret.Git == nil {
 		return fmt.Errorf("Git connection is unavailable to this worker")
@@ -114,7 +118,7 @@ func (gitActionsSecretsProvider) Execute(ctx context.Context, client *http.Clien
 		specs = append(specs, gitaccess.SecretSpec{Name: s.Name, Value: s.Value})
 		names = append(names, s.Name)
 	}
-	if err := gitaccess.SetActionsSecrets(ctx, client, *secret.Git, secret.Value, secret.ID, t.Repository, specs); err != nil {
+	if err := gitaccess.SetActionsSecrets(ctx, client, *secret.Git, secret.GitToken(true), secret.ID, t.Repository, specs); err != nil {
 		var se *gitaccess.SecretError
 		if errors.As(err, &se) {
 			return nil, &ActionError{Retryable: se.Retryable, Ambiguous: se.Ambiguous, Err: err}
@@ -125,6 +129,23 @@ func (gitActionsSecretsProvider) Execute(ctx context.Context, client *http.Clien
 }
 
 func init() { registerActionProvider(gitActionsSecretsProvider{}) }
+
+// gitActionsReady runs the connection checks a plan page needs before a human
+// clicks Run. Revalidate repeats them at execution, but its error is only
+// logged once the run is in flight, so the page would show a blocked plan with
+// no reason. The same checks here put the reason on the step and disable Run.
+func gitActionsReady(secret SecretRec, secrets bool) (bool, string) {
+	if secret.Kind != gitaccess.Kind || secret.Git == nil {
+		return false, "Git connection is unavailable to this worker"
+	}
+	if secrets && !secret.Git.AllowActionsSecrets {
+		return false, "this Git connection does not allow writing Actions secrets; enable it in the connection"
+	}
+	if !secrets && !secret.Git.AllowActionsVariables {
+		return false, "this Git connection does not allow writing Actions variables; enable it in the connection"
+	}
+	return true, ""
+}
 
 // isPlanReference reports whether a target string is a plan reference the
 // executor substitutes, rather than a literal.

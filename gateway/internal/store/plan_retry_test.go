@@ -63,6 +63,27 @@ func TestUnknownOutcomeIsNeverRetried(t *testing.T) {
 	}
 }
 
+// A run refused after readiness passed must still leave a message on the step,
+// so the plan page shows why nothing happened. The step stays proposed and
+// runnable; a later attempt can clear the message.
+func TestPlanStepRefusedLeavesAMessage(t *testing.T) {
+	st := planStore(t)
+	step := retryStep("step-refused", "plan-1", false)
+	step.Status = ActionStatusProposed
+	st.state.ExternalActions = append(st.state.ExternalActions, step)
+	st.PlanStepRefused(step.ID, "this Git connection does not allow writing Actions secrets; enable it in the connection")
+	got, ok := st.ExternalAction(step.ID)
+	if !ok {
+		t.Fatal("step not found")
+	}
+	if !strings.Contains(got.Error, "Actions secrets") {
+		t.Fatalf("error = %q", got.Error)
+	}
+	if got.Status != ActionStatusProposed {
+		t.Fatalf("status = %q", got.Status)
+	}
+}
+
 // The provider gets a resolved target, but the record keeps the authored
 // $input: reference. A resolved secret must never be written back: the plan
 // page reads the stored target, so persisting it would show the plaintext and

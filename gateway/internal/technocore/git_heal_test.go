@@ -37,7 +37,7 @@ func TestHealLeavesPlainTokenGitRowsUntouched(t *testing.T) {
 func TestHealDecodesStoredBundle(t *testing.T) {
 	st := testStore(t)
 	config := gitaccess.Config{Provider: "gitea", TokenType: "user", BaseURL: "https://git.example.test", Hints: map[string]string{"merge": "denied"}}
-	sealed, err := gitaccess.Encode(config, "real-gitea-token", []string{"demo"})
+	sealed, err := gitaccess.Encode(config, "real-gitea-token", "", []string{"demo"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestHealDecodesStoredBundle(t *testing.T) {
 func TestHealThenPublishSendsHealedBundle(t *testing.T) {
 	st := testStore(t)
 	config := gitaccess.Config{Provider: "gitea", TokenType: "user", BaseURL: "https://git.example.test", Hints: map[string]string{}}
-	sealed, err := gitaccess.Encode(config, "real-gitea-token", nil)
+	sealed, err := gitaccess.Encode(config, "real-gitea-token", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
