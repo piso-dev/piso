@@ -137,6 +137,121 @@ func (h *Handler) registerUmami() {
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
 		Call:        h.toolUmamiAccountGet,
 	})
+	h.Register(Tool{
+		Name:        "umami_website_values",
+		Description: "List the distinct values of one filter field for a Umami website over a bounded range, for example every path, browser or country. type is required. Read-only; no API key is returned.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"websiteId":    map[string]any{"type": "string", "description": "The website id (a UUID)."},
+				"type":         map[string]any{"type": "string", "description": "The filter column, for example path, referrer, browser, os, device or country."},
+				"period":       map[string]any{"type": "string", "description": "Optional range name: today, 24h, 7d, 30d, 90d, 6month or 12month."},
+				"startAt":      map[string]any{"type": "integer", "description": "Optional range start in milliseconds. Requires endAt."},
+				"endAt":        map[string]any{"type": "integer", "description": "Optional range end in milliseconds. Requires startAt."},
+				"limit":        map[string]any{"type": "integer", "description": "Optional row cap, 1 to 1000."},
+				"connectionId": map[string]any{"type": "string", "description": "Optional Umami connection id. Required only when more than one is assigned to this worker."},
+			},
+			"required":             []string{"websiteId", "type"},
+			"additionalProperties": false,
+		},
+		Call: h.toolUmamiWebsiteValues,
+	})
+	h.Register(Tool{
+		Name:        "umami_website_events",
+		Description: "List recent event rows for one Umami website over a bounded range. The row shape is Umami's own. Read-only; no API key is returned.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"websiteId":    map[string]any{"type": "string", "description": "The website id (a UUID)."},
+				"period":       map[string]any{"type": "string", "description": "Optional range name: today, 24h, 7d, 30d, 90d, 6month or 12month."},
+				"startAt":      map[string]any{"type": "integer", "description": "Optional range start in milliseconds. Requires endAt."},
+				"endAt":        map[string]any{"type": "integer", "description": "Optional range end in milliseconds. Requires startAt."},
+				"limit":        map[string]any{"type": "integer", "description": "Optional row cap, 1 to 1000."},
+				"connectionId": map[string]any{"type": "string", "description": "Optional Umami connection id."},
+			},
+			"required":             []string{"websiteId"},
+			"additionalProperties": false,
+		},
+		Call: h.toolUmamiWebsiteEvents,
+	})
+	h.Register(Tool{
+		Name:        "umami_website_sessions",
+		Description: "List recent session rows for one Umami website over a bounded range. The row shape is Umami's own. Read-only; no API key is returned.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"websiteId":    map[string]any{"type": "string", "description": "The website id (a UUID)."},
+				"period":       map[string]any{"type": "string", "description": "Optional range name: today, 24h, 7d, 30d, 90d, 6month or 12month."},
+				"startAt":      map[string]any{"type": "integer", "description": "Optional range start in milliseconds. Requires endAt."},
+				"endAt":        map[string]any{"type": "integer", "description": "Optional range end in milliseconds. Requires startAt."},
+				"limit":        map[string]any{"type": "integer", "description": "Optional row cap, 1 to 1000."},
+				"connectionId": map[string]any{"type": "string", "description": "Optional Umami connection id."},
+			},
+			"required":             []string{"websiteId"},
+			"additionalProperties": false,
+		},
+		Call: h.toolUmamiWebsiteSessions,
+	})
+	h.Register(Tool{
+		Name:        "umami_website_realtime",
+		Description: "Read the realtime report for one Umami website: current visitors, recent events and pageviews. Umami bounds the window to the last 30 minutes. Read-only; no API key is returned.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"websiteId":    map[string]any{"type": "string", "description": "The website id (a UUID)."},
+				"timezone":     map[string]any{"type": "string", "description": "Optional IANA timezone, for example Europe/London."},
+				"connectionId": map[string]any{"type": "string", "description": "Optional Umami connection id."},
+			},
+			"required":             []string{"websiteId"},
+			"additionalProperties": false,
+		},
+		Call: h.toolUmamiWebsiteRealtime,
+	})
+	h.Register(Tool{
+		Name:        "umami_links_list",
+		Description: "List the tracked links on an Umami connection, with each link's id, name, slug, url and teamId. Read-only; no API key is returned.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"page":         map[string]any{"type": "integer", "description": "Optional page number, starting at 1."},
+				"pageSize":     map[string]any{"type": "integer", "description": "Optional rows per page, 1 to 100."},
+				"search":       map[string]any{"type": "string", "description": "Optional name or slug filter."},
+				"connectionId": map[string]any{"type": "string", "description": "Optional Umami connection id. Required only when more than one is assigned to this worker."},
+			},
+			"additionalProperties": false,
+		},
+		Call: h.toolUmamiLinksList,
+	})
+	h.Register(Tool{
+		Name:        "umami_link_get",
+		Description: "Read one Umami tracked link by id, including its name, slug, url and teamId. Read-only; no API key is returned.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"linkId":       map[string]any{"type": "string", "description": "The link id (a UUID)."},
+				"connectionId": map[string]any{"type": "string", "description": "Optional Umami connection id."},
+			},
+			"required":             []string{"linkId"},
+			"additionalProperties": false,
+		},
+		Call: h.toolUmamiLinkGet,
+	})
+	h.Register(Tool{
+		Name:        "umami_link_stats",
+		Description: "Read the visitor charts for up to 20 Umami links over an optional raw range. The charts route defaults to the last 7 days. Read-only; no API key is returned.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"linkIds":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "One to twenty link ids (UUIDs)."},
+				"startAt":      map[string]any{"type": "integer", "description": "Optional range start in milliseconds. Requires endAt."},
+				"endAt":        map[string]any{"type": "integer", "description": "Optional range end in milliseconds. Requires startAt."},
+				"connectionId": map[string]any{"type": "string", "description": "Optional Umami connection id."},
+			},
+			"required":             []string{"linkIds"},
+			"additionalProperties": false,
+		},
+		Call: h.toolUmamiLinkStats,
+	})
 }
 
 // UmamiWebsiteListing is the websites_list result: one entry per connection, so
@@ -557,4 +672,234 @@ func (h *Handler) toolUmamiAccountGet(caller store.WorkerRec, args json.RawMessa
 		out.Connections = append(out.Connections, UmamiAccountConnection{ConnectionID: rec.ID, Name: rec.Name, Host: cfg.AllowedHost(), Account: account})
 	}
 	return out, nil
+}
+
+// umamiResolve is the shared guard for a single-connection tool: it checks the
+// worker may use Umami, resolves the one connection, and normalizes its config.
+func (h *Handler) umamiResolve(caller store.WorkerRec, connectionID string) (store.SecretRec, umami.Config, *rpcError) {
+	if rerr := h.umamiReady(caller); rerr != nil {
+		return store.SecretRec{}, umami.Config{}, rerr
+	}
+	rec, rpcErr := h.umamiConnectionFor(caller, connectionID)
+	if rpcErr != nil {
+		return store.SecretRec{}, umami.Config{}, rpcErr
+	}
+	cfg, err := rec.Umami.Normalize()
+	if err != nil {
+		return store.SecretRec{}, umami.Config{}, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	return rec, cfg, nil
+}
+
+func (h *Handler) toolUmamiWebsiteValues(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		WebsiteID    string `json:"websiteId"`
+		Type         string `json:"type"`
+		Period       string `json:"period"`
+		StartAt      int64  `json:"startAt"`
+		EndAt        int64  `json:"endAt"`
+		Limit        int    `json:"limit"`
+		ConnectionID string `json:"connectionId"`
+	}
+	if err := umamiArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(in.WebsiteID) == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "websiteId is required"}
+	}
+	if strings.TrimSpace(in.Type) == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "type is required"}
+	}
+	if in.Limit < 0 || in.Limit > 1000 {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "limit must be 1 to 1000"}
+	}
+	rng, rerr := umamiRange(in.Period, in.StartAt, in.EndAt)
+	if rerr != nil {
+		return nil, rerr
+	}
+	rec, cfg, rpcErr := h.umamiResolve(caller, in.ConnectionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), umami.Timeout)
+	defer cancel()
+	values, err := umami.GetValues(ctx, h.UmamiHTTPClient, cfg, rec.Value, in.WebsiteID, in.Type, rng, in.Limit)
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	return map[string]any{"connectionId": rec.ID, "name": rec.Name, "host": cfg.AllowedHost(), "websiteId": in.WebsiteID, "type": in.Type, "values": values}, nil
+}
+
+func (h *Handler) toolUmamiWebsiteEvents(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		WebsiteID    string `json:"websiteId"`
+		Period       string `json:"period"`
+		StartAt      int64  `json:"startAt"`
+		EndAt        int64  `json:"endAt"`
+		Limit        int    `json:"limit"`
+		ConnectionID string `json:"connectionId"`
+	}
+	if err := umamiArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(in.WebsiteID) == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "websiteId is required"}
+	}
+	if in.Limit < 0 || in.Limit > 1000 {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "limit must be 1 to 1000"}
+	}
+	rng, rerr := umamiRange(in.Period, in.StartAt, in.EndAt)
+	if rerr != nil {
+		return nil, rerr
+	}
+	rec, cfg, rpcErr := h.umamiResolve(caller, in.ConnectionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), umami.Timeout)
+	defer cancel()
+	rows, err := umami.GetEvents(ctx, h.UmamiHTTPClient, cfg, rec.Value, in.WebsiteID, rng, in.Limit)
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	return map[string]any{"connectionId": rec.ID, "name": rec.Name, "host": cfg.AllowedHost(), "websiteId": in.WebsiteID, "events": rows}, nil
+}
+
+func (h *Handler) toolUmamiWebsiteSessions(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		WebsiteID    string `json:"websiteId"`
+		Period       string `json:"period"`
+		StartAt      int64  `json:"startAt"`
+		EndAt        int64  `json:"endAt"`
+		Limit        int    `json:"limit"`
+		ConnectionID string `json:"connectionId"`
+	}
+	if err := umamiArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(in.WebsiteID) == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "websiteId is required"}
+	}
+	if in.Limit < 0 || in.Limit > 1000 {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "limit must be 1 to 1000"}
+	}
+	rng, rerr := umamiRange(in.Period, in.StartAt, in.EndAt)
+	if rerr != nil {
+		return nil, rerr
+	}
+	rec, cfg, rpcErr := h.umamiResolve(caller, in.ConnectionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), umami.Timeout)
+	defer cancel()
+	rows, err := umami.GetSessions(ctx, h.UmamiHTTPClient, cfg, rec.Value, in.WebsiteID, rng, in.Limit)
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	return map[string]any{"connectionId": rec.ID, "name": rec.Name, "host": cfg.AllowedHost(), "websiteId": in.WebsiteID, "sessions": rows}, nil
+}
+
+func (h *Handler) toolUmamiWebsiteRealtime(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		WebsiteID    string `json:"websiteId"`
+		Timezone     string `json:"timezone"`
+		ConnectionID string `json:"connectionId"`
+	}
+	if err := umamiArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(in.WebsiteID) == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "websiteId is required"}
+	}
+	rec, cfg, rpcErr := h.umamiResolve(caller, in.ConnectionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), umami.Timeout)
+	defer cancel()
+	realtime, err := umami.GetRealtime(ctx, h.UmamiHTTPClient, cfg, rec.Value, in.WebsiteID, in.Timezone)
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	return map[string]any{"connectionId": rec.ID, "name": rec.Name, "host": cfg.AllowedHost(), "websiteId": in.WebsiteID, "realtime": realtime}, nil
+}
+
+func (h *Handler) toolUmamiLinksList(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		Page         int    `json:"page"`
+		PageSize     int    `json:"pageSize"`
+		Search       string `json:"search"`
+		ConnectionID string `json:"connectionId"`
+	}
+	if err := umamiArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if in.Page < 0 || in.PageSize < 0 || in.PageSize > 100 {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "page must be 0 or more and pageSize must be 1 to 100"}
+	}
+	rec, cfg, rpcErr := h.umamiResolve(caller, in.ConnectionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), umami.Timeout)
+	defer cancel()
+	list, err := umami.ListLinks(ctx, h.UmamiHTTPClient, cfg, rec.Value, umami.LinkQuery{Page: in.Page, PageSize: in.PageSize, Search: in.Search})
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	return map[string]any{"connectionId": rec.ID, "name": rec.Name, "host": cfg.AllowedHost(), "links": list.Data, "count": list.Count}, nil
+}
+
+func (h *Handler) toolUmamiLinkGet(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		LinkID       string `json:"linkId"`
+		ConnectionID string `json:"connectionId"`
+	}
+	if err := umamiArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(in.LinkID) == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "linkId is required"}
+	}
+	rec, cfg, rpcErr := h.umamiResolve(caller, in.ConnectionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), umami.Timeout)
+	defer cancel()
+	link, err := umami.GetLink(ctx, h.UmamiHTTPClient, cfg, rec.Value, in.LinkID)
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	return map[string]any{"connectionId": rec.ID, "name": rec.Name, "host": cfg.AllowedHost(), "link": link}, nil
+}
+
+func (h *Handler) toolUmamiLinkStats(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		LinkIDs      []string `json:"linkIds"`
+		StartAt      int64    `json:"startAt"`
+		EndAt        int64    `json:"endAt"`
+		ConnectionID string   `json:"connectionId"`
+	}
+	if err := umamiArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if len(in.LinkIDs) == 0 || len(in.LinkIDs) > 20 {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "linkIds must name 1 to 20 links"}
+	}
+	if (in.StartAt == 0) != (in.EndAt == 0) {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "startAt and endAt must both be set"}
+	}
+	rec, cfg, rpcErr := h.umamiResolve(caller, in.ConnectionID)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), umami.Timeout)
+	defer cancel()
+	charts, err := umami.GetLinkCharts(ctx, h.UmamiHTTPClient, cfg, rec.Value, in.LinkIDs, in.StartAt, in.EndAt)
+	if err != nil {
+		return nil, &rpcError{Code: codeServer, Message: err.Error()}
+	}
+	return map[string]any{"connectionId": rec.ID, "name": rec.Name, "host": cfg.AllowedHost(), "linkIds": in.LinkIDs, "charts": charts}, nil
 }

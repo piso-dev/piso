@@ -92,6 +92,10 @@ const (
 	ActionWebsiteReset       = "website_reset"
 	ActionWebsiteDelete      = "website_delete"
 	ActionWebsiteTransfer    = "website_transfer"
+	ActionLinkCreate         = "link_create"
+	ActionLinkUpdate         = "link_update"
+	ActionLinkShareCreate    = "link_share_create"
+	ActionLinkDelete         = "link_delete"
 )
 
 // ExternalActionRec is one durable proposal for a mutation against an

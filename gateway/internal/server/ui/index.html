@@ -9046,6 +9046,7 @@ function gitBindInputs() {
       const umamiOperations = [
         ['read', 'Read websites, stats and the account'],
         ['websiteWrite', 'Create, update, share, reset, delete or transfer a website'],
+        ['linkWrite', 'Create, update, share or delete a tracked link'],
       ];
       const umamiHints = umamiOperations.map(([key, label]) => [key, label]);
       let umamiDraft = null;
@@ -9059,7 +9060,7 @@ function gitBindInputs() {
           id, step: 0, name: connection?.name || '',
           apiKey: '', apiHost: config.apiHost || 'https://api.umami.is/v1',
           workers: (connection?.workers || []).join(', '),
-          allow: {read: true, websiteWrite: allow.includes('websiteWrite')},
+          allow: {read: true, websiteWrite: allow.includes('websiteWrite'), linkWrite: allow.includes('linkWrite')},
           hints: {...(config.hints || {})}, confirmHost: false,
           error: '', busy: false, check: null,
         };

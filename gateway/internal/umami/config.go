@@ -29,10 +29,11 @@ const Kind = "umami"
 const (
 	OpRead         = "read"
 	OpWebsiteWrite = "websiteWrite"
+	OpLinkWrite    = "linkWrite"
 )
 
 // Operations is the complete vocabulary, in the order the dashboard offers it.
-var Operations = []string{OpRead, OpWebsiteWrite}
+var Operations = []string{OpRead, OpWebsiteWrite, OpLinkWrite}
 
 // defaultAPIHost is the Umami Cloud API origin. A self-hosted instance sets its
 // own origin, for example https://analytics.example.com/api.
