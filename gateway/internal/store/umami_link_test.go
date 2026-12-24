@@ -69,6 +69,29 @@ func TestUmamiLinkCreateCreatesWhenAbsent(t *testing.T) {
 	}
 }
 
+// A missing link answers 200 null, not 404. The create must read that as
+// absent and create, not as an existing link with empty fields.
+func TestUmamiLinkCreateCreatesWhenTheReadIsNull(t *testing.T) {
+	secret := umamiSecret(t, umami.OpLinkWrite)
+	p := umamiLinkCreateProvider{}
+	target := umamiLinkPin(t, p, secret, `{"id":"`+umamiWebsiteID+`","name":"App","url":"https://x","slug":"abcdefgh"}`)
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet {
+			return umamiReply(200, `null`)(r)
+		}
+		return umamiReply(200, `{"id":"`+umamiWebsiteID+`","name":"App","url":"https://x","slug":"abcdefgh"}`)(r)
+	})}
+	rec := ExternalActionRec{Provider: ProviderUmami, Action: ActionLinkCreate, ConnectionID: secret.ID, Target: target, Approved: true}
+	out, err := p.Execute(context.Background(), client, secret, rec, nil)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	var got umamiLinkCreateResult
+	if json.Unmarshal(out, &got) != nil || !got.Created || got.Reused {
+		t.Fatalf("result = %s", out)
+	}
+}
+
 func TestUmamiLinkCreateRequiresGrant(t *testing.T) {
 	secret := umamiSecret(t) // read-only connection
 	p := umamiLinkCreateProvider{}

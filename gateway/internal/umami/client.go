@@ -72,6 +72,41 @@ func redact(message, key string) string {
 	return strings.ReplaceAll(message, key, "[redacted]")
 }
 
+// umamiErrorMessage pulls a short message out of an error body. Umami's own
+// shape nests it: {"error":{"message":"Unauthorized","code":...,"status":...}}.
+// Some routes answer a flat {"message":"..."} or {"error":"..."}. A body that
+// matches none of those, or is not JSON, becomes a generic message rather than
+// echoing the body.
+func umamiErrorMessage(raw []byte, key string) string {
+	var envelope struct {
+		Message string          `json:"message"`
+		Error   json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(raw, &envelope) != nil {
+		return "request was rejected"
+	}
+	if message := strings.TrimSpace(envelope.Message); message != "" {
+		return redact(message, key)
+	}
+	if len(envelope.Error) > 0 {
+		var plain string
+		if json.Unmarshal(envelope.Error, &plain) == nil {
+			if message := strings.TrimSpace(plain); message != "" {
+				return redact(message, key)
+			}
+		}
+		var nested struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(envelope.Error, &nested) == nil {
+			if message := strings.TrimSpace(nested.Message); message != "" {
+				return redact(message, key)
+			}
+		}
+	}
+	return "request was rejected"
+}
+
 // Website is one Umami website record. Only the fields the connector reads are
 // kept; a response is never passed through raw.
 type Website struct {
@@ -223,6 +258,12 @@ func GetWebsite(ctx context.Context, client *http.Client, cfg Config, key, id st
 	var out Website
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return Website{}, &APIError{Method: http.MethodGet, Path: path, Message: "response was not the expected JSON"}
+	}
+	// Umami answers 200 with a body of null when the id is unknown, so an empty
+	// record is the not-found signal; the HTTP status is not. Without this, the
+	// error body is read as an existing website and the find-or-create conflicts.
+	if strings.TrimSpace(out.ID) == "" {
+		return Website{}, ErrNotFound
 	}
 	return out, nil
 }
@@ -751,6 +792,11 @@ func GetLink(ctx context.Context, client *http.Client, cfg Config, key, id strin
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return Link{}, &APIError{Method: http.MethodGet, Path: path, Message: "response was not the expected JSON"}
 	}
+	// As with GetWebsite, Umami answers 200 with a body of null for an unknown
+	// link id, so an empty record means not-found.
+	if strings.TrimSpace(out.ID) == "" {
+		return Link{}, ErrNotFound
+	}
 	return out, nil
 }
 
@@ -928,18 +974,7 @@ func call(ctx context.Context, client *http.Client, cfg Config, key, method, pat
 		return nil, fmt.Errorf("%w: Umami answered HTTP %d", ErrUnconfirmed, resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		var apiErr struct {
-			Message string `json:"message"`
-			Error   string `json:"error"`
-		}
-		if json.Unmarshal(raw, &apiErr) == nil && (apiErr.Message != "" || apiErr.Error != "") {
-			message := apiErr.Message
-			if message == "" {
-				message = apiErr.Error
-			}
-			return nil, &APIError{Method: method, Path: path, Status: resp.StatusCode, Message: redact(message, key)}
-		}
-		return nil, &APIError{Method: method, Path: path, Status: resp.StatusCode, Message: "request was rejected"}
+		return nil, &APIError{Method: method, Path: path, Status: resp.StatusCode, Message: umamiErrorMessage(raw, key)}
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return json.RawMessage("{}"), nil
