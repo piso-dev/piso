@@ -58,7 +58,7 @@ func TestExpandNameserverPlanStepTargetPinsRevision(t *testing.T) {
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(getList)), Header: http.Header{}}, nil
 	})}
-	target := json.RawMessage(`{"domain":"example.com","host":"api.namecheap.com","mode":"custom","nameservers":["ns1.cloudflare.com","ns2.cloudflare.com"]}`)
+	target := json.RawMessage(`{"domain":"example.com","mode":"custom","nameservers":["ns1.cloudflare.com","ns2.cloudflare.com"]}`)
 	out, err := st.ExpandPlanStepTarget(context.Background(), client, ProviderNamecheap, ActionSetNameservers, "nc", target)
 	if err != nil {
 		t.Fatalf("expand: %v", err)
@@ -69,6 +69,12 @@ func TestExpandNameserverPlanStepTargetPinsRevision(t *testing.T) {
 	}
 	if rev, _ := got["baseRevision"].(string); rev == "" {
 		t.Fatalf("baseRevision not pinned: %s", out)
+	}
+	if got["host"] != cfg.AllowedHost() {
+		t.Fatalf("host not pinned: %s", out)
+	}
+	if err := (nameserverChangeProvider{}).Validate(out); err != nil {
+		t.Fatalf("the expanded step is still refused: %v", err)
 	}
 }
 

@@ -147,12 +147,18 @@ func (dnsSetHostsProvider) ExpandTarget(ctx context.Context, client *http.Client
 	if err != nil {
 		return nil, err
 	}
-	if len(t.Ops) == 0 {
-		return target, nil
-	}
 	cfg, err := secret.Namecheap.Normalize()
 	if err != nil {
 		return nil, err
+	}
+	// The destination host is connection-derived, so the plan authoring path
+	// pins it here. Validate refuses an unpinned host, and Revalidate re-checks
+	// it against the connection so a connection switched between sandbox and
+	// production after review cannot be written to. A full record set needs no
+	// read, so pin the host and return.
+	t.Host = cfg.AllowedHost()
+	if len(t.Ops) == 0 {
+		return json.Marshal(t)
 	}
 	live, err := namecheap.GetHosts(ctx, client, cfg, secret.Value, t.Domain)
 	if err != nil {
