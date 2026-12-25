@@ -181,6 +181,46 @@ func TestLinkAnswersPing(t *testing.T) {
 	}
 }
 
+// A slow outbound handler must not block the frame reader. Telegram sends run
+// on the connection worker, so ACKs and pings keep flowing while a send is in
+// flight. Without the worker, a 10-minute Telegram timeout would freeze ACKs.
+func TestSlowResultDoesNotBlockReadLoop(t *testing.T) {
+	q := newFakeQueue()
+	srv := newTestServer(q, nil)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	srv.cfg.Result = func(_ string, _ Result, _ func(any) error) error {
+		close(started)
+		<-release
+		return nil
+	}
+	srvSide, clientSide := net.Pipe()
+	defer clientSide.Close()
+	go srv.Serve(context.Background(), srvSide)
+
+	_ = WriteFrame(clientSide, mustJSON(t, TypeHello, Hello{Worker: "w", Token: "tok"}))
+	if resp, _ := ReadFrame(clientSide); resp.Type != TypeWelcome {
+		t.Fatalf("got %s", resp.Type)
+	}
+	_ = WriteFrame(clientSide, mustJSON(t, TypeResult, Result{Kind: "reply", ChatID: 9, Text: "hi"}))
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("result handler never ran")
+	}
+
+	_ = WriteFrame(clientSide, Frame{Type: TypePing, Stream: 7})
+	_ = clientSide.SetReadDeadline(time.Now().Add(2 * time.Second))
+	resp, err := ReadFrame(clientSide)
+	if err != nil {
+		t.Fatalf("read loop blocked on a slow result: %v", err)
+	}
+	if resp.Type != TypePong {
+		t.Fatalf("got %s want PONG", resp.Type)
+	}
+	close(release)
+}
+
 func mustJSON(t *testing.T, typ Type, v any) Frame {
 	t.Helper()
 	f, err := JSONFrame(typ, 0, 0, v)

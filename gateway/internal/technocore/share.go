@@ -65,6 +65,11 @@ type ShareInput struct {
 	Plaintext    string
 	Recipients   []string // principal ids or fingerprints; empty = all
 	GatewayOnly  bool     // never substituted into worker traffic
+	// AdminTokenSet travels in envelope metadata so every gateway and the
+	// coordinator can see that the Git credential carries an admin token,
+	// without the sealed bundle having to be opened. The token itself never
+	// travels here.
+	AdminTokenSet bool
 	// Workers is the secret's worker scope. Entries are local slugs, "*", or
 	// gateway-qualified "label@gateway:<gatewayID>" references; the scope
 	// travels in envelope metadata so a peer grants the same workers.
@@ -458,6 +463,14 @@ func publishAllSecrets(st *store.Store, dataDir string) error {
 	recipients := wrapRecipientIDs(gateways, nil)
 	var first error
 	for _, rec := range st.Secrets() {
+		// A gateway that learned the coordinator holds an admin token but has not
+		// received it must not publish an empty one over it: the coordinator is
+		// authoritative, so an empty publish would drop the token everywhere. Wait
+		// for the pull that carries it.
+		if rec.Kind == gitaccess.Kind && rec.AdminValue == "" && rec.AdminTokenKnown {
+			log.Printf("technocore: skip publish for %s (%s): coordinator holds an admin token this gateway has not received", rec.Name, rec.ID)
+			continue
+		}
 		plain, ok := sharePlaintext(st, rec)
 		if !ok {
 			continue
@@ -509,16 +522,17 @@ func publishAllSecrets(st *store.Store, dataDir string) error {
 			// sealed row has neither a placeholder nor a Value that equals the
 			// sealed plaintext, so stampAfterShare cannot find it and the resource
 			// id is never recorded.
-			ID:           rec.ID,
-			Name:         rec.Name,
-			Kind:         rec.Kind,
-			Placeholder:  rec.Placeholder,
-			EnvKey:       rec.EnvKey,
-			AllowedHosts: rec.AllowedHosts,
-			Plaintext:    plain,
-			GatewayOnly:  rec.GatewayOnly,
-			Workers:      rec.Workers,
-			BaseVersion:  rec.ContentVersion,
+			ID:            rec.ID,
+			Name:          rec.Name,
+			Kind:          rec.Kind,
+			Placeholder:   rec.Placeholder,
+			EnvKey:        rec.EnvKey,
+			AllowedHosts:  rec.AllowedHosts,
+			Plaintext:     plain,
+			GatewayOnly:   rec.GatewayOnly,
+			Workers:       rec.Workers,
+			AdminTokenSet: rec.AdminValue != "",
+			BaseVersion:   rec.ContentVersion,
 		}
 		out, wrapped, err := shareWith(id, gateways, in, method, url)
 		if err != nil {
@@ -557,17 +571,18 @@ func PublishSecret(st *store.Store, dataDir string, rec store.SecretRec, recipie
 		return nil, errNoLocalValue(rec)
 	}
 	return Share(st, dataDir, ShareInput{
-		ID:           rec.ID,
-		Name:         rec.Name,
-		Kind:         rec.Kind,
-		Placeholder:  rec.Placeholder,
-		EnvKey:       rec.EnvKey,
-		AllowedHosts: rec.AllowedHosts,
-		Plaintext:    plain,
-		Recipients:   recipients,
-		GatewayOnly:  rec.GatewayOnly,
-		Workers:      rec.Workers,
-		BaseVersion:  rec.ContentVersion,
+		ID:            rec.ID,
+		Name:          rec.Name,
+		Kind:          rec.Kind,
+		Placeholder:   rec.Placeholder,
+		EnvKey:        rec.EnvKey,
+		AllowedHosts:  rec.AllowedHosts,
+		Plaintext:     plain,
+		Recipients:    recipients,
+		GatewayOnly:   rec.GatewayOnly,
+		Workers:       rec.Workers,
+		AdminTokenSet: rec.AdminValue != "",
+		BaseVersion:   rec.ContentVersion,
 	})
 }
 
@@ -662,6 +677,10 @@ func baseShareBody(in ShareInput, hash, nonce, ct []byte, wraps []map[string]str
 			// gatewayOnly travels with the ciphertext so the receiving
 			// gateway also refuses to substitute it into worker traffic.
 			"gatewayOnly": in.GatewayOnly,
+			// adminToken records that the sealed bundle carries an admin token,
+			// so a gateway can see its presence without opening the bundle. The
+			// token value never appears here.
+			"adminToken": in.AdminTokenSet,
 			// worker scope travels with the ciphertext so a peer grants the
 			// same workers: local slugs or gateway-qualified references. An
 			// absent key (older writer) means "no scope information"; a peer

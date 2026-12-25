@@ -12,6 +12,7 @@ import (
 
 	"piso/gateway/internal/diagnostics"
 	"piso/gateway/internal/link"
+	"piso/gateway/internal/telegram"
 )
 
 // initLink builds the link server once. It is called from New and lazily from
@@ -118,6 +119,9 @@ func (s *Server) linkTake(worker string, channels []string, limit int) []link.It
 // linkAck removes delivered items. Mail and nudge ids are distinct spaces and
 // each store ignores unknown ids, so one call clears both.
 func (s *Server) linkAck(ids []string) error {
+	if len(ids) > 0 {
+		s.Diagnostics.Info(diagnostics.SubsystemMailbox, "", "worker acked %d item(s): %s", len(ids), diagnosticIDs(ids))
+	}
 	if err := s.Store.AckMail(ids); err != nil {
 		return err
 	}
@@ -140,12 +144,17 @@ func (s *Server) linkResult(worker string, r link.Result, reply func(any) error)
 	defer cancel()
 	switch r.Kind {
 	case "reply":
-		return s.Telegram.SendText(ctx, r.ChatID, r.Text, r.ParseMode)
+		if err := s.Telegram.SendText(ctx, r.ChatID, r.Text, r.ParseMode); err != nil {
+			return err
+		}
+		s.Diagnostics.Info(diagnostics.SubsystemMailbox, worker, "reply sent to chat %d (%d bytes)", r.ChatID, len(r.Text))
+		return nil
 	case "status":
 		id, err := s.Telegram.SendStatus(ctx, r.ChatID, r.Text, r.MessageID, r.ParseMode)
 		if err != nil {
 			return err
 		}
+		s.Diagnostics.Info(diagnostics.SubsystemMailbox, worker, "status line sent to chat %d (message %d)", r.ChatID, id)
 		return reply(map[string]any{
 			"id": r.ID, "kind": r.Kind,
 			"data": map[string]any{"messageId": id},
@@ -172,12 +181,19 @@ func (s *Server) linkFile(worker string, ref link.FileRef, content []byte) error
 	kind := telegramFileKind(ref.Kind, name)
 	ctx, cancel := context.WithTimeout(context.Background(), telegramUploadTimeout)
 	defer cancel()
+	var err error
 	switch kind {
 	case "photo":
-		return s.Telegram.SendPhoto(ctx, ref.ChatID, name, content, "", "HTML")
+		err = s.Telegram.SendPhoto(ctx, ref.ChatID, name, content, "", "HTML")
 	case "video":
-		return s.Telegram.SendVideo(ctx, ref.ChatID, name, content, "", "HTML")
+		err = s.Telegram.SendVideo(ctx, ref.ChatID, name, content, "", "HTML")
 	default:
-		return s.Telegram.SendDocument(ctx, ref.ChatID, name, content, "", "HTML")
+		err = s.Telegram.SendDocument(ctx, ref.ChatID, name, content, "", "HTML")
 	}
+	if err != nil {
+		s.Diagnostics.Error(diagnostics.SubsystemFile, worker, "link upload %s to chat %d failed: %s", name, ref.ChatID, telegram.ClientMessage(err))
+		return err
+	}
+	s.Diagnostics.Info(diagnostics.SubsystemFile, worker, "link upload %s to chat %d sent (%d bytes, %s)", name, ref.ChatID, len(content), kind)
+	return nil
 }

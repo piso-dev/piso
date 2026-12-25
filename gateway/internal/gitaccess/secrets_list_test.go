@@ -36,6 +36,18 @@ func TestListOrgActionsSecretsDenied(t *testing.T) {
 	}
 }
 
+// Gitea answers with a bare array, not GitHub's envelope. The listing must
+// accept both, or a working token looks like a malformed response.
+func TestListRepositoryActionsSecretsAcceptsGiteaBareArray(t *testing.T) {
+	client := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`[{"name":"NEXT_PUBLIC_SENTRY_DSN"},{"name":"NEXT_PUBLIC_UMAMI_WEBSITE_ID"}]`)), Header: http.Header{}}, nil
+	})}
+	names, err := ListRepositoryActionsSecrets(context.Background(), client, Config{Provider: "gitea", BaseURL: "https://git.test"}, "secret", "ns23-dev/v1-mono")
+	if err != nil || len(names) != 2 || names[0] != "NEXT_PUBLIC_SENTRY_DSN" || names[1] != "NEXT_PUBLIC_UMAMI_WEBSITE_ID" {
+		t.Fatalf("names=%v err=%v", names, err)
+	}
+}
+
 func TestListOrgActionsSecretsRejectsBadOrg(t *testing.T) {
 	client := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
 		t.Fatal("no request should be made for an invalid organization")

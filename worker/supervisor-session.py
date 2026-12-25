@@ -871,6 +871,21 @@ class Supervisor:
             for sess in list(self.sessions.values()):
                 self.flush(sess)
 
+    def revive_loop(self):
+        """Restart dead pi sessions while the link is up.
+
+        When the link is connected the run loop never calls ``drain_once``, so
+        its ``revive`` call is skipped. Without this tick a pi process that
+        exits would never resume, and messages to that chat would go unanswered.
+        """
+        while not self._stop.wait(STATUS_SECS):
+            if getattr(self.gateway, "link", None) is None:
+                continue  # the mailbox loop revives while it is polling
+            try:
+                self.revive()
+            except Exception as exc:
+                log("revive failed: %s" % exc)
+
     # ---- pi events ----
 
     def on_event(self, sess, record):
@@ -1471,6 +1486,7 @@ class Supervisor:
         self.lease_once()
         threading.Thread(target=self.lease_loop, daemon=True).start()
         threading.Thread(target=self.status_loop, daemon=True).start()
+        threading.Thread(target=self.revive_loop, daemon=True).start()
         threading.Thread(target=self.nudge_loop, daemon=True).start()
         if self.link_enabled:
             threading.Thread(target=self.link_loop, daemon=True).start()

@@ -31,6 +31,10 @@ const (
 	// readIdleTimeout drops a link that has answered nothing for this long,
 	// so a dead peer cannot keep work marked delivered.
 	readIdleTimeout = 3 * keepaliveInterval
+	// sendQueueDepth bounds the per-connection outbound queue. A slow Telegram
+	// call must never block the frame reader, so replies, status edits and file
+	// uploads run on a worker goroutine behind this queue.
+	sendQueueDepth = 64
 )
 
 // Hello is the first frame a worker sends. The token is validated by
@@ -130,7 +134,7 @@ func (s *Server) logf(format string, args ...any) {
 
 // Serve runs one accepted link until it closes or ctx ends.
 func (s *Server) Serve(ctx context.Context, raw net.Conn) {
-	c := &conn{srv: s, raw: raw, inflight: map[string]Item{}, done: make(chan struct{})}
+	c := &conn{srv: s, raw: raw, inflight: map[string]Item{}, done: make(chan struct{}), jobs: make(chan func(), sendQueueDepth)}
 	defer c.close()
 
 	_ = raw.SetReadDeadline(time.Now().Add(handshakeTimeout))
@@ -173,6 +177,7 @@ func (s *Server) Serve(ctx context.Context, raw net.Conn) {
 	defer cancel()
 	go c.dispatch(dispatchCtx)
 	go c.keepalive(dispatchCtx)
+	go c.workerLoop(dispatchCtx)
 	c.readLoop()
 	s.logf("link: worker %s disconnected", worker)
 }
@@ -240,6 +245,10 @@ type conn struct {
 
 	closeOnce sync.Once
 	done      chan struct{}
+
+	// jobs holds outbound work (a reply, a status edit, a file upload) so the
+	// read loop only decodes frames. One worker goroutine drains it in order.
+	jobs chan func()
 }
 
 type incoming struct {
@@ -253,6 +262,33 @@ func (c *conn) close() {
 		close(c.done)
 		_ = c.raw.Close()
 	})
+}
+
+// enqueue hands one outbound job to the connection worker so Telegram calls
+// never run on the read loop. The queue is bounded: a full queue drops the job
+// and logs, because the reader must keep answering ACKs and pings.
+func (c *conn) enqueue(job func()) {
+	select {
+	case c.jobs <- job:
+	default:
+		c.srv.logf("link: outbound queue full for %s; dropping one job", c.worker)
+	}
+}
+
+// workerLoop runs outbound jobs in order. It is the only place a Telegram reply,
+// status edit, or file upload for this connection runs, so `Result` and `File`
+// must not be called from the read loop.
+func (c *conn) workerLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.done:
+			return
+		case job := <-c.jobs:
+			job()
+		}
+	}
 }
 
 func (c *conn) writeFrame(f Frame) error {
@@ -320,6 +356,7 @@ func (c *conn) pushPending() {
 		if already {
 			continue
 		}
+		c.srv.logf("link: work %s (%s) to %s", item.ID, item.Kind, c.worker)
 		if !c.streamFiles(item) {
 			c.close()
 			return
@@ -387,13 +424,16 @@ func (c *conn) readLoop() {
 		case TypeResult:
 			var r Result
 			if err := f.Decode(&r); err == nil && c.srv.cfg.Result != nil {
-				reply := func(v any) error { return c.sendJSON(TypeResult, FlagFinal, f.Stream, v) }
-				if err := c.srv.cfg.Result(c.worker, r, reply); err != nil {
-					c.srv.logf("link: result from %s: %v", c.worker, err)
-					if r.ID != "" {
-						_ = reply(map[string]any{"id": r.ID, "kind": r.Kind, "error": err.Error()})
+				stream := f.Stream
+				c.enqueue(func() {
+					reply := func(v any) error { return c.sendJSON(TypeResult, FlagFinal, stream, v) }
+					if err := c.srv.cfg.Result(c.worker, r, reply); err != nil {
+						c.srv.logf("link: result from %s: %v", c.worker, err)
+						if r.ID != "" {
+							_ = reply(map[string]any{"id": r.ID, "kind": r.Kind, "error": err.Error()})
+						}
 					}
-				}
+				})
 			}
 		case TypeStreamBegin:
 			c.streamBegin(f)
@@ -469,9 +509,14 @@ func (c *conn) streamEnd(f Frame) {
 		return
 	}
 	if c.srv.cfg.File != nil {
-		if err := c.srv.cfg.File(c.worker, in.ref, in.buf.Bytes()); err != nil {
-			c.srv.logf("link: file from %s: %v", c.worker, err)
-		}
+		// The upload calls Telegram, so it runs on the worker, not the read loop.
+		// Copy the bytes: the incoming buffer is dropped once this returns.
+		ref, content := in.ref, append([]byte(nil), in.buf.Bytes()...)
+		c.enqueue(func() {
+			if err := c.srv.cfg.File(c.worker, ref, content); err != nil {
+				c.srv.logf("link: file from %s: %v", c.worker, err)
+			}
+		})
 	}
 }
 

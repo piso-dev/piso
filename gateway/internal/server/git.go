@@ -9,6 +9,7 @@ import (
 
 	"piso/gateway/internal/gitaccess"
 	"piso/gateway/internal/store"
+	"piso/gateway/internal/technocore"
 )
 
 type gitConnection struct {
@@ -19,13 +20,18 @@ type gitConnection struct {
 	Placeholder   string           `json:"placeholder"`
 	Workers       []string         `json:"workers"`
 	AdminTokenSet bool             `json:"adminTokenSet,omitempty"`
+	// AdminTokenKnown is true when the coordinator's bundle reports an admin
+	// token this gateway has not received yet. It lets the dashboard say
+	// "set elsewhere, pending" instead of a bare "not set".
+	AdminTokenKnown bool `json:"adminTokenKnown,omitempty"`
 }
 
 func gitView(rec store.SecretRec) gitConnection {
 	return gitConnection{
 		ID: rec.ID, Name: rec.Name, Config: *rec.Git,
 		EnvKey: rec.EnvKey, Placeholder: rec.Placeholder, Workers: rec.Workers,
-		AdminTokenSet: strings.TrimSpace(rec.AdminValue) != "",
+		AdminTokenSet:   strings.TrimSpace(rec.AdminValue) != "",
+		AdminTokenKnown: rec.AdminTokenKnown,
 	}
 }
 
@@ -141,6 +147,11 @@ func (s *Server) handleSaveGit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]string{"error": "could not save Git connection"})
 		return
 	}
+	// Publish now instead of at the next reconcile tick. A Git edit (for example
+	// a newly added admin token) is a sealed bundle, and until it is published
+	// another gateway's pull can overwrite it. The generic secrets route nudges
+	// for the same reason.
+	technocore.Nudge()
 	status := 201
 	if editing {
 		status = 200
