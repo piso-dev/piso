@@ -539,6 +539,26 @@ type Issue struct {
 	Permalink string `json:"permalink,omitempty"`
 }
 
+// Team is one GlitchTip team and the projects it already owns. GlitchTip
+// identifies a team by its slug and has no display name, so the slug is what a
+// caller needs to name an existing team.
+type Team struct {
+	ID          string        `json:"id"`
+	Slug        string        `json:"slug"`
+	DateCreated string        `json:"dateCreated,omitempty"`
+	IsMember    bool          `json:"isMember,omitempty"`
+	MemberCount int           `json:"memberCount,omitempty"`
+	Projects    []TeamProject `json:"projects,omitempty"`
+}
+
+// TeamProject is the project summary GlitchTip returns inside a team, so one
+// read shows both the team slugs and what each team already holds.
+type TeamProject struct {
+	ID   string `json:"id"`
+	Slug string `json:"slug"`
+	Name string `json:"name,omitempty"`
+}
+
 type Frame struct {
 	Filename string `json:"filename,omitempty"`
 	Function string `json:"function,omitempty"`
@@ -622,6 +642,39 @@ func (s *Session) ErrorsList(ctx context.Context, org, project, query, environme
 		issues = []Issue{}
 	}
 	return issues, nil
+}
+
+// TeamsList lists the teams of one organisation and the projects each already
+// owns. GlitchTip identifies a team by its slug; there is no display name. A
+// deployment plan's glitchtip/create_project step needs an existing team slug,
+// and this is the only read that returns one.
+func (s *Session) TeamsList(ctx context.Context, org string) ([]Team, error) {
+	org = strings.TrimSpace(org)
+	if org == "" {
+		org = s.cfg.Org
+	}
+	if org == "" {
+		return nil, fmt.Errorf("organisation is required; set a default on the connection or pass org")
+	}
+	path := "/organizations/" + url.PathEscape(org) + "/teams/"
+	raw, err := s.get(ctx, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	var teams []Team
+	if err := json.Unmarshal(raw, &teams); err != nil {
+		var wrapped struct {
+			Teams []Team `json:"teams"`
+		}
+		if json.Unmarshal(raw, &wrapped) == nil && wrapped.Teams != nil {
+			return wrapped.Teams, nil
+		}
+		return nil, s.unexpected(path)
+	}
+	if teams == nil {
+		teams = []Team{}
+	}
+	return teams, nil
 }
 
 // ErrorsGet returns the latest event of an issue, or a specific event, with its

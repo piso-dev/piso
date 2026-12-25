@@ -33,7 +33,7 @@ type glitchtipRotateKeyTarget struct {
 	DeleteNames  []string `json:"deleteNames,omitempty"`
 }
 
-type glitchtipRotateKeyProvider struct{}
+type glitchtipRotateKeyProvider struct{ glitchtipConnection }
 
 func (glitchtipRotateKeyProvider) Kind() string               { return ProviderGlitchTip }
 func (glitchtipRotateKeyProvider) Action() string             { return ActionRotateKey }

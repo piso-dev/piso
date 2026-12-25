@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -108,7 +109,7 @@ func (p gitWaitCIProvider) Poll(ctx context.Context, client *http.Client, secret
 	}
 	matched := make([]gitaccess.WorkflowRun, 0, len(runs))
 	for _, r := range runs {
-		if h.Workflow == "" || strings.HasSuffix(r.Path, h.Workflow) {
+		if ciWorkflowMatches(r.Path, h.Workflow) {
 			matched = append(matched, r)
 		}
 	}
@@ -116,20 +117,33 @@ func (p gitWaitCIProvider) Poll(ctx context.Context, client *http.Client, secret
 		return p.pending(h, "no run for the commit yet")
 	}
 	var failed *gitaccess.WorkflowRun
+	pending := false
 	for i := range matched {
-		if !ciConclusion(matched[i].Conclusion) {
-			failed = &matched[i]
-			break
+		conclusion := strings.TrimSpace(matched[i].Conclusion)
+		switch {
+		case ciConclusionFailed(conclusion):
+			if failed == nil {
+				failed = &matched[i]
+			}
+		case ciConclusion(conclusion):
+			// A green run; keep looking for a failure in another matched run.
+		case conclusion == "":
+			// The run is still queued or in progress.
+			pending = true
+		default:
+			// A terminal but non-green conclusion (skipped, neutral, ...) is not
+			// a success. Report it as a failure without a log tail.
+			if failed == nil {
+				failed = &matched[i]
+			}
 		}
 	}
 	if failed != nil {
 		tail := ciFailureTail(ctx, client, *secret.Git, secret.Value, h.Repository, *failed)
 		return PollState{Failed: true, Detail: ciFailureDetail(*failed) + tail}, nil
 	}
-	for i := range matched {
-		if matched[i].Conclusion != "success" {
-			return p.pending(h, "the run has not finished")
-		}
+	if pending {
+		return p.pending(h, "the run has not finished")
 	}
 	result, _ := json.Marshal(map[string]any{
 		"repository": h.Repository, "commit": h.Commit,
@@ -177,6 +191,30 @@ func (p gitWaitCIProvider) pending(h gitWaitCIHandle, reason string) (PollState,
 
 // ciConclusion reports whether a conclusion is terminal success.
 func ciConclusion(conclusion string) bool { return strings.EqualFold(conclusion, "success") }
+
+// ciWorkflowMatches reports whether a run path matches the target's workflow
+// selector. GitHub reports ".github/workflows/release.yml"; Gitea reports
+// "<workflow file>@<ref>", for example "release.yml@refs/heads/main". A target
+// may name the full path or just the file name.
+func ciWorkflowMatches(runPath, workflow string) bool {
+	workflow = strings.TrimSpace(workflow)
+	if workflow == "" {
+		return true
+	}
+	runPath = strings.TrimSpace(runPath)
+	if base, _, ok := strings.Cut(runPath, "@"); ok {
+		runPath = base
+	}
+	if runPath == "" {
+		return false
+	}
+	if runPath == workflow || strings.HasSuffix(runPath, "/"+workflow) {
+		return true
+	}
+	// Gitea reports only the workflow file name while the target may carry the
+	// repository path to it.
+	return !strings.Contains(runPath, "/") && runPath == path.Base(workflow)
+}
 
 // ciConclusionFailed reports whether a conclusion is a terminal failure.
 func ciConclusionFailed(conclusion string) bool {

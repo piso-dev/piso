@@ -12,16 +12,21 @@ import (
 )
 
 type gitConnection struct {
-	ID          string           `json:"id"`
-	Name        string           `json:"name"`
-	Config      gitaccess.Config `json:"config"`
-	EnvKey      string           `json:"envKey"`
-	Placeholder string           `json:"placeholder"`
-	Workers     []string         `json:"workers"`
+	ID            string           `json:"id"`
+	Name          string           `json:"name"`
+	Config        gitaccess.Config `json:"config"`
+	EnvKey        string           `json:"envKey"`
+	Placeholder   string           `json:"placeholder"`
+	Workers       []string         `json:"workers"`
+	AdminTokenSet bool             `json:"adminTokenSet,omitempty"`
 }
 
 func gitView(rec store.SecretRec) gitConnection {
-	return gitConnection{rec.ID, rec.Name, *rec.Git, rec.EnvKey, rec.Placeholder, rec.Workers}
+	return gitConnection{
+		ID: rec.ID, Name: rec.Name, Config: *rec.Git,
+		EnvKey: rec.EnvKey, Placeholder: rec.Placeholder, Workers: rec.Workers,
+		AdminTokenSet: strings.TrimSpace(rec.AdminValue) != "",
+	}
 }
 
 func (s *Server) registerGit(mux *http.ServeMux) {
@@ -66,6 +71,7 @@ func (s *Server) handleSaveGit(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Name        string           `json:"name"`
 		Token       string           `json:"token"`
+		AdminToken  string           `json:"adminToken"`
 		Config      gitaccess.Config `json:"config"`
 		EnvKey      string           `json:"envKey"`
 		Workers     []string         `json:"workers"`
@@ -86,7 +92,7 @@ func (s *Server) handleSaveGit(w http.ResponseWriter, r *http.Request) {
 	}
 	in.Name = strings.TrimSpace(in.Name)
 	// Tokens are stored verbatim; never mint, normalize, or elevate them.
-	if in.Name == "" || !store.ValidEnvKey(in.EnvKey) || strings.ContainsAny(in.Token, "\r\n\x00") {
+	if in.Name == "" || !store.ValidEnvKey(in.EnvKey) || strings.ContainsAny(in.Token, "\r\n\x00") || strings.ContainsAny(in.AdminToken, "\r\n\x00") {
 		writeJSON(w, 400, map[string]string{"error": "name, valid environment key, and single-line token required"})
 		return
 	}
@@ -106,6 +112,9 @@ func (s *Server) handleSaveGit(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.Token != "" {
 		rec.Value = in.Token
+	}
+	if in.AdminToken != "" {
+		rec.AdminValue = in.AdminToken
 	}
 	if rec.Value == "" {
 		writeJSON(w, 400, map[string]string{"error": "token required"})

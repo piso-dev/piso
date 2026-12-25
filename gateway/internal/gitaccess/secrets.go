@@ -51,10 +51,11 @@ func splitRepository(repository string) (string, string, bool) {
 	return parts[0], parts[1], true
 }
 
-// SetActionsSecrets writes one or more Actions secrets to a repository. Both
-// Gitea and GitHub encrypt the value with the repository's libsodium public key
-// (a sealed box), so the plaintext is never sent to the server. The public key
-// is fetched once and reused for every secret.
+// SetActionsSecrets writes one or more Actions secrets to a repository. The
+// two providers differ: GitHub encrypts the value with the repository's
+// libsodium public key (a sealed box) under encrypted_value/key_id, while Gitea
+// takes the plaintext under data and encrypts it at rest, and has no public-key
+// endpoint. The public key is fetched once for GitHub only.
 func SetActionsSecrets(ctx context.Context, client *http.Client, c Config, token, id, repository string, secrets []SecretSpec) error {
 	fail := func(message string, ambiguous, retryable bool) error {
 		return &SecretError{message, ambiguous, retryable}
@@ -109,26 +110,35 @@ func SetActionsSecrets(ctx context.Context, client *http.Client, c Config, token
 		return resp.StatusCode, raw, err
 	}
 	base := "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name) + "/actions/secrets"
-	code, raw, err := request("GET", base+"/public-key", nil)
-	if code == 401 || code == 403 {
-		return fail(deniedSecrets(code), false, true)
-	}
-	if err != nil || code != 200 {
-		return fail("Could not read the repository's Actions public key; check connectivity and token permissions", false, true)
-	}
-	var key struct {
-		KeyID string `json:"key_id"`
-		Key   string `json:"key"`
-	}
-	if json.Unmarshal(raw, &key) != nil || key.KeyID == "" || key.Key == "" {
-		return fail("Git server returned an unexpected Actions public key", false, true)
+	var keyID, publicKey string
+	if c.Provider == "github" {
+		code, raw, err := request("GET", base+"/public-key", nil)
+		if code == 401 || code == 403 {
+			return fail(deniedSecrets(code), false, true)
+		}
+		if err != nil || code != 200 {
+			return fail("Could not read the repository's Actions public key; check connectivity and token permissions", false, true)
+		}
+		var key struct {
+			KeyID string `json:"key_id"`
+			Key   string `json:"key"`
+		}
+		if json.Unmarshal(raw, &key) != nil || key.KeyID == "" || key.Key == "" {
+			return fail("Git server returned an unexpected Actions public key", false, true)
+		}
+		keyID, publicKey = key.KeyID, key.Key
 	}
 	for _, s := range secrets {
-		sealed, err := sealBox(s.Value, key.Key)
-		if err != nil {
-			return fail("Could not encrypt a secret for the Git server", false, false)
+		var payload []byte
+		if c.Provider == "github" {
+			sealed, err := sealBox(s.Value, publicKey)
+			if err != nil {
+				return fail("Could not encrypt a secret for the Git server", false, false)
+			}
+			payload, _ = json.Marshal(map[string]string{"encrypted_value": sealed, "key_id": keyID})
+		} else {
+			payload, _ = json.Marshal(map[string]string{"data": s.Value})
 		}
-		payload, _ := json.Marshal(map[string]string{"encrypted_value": sealed, "key_id": key.KeyID})
 		code, _, err := request("PUT", base+"/"+url.PathEscape(s.Name), payload)
 		switch {
 		case code == 401 || code == 403:
@@ -149,7 +159,8 @@ func deniedSecrets(status int) string {
 }
 
 // sealBox encrypts plaintext with a base64 libsodium public key using a sealed
-// box (crypto_box_seal), which is what Gitea and GitHub Actions expect.
+// box (crypto_box_seal), which is what GitHub Actions expects. Gitea takes the
+// value in plaintext over TLS.
 func sealBox(plaintext, publicKeyB64 string) (string, error) {
 	pub, err := base64.StdEncoding.DecodeString(publicKeyB64)
 	if err != nil || len(pub) != 32 {

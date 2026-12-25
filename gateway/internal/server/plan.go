@@ -215,6 +215,13 @@ func (s *Server) handlePlanRunStep(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 409, map[string]string{"error": reason})
 		return
 	}
+	// Re-check the execution-time conditions synchronously, so a connection the
+	// worker is not scoped to, or a missing grant, is an error the page shows
+	// instead of a run that starts and refuses silently.
+	if err := s.Store.PlanStepPreflight(step.ID, step.Revision); err != nil {
+		writeJSON(w, 409, map[string]string{"error": err.Error()})
+		return
+	}
 	// Run asynchronously and return 202, so the page polls for progress instead
 	// of holding the request open for the whole step. The store marks the step
 	// in progress before the side effect, so a poll sees the running state.
@@ -225,6 +232,10 @@ func (s *Server) handlePlanRunStep(w http.ResponseWriter, r *http.Request) {
 		approved, err := s.Store.ApproveExternalAction(ctx, s.httpClient(), runStep.ID, runStep.Revision)
 		if err != nil {
 			log.Printf("plan %s step %s: run: %v", id, runStep.ID, err)
+			// The run was refused before the provider ran. Put the reason on the
+			// step, or the page would show an unchanged pending step and nothing
+			// else.
+			s.Store.PlanStepRefused(runStep.ID, err.Error())
 			return
 		}
 		// Retrying a step in a Run-all plan resumes it so the remaining steps
@@ -354,6 +365,7 @@ func (s *Server) runPlanPass(ctx context.Context) {
 		}
 		if step.Status == store.ActionStatusProposed || (step.Status == store.ActionStatusFailed && step.Retryable) {
 			if _, err := s.Store.ApproveExternalAction(ctx, s.httpClient(), step.ID, step.Revision); err != nil {
+				s.Store.PlanStepRefused(step.ID, err.Error())
 				s.Store.PlanSetBlocked(plan.ID)
 			}
 		}

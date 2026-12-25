@@ -69,7 +69,7 @@ test('Git rows separate metadata and actions and open capability hints in a moda
  const h=harness(t);h.sandbox.list=()=>[connection];h.run('renderGit("")');
  const doc=h.dom.window.document;
  assert.equal(doc.querySelector('.git-record-head h3').textContent,connection.name);
- assert.deepEqual([...doc.querySelectorAll('.git-record-meta dt')].map(el=>el.textContent),['Instance URL','Environment key','Worker scope']);
+ assert.deepEqual([...doc.querySelectorAll('.git-record-meta dt')].map(el=>el.textContent),['Instance URL','Environment key','Admin token','Worker scope']);
  assert.equal(doc.querySelectorAll('.git-record-workers span').length,2);
  assert.equal(doc.querySelector('.git-record details'),null);
  assert.equal(doc.querySelector('[data-action="git-capabilities"]').getAttribute('aria-haspopup'),'dialog');

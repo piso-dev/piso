@@ -51,7 +51,7 @@ func TestSetActionsSecretsEncryptsAndPuts(t *testing.T) {
 			return nil, nil
 		}
 	})}
-	err = SetActionsSecrets(context.Background(), client, Config{Provider: "gitea", BaseURL: "https://git.test"}, "secret", "conn", "acme/app", []SecretSpec{{Name: "NPM_TOKEN", Value: "s3cr3t-value"}})
+	err = SetActionsSecrets(context.Background(), client, Config{Provider: "github", BaseURL: "https://git.test"}, "secret", "conn", "acme/app", []SecretSpec{{Name: "NPM_TOKEN", Value: "s3cr3t-value"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,10 +59,41 @@ func TestSetActionsSecretsEncryptsAndPuts(t *testing.T) {
 		t.Fatalf("round trip = %q", roundTrip)
 	}
 	want := []string{
-		"GET /api/v1/repos/acme/app/actions/secrets/public-key",
-		"PUT /api/v1/repos/acme/app/actions/secrets/NPM_TOKEN",
+		"GET /api/v3/repos/acme/app/actions/secrets/public-key",
+		"PUT /api/v3/repos/acme/app/actions/secrets/NPM_TOKEN",
 	}
 	if len(paths) != len(want) || paths[0] != want[0] || paths[1] != want[1] {
+		t.Fatal(paths)
+	}
+}
+
+// Gitea has no public-key endpoint and takes the value in plaintext under data.
+// Sending the GitHub encrypted_value shape fails the required data binding.
+func TestSetActionsSecretsGiteaSendsDataField(t *testing.T) {
+	var paths []string
+	var body map[string]string
+	client := &http.Client{Transport: creationTransport(func(r *http.Request) (*http.Response, error) {
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		if r.Header.Get("Authorization") != "Bearer secret" {
+			t.Fatal("missing gateway credential")
+		}
+		if r.Method != "PUT" || !strings.HasSuffix(r.URL.Path, "/actions/secrets/NPM_TOKEN") {
+			t.Fatalf("unexpected call %s", paths[len(paths)-1])
+		}
+		if json.NewDecoder(r.Body).Decode(&body) != nil || body["data"] != "s3cr3t-value" {
+			t.Fatalf("body = %v", body)
+		}
+		if _, ok := body["encrypted_value"]; ok {
+			t.Fatal("Gitea must not receive the GitHub encrypted_value shape")
+		}
+		return creationResponse(201, ``), nil
+	})}
+	err := SetActionsSecrets(context.Background(), client, Config{Provider: "gitea", BaseURL: "https://git.test"}, "secret", "conn", "acme/app", []SecretSpec{{Name: "NPM_TOKEN", Value: "s3cr3t-value"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"PUT /api/v1/repos/acme/app/actions/secrets/NPM_TOKEN"}
+	if len(paths) != 1 || paths[0] != want[0] {
 		t.Fatal(paths)
 	}
 }

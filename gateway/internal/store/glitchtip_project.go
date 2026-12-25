@@ -38,7 +38,17 @@ type glitchtipProjectTarget struct {
 	Platform string `json:"platform,omitempty"`
 }
 
-type glitchtipProjectCreateProvider struct{}
+// glitchtipConnection is embedded by every GlitchTip plan provider so the plan
+// resolver can tell a GlitchTip observability connection from a Grafana one.
+// The two share the observability connection kind.
+type glitchtipConnection struct{}
+
+func (glitchtipConnection) MatchesConnection(secret SecretRec) bool {
+	ok, _ := glitchtipConnectionReady(secret)
+	return ok
+}
+
+type glitchtipProjectCreateProvider struct{ glitchtipConnection }
 
 func (glitchtipProjectCreateProvider) Kind() string               { return ProviderGlitchTip }
 func (glitchtipProjectCreateProvider) Action() string             { return ActionCreateProject }
@@ -161,7 +171,7 @@ type glitchtipProjectUpdateTarget struct {
 	EventThrottleRate *int    `json:"eventThrottleRate,omitempty"`
 }
 
-type glitchtipProjectUpdateProvider struct{}
+type glitchtipProjectUpdateProvider struct{ glitchtipConnection }
 
 func (glitchtipProjectUpdateProvider) Kind() string               { return ProviderGlitchTip }
 func (glitchtipProjectUpdateProvider) Action() string             { return ActionUpdateProject }
@@ -237,7 +247,7 @@ type glitchtipProjectDeleteTarget struct {
 	Project string `json:"project"`
 }
 
-type glitchtipProjectDeleteProvider struct{}
+type glitchtipProjectDeleteProvider struct{ glitchtipConnection }
 
 func (glitchtipProjectDeleteProvider) Kind() string               { return ProviderGlitchTip }
 func (glitchtipProjectDeleteProvider) Action() string             { return ActionDeleteProject }

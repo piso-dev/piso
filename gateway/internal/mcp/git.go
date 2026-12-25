@@ -124,7 +124,7 @@ func (h *Handler) toolGitActionsSecretList(caller store.WorkerRec, args json.Raw
 		}
 		conn := gitActionsSecretConnection{ConnectionID: rec.ID, Name: rec.Name, Repository: repo, Organization: org}
 		if repo != "" {
-			names, err := gitaccess.ListRepositoryActionsSecrets(ctx, h.GitHTTPClient, *rec.Git, rec.Value, repo)
+			names, err := gitaccess.ListRepositoryActionsSecrets(ctx, h.GitHTTPClient, *rec.Git, rec.GitToken(true), repo)
 			if err != nil {
 				out.Complete = false
 				out.Errors = append(out.Errors, gitaccess.ListingError{ConnectionID: rec.ID, Message: err.Error()})
@@ -133,7 +133,7 @@ func (h *Handler) toolGitActionsSecretList(caller store.WorkerRec, args json.Raw
 			}
 		}
 		if org != "" {
-			names, err := gitaccess.ListOrgActionsSecrets(ctx, h.GitHTTPClient, *rec.Git, rec.Value, org)
+			names, err := gitaccess.ListOrgActionsSecrets(ctx, h.GitHTTPClient, *rec.Git, rec.GitToken(true), org)
 			if err != nil {
 				out.Complete = false
 				out.Errors = append(out.Errors, gitaccess.ListingError{ConnectionID: rec.ID, Message: err.Error()})

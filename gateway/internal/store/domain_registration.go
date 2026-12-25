@@ -79,6 +79,22 @@ func (domainRegisterProvider) Validate(target json.RawMessage) error {
 	return nil
 }
 
+// ExpandTarget pins the connection host, which Validate requires and a worker
+// cannot supply. The price and its currency come from the worker's live quote
+// and stay as authored.
+func (domainRegisterProvider) ExpandTarget(_ context.Context, _ *http.Client, secret SecretRec, target json.RawMessage) (json.RawMessage, error) {
+	t, err := decodeDomainRegisterTarget(target)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := secret.Namecheap.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	t.Host = cfg.AllowedHost()
+	return json.Marshal(t)
+}
+
 func (domainRegisterProvider) Revalidate(secret SecretRec, rec ExternalActionRec, human bool) error {
 	t, err := decodeDomainRegisterTarget(rec.Target)
 	if err != nil {

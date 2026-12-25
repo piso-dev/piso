@@ -7351,6 +7351,7 @@ function gitStart(id = '') {
   const connection = list('git').find(x => x.id === id);
   gitDraft = {
     id, step: 0, name: connection?.name || '', token: '',
+    adminToken: '', adminTokenSet: !!connection?.adminTokenSet,
     envKey: connection?.envKey || '', workers: (connection?.workers || []).join(', '),
     provider: connection?.config.provider || 'github',
     tokenType: connection?.config.tokenType || 'user',
@@ -7415,7 +7416,7 @@ function gitWizard() {
   const d = gitDraft;
   const spine = gitStepTitles.map((title, i) => `<li class="git-step" data-state="${i < d.step ? 'passed' : i === d.step ? 'active' : 'todo'}"${i === d.step ? ' aria-current="step"' : ''}><button type="button" class="git-step-link" data-action="git-goto" data-id="${i}" ${d.busy ? 'disabled' : ''}><span class="git-step-mark" aria-hidden="true">${i < d.step ? '✓' : i + 1}</span><span>${esc(title)}</span></button></li>`).join('');
   let body = '';
-  if (d.step === 0) body = `<p>The real token stays in the gateway. Workers receive a placeholder.</p>${gitInput('name', 'Connection name')}${gitInput('token', d.id ? 'Replacement token (leave blank to keep)' : 'Token', 'password')}${gitInput('envKey', 'Worker environment key', 'text', 'Use GH_TOKEN for your default GitHub credential, or a unique key for explicit selection. Use TEA_TOKEN for your default Gitea credential.')}${gitInput('workers', 'Workers', 'text', 'Comma-separated project slugs. Empty means all workers.')}`;
+  if (d.step === 0) body = `<p>The real token stays in the gateway. Workers receive a placeholder.</p>${gitInput('name', 'Connection name')}${gitInput('token', d.id ? 'Replacement token (leave blank to keep)' : 'Token', 'password')}${gitInput('adminToken', d.id ? 'Admin token (leave blank to keep)' : 'Admin token (optional)', 'password', d.adminTokenSet ? 'An admin token is set. Used only for repository creation and Actions secrets/variables; never given to workers.' : 'Optional. Used only for repository creation and Actions secrets/variables; never given to workers.')}${gitInput('envKey', 'Worker environment key', 'text', 'Use GH_TOKEN for your default GitHub credential, or a unique key for explicit selection. Use TEA_TOKEN for your default Gitea credential.')}${gitInput('workers', 'Workers', 'text', 'Comma-separated project slugs. Empty means all workers.')}`;
   if (d.step === 1) body = `<p>Select the server and credential type. Token formats are hints, not proof of identity or permissions.</p><label class="field full">Provider<select data-git-field="provider">${[['github','GitHub'],['gitea','Gitea']].map(([v,t])=>`<option value="${v}" ${d.provider === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label><label class="field full">Credential type<select data-git-field="tokenType"><option value="user" ${d.tokenType === 'user' ? 'selected' : ''}>User token (PAT or supplied OAuth token)</option>${d.provider === 'github' ? `<option value="installation" ${d.tokenType === 'installation' ? 'selected' : ''}>GitHub installation token</option>` : ''}</select></label><p>No sign-in, bot provisioning, invitations, or forks are performed by Piso.</p>`;
   if (d.step === 2) body = `${gitInput('baseURL', 'Instance URL', 'url', 'HTTPS is required. Gitea may include a deployment path; GitHub Enterprise uses the instance origin.')}<p>No token has been sent to this host. Saving binds substitution to the confirmed destinations.</p><label class="field full"><span><input type="checkbox" data-git-field="confirmHost" ${d.confirmHost ? 'checked' : ''}> I allow this credential to be sent to <strong id="git-destinations">${esc(gitDestinations(d))}</strong>.</span></label>`;
   if (d.step === 3) body = `<p class="notice">Operator-provided guidance; not verified or enforced by Piso. The Git server authorizes every operation. Unknown means no guidance was provided.</p><label class="field full"><span><input type="checkbox" data-git-field="allowRepoCreationWithoutApproval" ${d.allowRepoCreationWithoutApproval ? 'checked' : ''}> Allow repository creation without approval</span><small>When enabled, gateway creation runs immediately with no proposal card. The token and account must have repository-creation permissions on the Git server. When disabled, a human must approve each proposal.</small></label><label class="field full"><span><input type="checkbox" data-git-field="allowActionsSecrets" ${d.allowActionsSecrets ? 'checked' : ''}> Allow writing repository Actions secrets</span><small>When enabled, an approved deployment-plan step may write Actions secrets to a repository this token can reach. When disabled, every Actions-secret step is refused. The value is supplied at run time and never stored.</small></label><div class="git-hints">${gitCapabilities.map(([key,label])=>`<label>${esc(label)}<select data-git-hint="${key}">${[['unknown','Unknown'],['allowed','Allowed'],['denied','Not allowed']].map(([v,t])=>`<option value="${v}" ${(d.hints[key] || 'unknown') === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>`).join('')}</div>`;
@@ -7430,7 +7431,7 @@ async function gitSave() {
   d.busy = true; gitRedraw();
   try {
     await api('git' + (d.id ? '/' + enc(d.id) : ''), d.id ? 'PUT' : 'POST', {
-      name: d.name.trim(), token: d.token, envKey: d.envKey.trim(),
+      name: d.name.trim(), token: d.token, adminToken: d.adminToken, envKey: d.envKey.trim(),
       workers: d.workers.split(',').map(x=>x.trim()).filter(Boolean), confirmHost: d.confirmHost,
       config: {provider:d.provider,tokenType:d.tokenType,baseURL:d.baseURL.trim(),hints:d.hints,allowRepoCreationWithoutApproval:d.allowRepoCreationWithoutApproval,allowActionsSecrets:d.allowActionsSecrets},
     });
@@ -7665,6 +7666,7 @@ function renderGit(intro) {
       <dl class="git-record-meta">
         <div><dt>Instance URL</dt><dd><code>${esc(c.config.baseURL)}</code></dd></div>
         <div><dt>Environment key</dt><dd><code>${esc(c.envKey)}</code></dd></div>
+        <div><dt>Admin token</dt><dd>${c.adminTokenSet ? 'Set' : 'Not set'}</dd></div>
         <div><dt>Worker scope</dt><dd class="git-record-workers">${c.workers?.length ? c.workers.map(w=>`<span>${esc(w)}</span>`).join('') : 'All workers'}</dd></div>
       </dl>
       <div class="git-record-tools"><div class="actions">

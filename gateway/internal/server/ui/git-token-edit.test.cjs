@@ -41,6 +41,17 @@ test('editing an existing connection sends the replacement token', async t => {
  assert.equal(h.calls[0].body.token,'new-token','replacement token must travel');
 });
 
+test('editing sends an admin token when entered', async t => {
+ const h=harness(t); h.sandbox.list=()=>[{...connection,adminTokenSet:true}];
+ h.run('gitStart("git-1")');
+ assert.equal(h.dom.window.document.querySelector('[data-git-field="adminToken"]').value,'','stored admin token is never rendered');
+ h.field('adminToken','admin-token');
+ h.run('gitGo(1)'); h.run('gitGo(2)'); h.field('confirmHost',true); h.run('gitGo(3)');
+ await h.run('gitSave()');
+ assert.equal(h.calls.length,1,'one save call');
+ assert.equal(h.calls[0].body.adminToken,'admin-token','admin token must travel');
+});
+
 test('editing without host confirmation does not save the token', async t => {
  const h=harness(t); h.sandbox.list=()=>[connection];
  h.run('gitStart("git-1")');

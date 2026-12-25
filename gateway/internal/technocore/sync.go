@@ -460,12 +460,13 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 	hash := plaintextHash(plain)
 	var gitConfig *gitaccess.Config
 	var gitWorkers []string
+	var gitAdminToken string
 	if kind == gitaccess.Kind && obj.Status != statusRevoked {
 		bundle, err := gitaccess.Decode(plain)
 		if err != nil {
 			return appliedEnvelope{}, err
 		}
-		gitConfig, gitWorkers, plain = &bundle.Config, bundle.Workers, bundle.Token
+		gitConfig, gitWorkers, gitAdminToken, plain = &bundle.Config, bundle.Workers, bundle.AdminToken, bundle.Token
 		_, hosts, _ = bundle.Config.Normalize()
 	}
 	var coolifyConfig *coolify.Config
@@ -645,6 +646,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 		if kind == gitaccess.Kind {
 			local.Git = gitConfig
 			local.Workers = gitWorkers
+			local.AdminValue = gitAdminToken
 		}
 		if kind == coolify.Kind {
 			local.Coolify = coolifyConfig
@@ -735,6 +737,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 		Kind:          kind,
 		Placeholder:   placeholder,
 		Value:         plain,
+		AdminValue:    gitAdminToken,
 		EnvKey:        envKey,
 		// The envelope is the coordinator's state, so its env_key is already
 		// confirmed: no publish is owed for this row.
@@ -772,6 +775,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 	rec.PublishedScopeRev = store.SecretScopeRevision(rec)
 	if obj.Status == statusRevoked {
 		rec.Value = ""
+		rec.AdminValue = ""
 		rec.Revoked = true
 	}
 	if err := st.AddSecret(rec); err != nil {

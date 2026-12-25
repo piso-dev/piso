@@ -272,7 +272,7 @@ func decodeLegacyBundle(rec store.SecretRec, kind string) (store.SecretRec, []st
 		if err != nil {
 			return rec, nil, false
 		}
-		local.Git, local.Workers, local.Value = &bundle.Config, bundle.Workers, bundle.Token
+		local.Git, local.Workers, local.Value, local.AdminValue = &bundle.Config, bundle.Workers, bundle.Token, bundle.AdminToken
 		if _, h, err := bundle.Config.Normalize(); err == nil {
 			hosts = h
 		}
@@ -371,7 +371,7 @@ func sharePlaintext(st *store.Store, rec store.SecretRec) (string, bool) {
 		if rec.Git == nil || rec.Value == "" {
 			return "", false
 		}
-		plain, err := gitaccess.Encode(*rec.Git, rec.Value, rec.Workers)
+		plain, err := gitaccess.Encode(*rec.Git, rec.Value, rec.AdminValue, rec.Workers)
 		return plain, err == nil
 	case coolify.Kind:
 		if rec.Coolify == nil || rec.Value == "" {

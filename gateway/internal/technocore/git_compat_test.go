@@ -36,7 +36,7 @@ func TestGitDefaultPolicyDoesNotChangeLegacyBundleHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	encoded, err := gitaccess.Encode(decoded.Config, decoded.Token, decoded.Workers)
+	encoded, err := gitaccess.Encode(decoded.Config, decoded.Token, decoded.AdminToken, decoded.Workers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestGitDefaultPolicyDoesNotChangeLegacyBundleHash(t *testing.T) {
 		t.Fatal("default-off repo policy changes unchanged legacy bundle bytes, causing mixed-version republish churn")
 	}
 	decoded.Config.AllowRepoCreationWithoutApproval = true
-	enabled, err := gitaccess.Encode(decoded.Config, decoded.Token, decoded.Workers)
+	enabled, err := gitaccess.Encode(decoded.Config, decoded.Token, decoded.AdminToken, decoded.Workers)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -32,6 +32,28 @@ func umamiSecret(t *testing.T, allow ...string) SecretRec {
 
 const umamiWebsiteID = "11111111-2222-3333-4444-555555555555"
 
+// A 401 is an auth failure, not an existing website with empty fields. The
+// find-or-create must surface it instead of reconciling the error body as a
+// zero-value record, which produced a misleading "already exists with name \"\""
+// conflict and left the plan stuck.
+func TestUmamiWebsiteEnsureSurfacesAnAuthFailure(t *testing.T) {
+	secret := umamiSecret(t, umami.OpWebsiteWrite)
+	p := umamiWebsiteEnsureProvider{}
+	expanded, _ := p.ExpandTarget(context.Background(), nil, secret, json.RawMessage(`{"id":"`+umamiWebsiteID+`","name":"signaltracker","domain":"www.signaltracker.news"}`))
+	rec := ExternalActionRec{Provider: ProviderUmami, Action: ActionWebsiteEnsure, ConnectionID: secret.ID, Target: expanded, Approved: true}
+	client := &http.Client{Transport: umamiReply(401, `{"error":{"message":"Unauthorized","code":"unauthorized","status":401}}`)}
+	_, err := p.Execute(context.Background(), client, secret, rec, nil)
+	if err == nil {
+		t.Fatal("a 401 was treated as an existing website")
+	}
+	if strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("a 401 was misread as a conflict: %v", err)
+	}
+	if !strings.Contains(err.Error(), "Unauthorized") {
+		t.Fatalf("the auth failure lost its message: %v", err)
+	}
+}
+
 func TestUmamiWebsiteEnsurePinsHostAndCreates(t *testing.T) {
 	secret := umamiSecret(t, umami.OpWebsiteWrite)
 	p := umamiWebsiteEnsureProvider{}
@@ -68,6 +90,38 @@ func TestUmamiWebsiteEnsurePinsHostAndCreates(t *testing.T) {
 		t.Fatalf("result: %v", err)
 	}
 	if result.WebsiteID != umamiWebsiteID || !result.Created || result.Reused {
+		t.Fatalf("unexpected result %+v", result)
+	}
+	if calls != 2 {
+		t.Fatalf("want a read then a create, got %d calls", calls)
+	}
+}
+
+// A missing website answers 200 null, not 404. The find-or-create must read
+// that as absent and create, not as an existing website with empty fields,
+// which produced the empty-name/domain conflict.
+func TestUmamiWebsiteEnsureCreatesWhenTheReadIsNull(t *testing.T) {
+	secret := umamiSecret(t, umami.OpWebsiteWrite)
+	p := umamiWebsiteEnsureProvider{}
+	expanded, _ := p.ExpandTarget(context.Background(), nil, secret, json.RawMessage(`{"id":"`+umamiWebsiteID+`","name":"signaltracker","domain":"www.signaltracker.news"}`))
+	rec := ExternalActionRec{Provider: ProviderUmami, Action: ActionWebsiteEnsure, ConnectionID: secret.ID, Target: expanded, Approved: true}
+	calls := 0
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.Method == http.MethodGet {
+			return umamiReply(200, `null`)(r)
+		}
+		return umamiReply(200, `{"id":"`+umamiWebsiteID+`","name":"signaltracker","domain":"www.signaltracker.news"}`)(r)
+	})}
+	out, err := p.Execute(context.Background(), client, secret, rec, nil)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	var result umamiWebsiteEnsureResult
+	if err := json.Unmarshal(out, &result); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+	if !result.Created || result.WebsiteID != umamiWebsiteID {
 		t.Fatalf("unexpected result %+v", result)
 	}
 	if calls != 2 {

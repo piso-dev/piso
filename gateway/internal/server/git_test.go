@@ -111,6 +111,52 @@ func TestLegacyGitRoutesAreRemoved(t *testing.T) {
 	}
 }
 
+func TestGitAdminTokenIsWriteOnlyAndPreserved(t *testing.T) {
+	s := testServer(t)
+	h := s.ControlHandler()
+	save := map[string]any{
+		"name": "Gitea dual", "token": "user-token", "adminToken": "admin-token",
+		"envKey": "TEA_TOKEN", "workers": []string{"demo"}, "confirmHost": true,
+		"config": gitaccess.Config{Provider: "gitea", BaseURL: "https://git.example.test"},
+	}
+	w := doJSON(t, h, "POST", "/api/v1/git", save)
+	if w.Code != 201 {
+		t.Fatalf("save: %d %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "admin-token") || strings.Contains(w.Body.String(), "user-token") {
+		t.Fatal("a token leaked in the save response")
+	}
+	var conn gitConnection
+	if err := json.Unmarshal(w.Body.Bytes(), &conn); err != nil {
+		t.Fatal(err)
+	}
+	if !conn.AdminTokenSet {
+		t.Fatal("adminTokenSet is false after saving an admin token")
+	}
+	rec, _ := s.Store.SecretByID(conn.ID)
+	if rec.Value != "user-token" || rec.AdminValue != "admin-token" {
+		t.Fatalf("stored tokens = %q / %q", rec.Value, rec.AdminValue)
+	}
+	// A blank edit keeps both tokens.
+	edit := map[string]any{
+		"name": "Gitea dual", "token": "", "adminToken": "",
+		"envKey": "TEA_TOKEN", "workers": []string{"demo"}, "confirmHost": true,
+		"config": gitaccess.Config{Provider: "gitea", BaseURL: "https://git.example.test"},
+	}
+	w = doJSON(t, h, "PUT", "/api/v1/git/"+conn.ID, edit)
+	if w.Code != 200 {
+		t.Fatalf("edit: %d %s", w.Code, w.Body.String())
+	}
+	rec, _ = s.Store.SecretByID(conn.ID)
+	if rec.Value != "user-token" || rec.AdminValue != "admin-token" {
+		t.Fatalf("blank edit lost a token: %q / %q", rec.Value, rec.AdminValue)
+	}
+	listed := doJSON(t, h, "GET", "/api/v1/git", nil)
+	if strings.Contains(listed.Body.String(), "admin-token") || strings.Contains(listed.Body.String(), "user-token") {
+		t.Fatal("GET leaked a token")
+	}
+}
+
 func TestGitValidationAndLifecycle(t *testing.T) {
 	s := testServer(t)
 	h := s.ControlHandler()

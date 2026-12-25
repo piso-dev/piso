@@ -131,6 +131,9 @@ func (nameserverChangeProvider) ExpandTarget(ctx context.Context, client *http.C
 	if err != nil {
 		return nil, err
 	}
+	// The destination host is connection-derived; pin it or Validate refuses the
+	// step before a human ever sees it.
+	t.Host = cfg.AllowedHost()
 	live, err := namecheap.GetNameservers(ctx, client, cfg, secret.Value, t.Domain)
 	if err != nil {
 		return nil, err

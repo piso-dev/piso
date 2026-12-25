@@ -83,6 +83,27 @@ func TestGetWebsiteNotFound(t *testing.T) {
 	}
 }
 
+// Umami answers 200 with a body of null (or {}) for an unknown website id, so
+// the record is empty rather than an HTTP error. The client must map that to
+// ErrNotFound; otherwise a find-or-create reads it as an existing website.
+func TestGetWebsiteMissingBodyIsNotFound(t *testing.T) {
+	for _, body := range []string{`null`, `{}`} {
+		client := &http.Client{Transport: jsonReply(200, body)}
+		_, err := GetWebsite(context.Background(), client, testConfig(t), "umami_key", websiteID)
+		if !IsNotFound(err) {
+			t.Fatalf("body %s: want IsNotFound, got %v", body, err)
+		}
+	}
+}
+
+func TestGetLinkMissingBodyIsNotFound(t *testing.T) {
+	client := &http.Client{Transport: jsonReply(200, `null`)}
+	_, err := GetLink(context.Background(), client, testConfig(t), "umami_key", websiteID)
+	if !IsNotFound(err) {
+		t.Fatalf("want IsNotFound, got %v", err)
+	}
+}
+
 func TestCreateWebsiteSendsPinnedID(t *testing.T) {
 	var body string
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -125,6 +146,18 @@ func TestErrorRedactsKey(t *testing.T) {
 	_, err := GetAccount(context.Background(), client, testConfig(t), "umami_key")
 	if err == nil || strings.Contains(err.Error(), "umami_key") {
 		t.Fatalf("key was not redacted: %v", err)
+	}
+}
+
+// Umami nests the message: {"error":{"message":"Unauthorized",...}}. The flat
+// shape was parsed, the nested one was not, so a real 401 lost its message and
+// read as a generic rejection. The nested message must survive.
+func TestErrorReadsNestedUmamiShape(t *testing.T) {
+	client := &http.Client{Transport: jsonReply(401, `{"error":{"message":"Unauthorized","code":"unauthorized","status":401}}`)}
+	_, err := GetAccount(context.Background(), client, testConfig(t), "umami_key")
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnauthorized || apiErr.Message != "Unauthorized" {
+		t.Fatalf("err = %v", err)
 	}
 }
 

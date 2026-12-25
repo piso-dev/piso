@@ -479,6 +479,27 @@ func (s *Store) PlanSetBlocked(id string) (PlanRec, error) {
 	}, "blocked")
 }
 
+// PlanStepRefused records a run refusal that happened after readiness passed,
+// so the plan page shows the reason instead of leaving the step unchanged. The
+// step stays proposed and runnable; the refusal is not a provider outcome, and
+// a later markInProgress clears the message.
+func (s *Store) PlanStepRefused(id, message string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := s.actionIndexLocked(id)
+	if idx < 0 {
+		return
+	}
+	rec := s.state.ExternalActions[idx]
+	if rec.Status != ActionStatusProposed && rec.Status != ActionStatusFailed {
+		return
+	}
+	rec.Error = message
+	rec.UpdatedAt = time.Now().UTC()
+	s.state.ExternalActions[idx] = rec
+	_ = s.save()
+}
+
 // PlanSetStatus sets a plan's status directly, used by the runner.
 func (s *Store) PlanSetStatus(id, status, action string) (PlanRec, error) {
 	return s.applyPlanRec(id, func(rec *PlanRec) error { rec.Status = status; return nil }, action)
@@ -640,6 +661,20 @@ func stepLabel(rec ExternalActionRec) string {
 	return rec.ID
 }
 
+// PlanStepPreflight runs the same checks a run does before it touches the
+// provider, so the run route can return the refusal as an error instead of
+// starting a run that cannot proceed. It performs no provider I/O.
+func (s *Store) PlanStepPreflight(id string, revision int) error {
+	rec, provider, secret, err := s.prepareExecution(id, revision, true)
+	if err != nil {
+		return err
+	}
+	if rec.Status == provider.SuccessStatus() {
+		return nil
+	}
+	return provider.Revalidate(secret, s.resolvePlanAction(rec), true)
+}
+
 // PlanStepReadiness reports whether a step may run now, and why not.
 func (s *Store) PlanStepReadiness(rec ExternalActionRec) (bool, string) {
 	// A masked value that reached the record must be re-authored before the
@@ -659,6 +694,11 @@ func (s *Store) PlanStepReadiness(rec ExternalActionRec) (bool, string) {
 	secret, ok := s.SecretByID(rec.ConnectionID)
 	if !ok {
 		return false, "connection is unavailable"
+	}
+	// prepareExecution refuses a connection the worker is not scoped to. Check it
+	// here too, so the plan page shows the reason instead of a silent run failure.
+	if !s.SecretAssignedToWorker(secret, rec.Slug) {
+		return false, "the connection is not assigned to this worker"
 	}
 	provider, ok := lookupActionProvider(rec.Provider, rec.Action)
 	if !ok {

@@ -37,7 +37,7 @@ type glitchtipAlertTarget struct {
 	AlertRecipients []map[string]any `json:"alertRecipients,omitempty"`
 }
 
-type glitchtipSetAlertProvider struct{}
+type glitchtipSetAlertProvider struct{ glitchtipConnection }
 
 func (glitchtipSetAlertProvider) Kind() string               { return ProviderGlitchTip }
 func (glitchtipSetAlertProvider) Action() string             { return ActionSetAlert }
