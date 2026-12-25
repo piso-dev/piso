@@ -104,6 +104,23 @@ func TestWorkerLinkDeliversMailAndAcks(t *testing.T) {
 	t.Fatalf("message was not acked: %+v", s.Store.Mail())
 }
 
+// A link that did not declare the telegram channel must not drain the Telegram
+// mailbox. The entrypoint runs a whitenoise supervisor beside the telegram one,
+// and only the telegram process may take chat messages.
+func TestLinkTakeNeedsTelegramChannelForMail(t *testing.T) {
+	s := testServer(t)
+	if _, err := s.Store.EnqueueMail(store.MailMessage{ChatID: 9, Text: "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.linkTake("w", []string{"whitenoise"}, 20); len(got) != 0 {
+		t.Fatalf("a whitenoise link took telegram mail: %+v", got)
+	}
+	got := s.linkTake("w", []string{"telegram"}, 20)
+	if len(got) != 1 || got[0].Text != "hi" {
+		t.Fatalf("telegram link did not take mail: %+v", got)
+	}
+}
+
 func TestWorkerLinkStatusRoundTrip(t *testing.T) {
 	s := testServer(t)
 	setLiveSupervisor(t, s, mailWorker)
