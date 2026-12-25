@@ -45,8 +45,15 @@ func TestCreateProvidersAndOwners(t *testing.T) {
 						return creationResponse(404, `{}`), nil
 					case "POST " + prefix + "/user/repos", "POST " + prefix + "/orgs/acme/repos":
 						var payload map[string]any
-						if json.NewDecoder(r.Body).Decode(&payload) != nil || payload["private"] != true || payload["auto_init"] != false {
+						if json.NewDecoder(r.Body).Decode(&payload) != nil || payload["private"] != true {
 							t.Fatal("unsafe payload")
+						}
+						if provider == "gitea" {
+							if payload["auto_init"] != true || payload["default_branch"] != "master" || payload["readme"] != "Default" {
+								t.Fatal("gitea repository must be initialized with a README on master")
+							}
+						} else if payload["auto_init"] != false {
+							t.Fatal("unsafe payload: github initialization is unsupported")
 						}
 						return creationResponse(201, `{"full_name":"acme/new","private":true,"clone_url":"https://secret@evil.test/repo"}`), nil
 					default:

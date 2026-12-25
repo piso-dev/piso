@@ -125,7 +125,18 @@ func Create(ctx context.Context, client *http.Client, c Config, token, id string
 	if err != nil || code != 404 {
 		return fail("Could not check the repository destination; no creation was attempted", false, true)
 	}
-	payload, _ := json.Marshal(map[string]any{"name": in.Name, "description": in.Description, "private": in.Visibility == "private", "auto_init": false})
+	body := map[string]any{"name": in.Name, "description": in.Description, "private": in.Visibility == "private", "auto_init": false}
+	if c.Provider == "gitea" {
+		// Initialize the repository with a README and a first commit on master.
+		// An empty repository has no base branch, so a fork of it has none and
+		// cannot receive a pull request. Gitea accepts these fields on the create
+		// call, so the repository is initialized in the same request that creates
+		// it. GitHub is not supported here: its create call takes no branch name.
+		body["auto_init"] = true
+		body["default_branch"] = "master"
+		body["readme"] = "Default"
+	}
+	payload, _ := json.Marshal(body)
 	code, raw, err := request("POST", endpoint, payload)
 	if code == 401 || code == 403 {
 		return fail(denied(code), false, true)
