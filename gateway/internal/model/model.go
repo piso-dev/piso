@@ -347,6 +347,9 @@ type SecretSummary struct {
 	// looked saved and silently reverted on the next pull.
 	PublishFailures int    `json:"publishFailures,omitempty"`
 	PublishError    string `json:"publishError,omitempty"`
+	// ValueSet reports that the stored credential has a value. The value itself
+	// is never returned; this lets the dashboard show Set versus Blank.
+	ValueSet bool `json:"valueSet,omitempty"`
 }
 
 // ToSummary strips the real value.

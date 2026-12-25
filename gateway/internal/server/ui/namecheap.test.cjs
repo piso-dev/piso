@@ -166,7 +166,7 @@ test('Namecheap rows separate metadata and actions and open capability hints in 
  const doc = h.dom.window.document;
  assert.equal(doc.querySelector('.git-record-head h3').textContent, 'Production');
  assert.equal(doc.querySelector('.git-record-head').textContent.includes('Gateway only'), true);
- assert.deepEqual([...doc.querySelectorAll('.git-record-meta dt')].map((el) => el.textContent), ['API user', 'Client IP', 'Operations', 'Worker scope']);
+ assert.deepEqual([...doc.querySelectorAll('.git-record-meta dt')].map((el) => el.textContent), ['API user', 'Client IP', 'Credential', 'Operations', 'Worker scope']);
  assert.equal(doc.querySelectorAll('.git-record-workers span').length, 1);
  assert.equal(doc.querySelector('[data-action="namecheap-probe"]').textContent, 'Test connection');
  assert.equal(doc.querySelector('[data-action="namecheap-capabilities"]').getAttribute('aria-haspopup'), 'dialog');

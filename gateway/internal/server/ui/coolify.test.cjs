@@ -112,7 +112,7 @@ test('Coolify rows separate metadata and actions and open capability hints in a 
  h.run('renderCoolify("")');
  const doc = h.dom.window.document;
  assert.equal(doc.querySelector('.git-record-head h3').textContent, 'Production');
- assert.deepEqual([...doc.querySelectorAll('.git-record-meta dt')].map((el) => el.textContent), ['Instance URL', 'Worker scope']);
+ assert.deepEqual([...doc.querySelectorAll('.git-record-meta dt')].map((el) => el.textContent), ['Instance URL', 'Credential', 'Worker scope']);
  assert.equal(doc.querySelectorAll('.git-record-workers span').length, 1);
  assert.equal(doc.querySelector('[data-action="coolify-probe"]').textContent, 'Test connection');
  assert.equal(doc.querySelector('[data-action="coolify-capabilities"]').getAttribute('aria-haspopup'), 'dialog');
@@ -257,7 +257,7 @@ test('Coolify card shows connection details first and loads servers', async (t) 
  h.run('renderCoolify("")');
  await flush();
  const doc = h.dom.window.document;
- assert.deepEqual([...doc.querySelectorAll('.git-record-meta dt')].map((el) => el.textContent), ['Instance URL', 'Worker scope']);
+ assert.deepEqual([...doc.querySelectorAll('.git-record-meta dt')].map((el) => el.textContent), ['Instance URL', 'Credential', 'Worker scope']);
  assert.ok(doc.querySelector('[data-action="coolify-edit"]'), 'token controls stay at the top');
  assert.equal(doc.querySelectorAll('.server-block').length, 1);
  assert.equal(doc.querySelector('.server-name').textContent, 'db');

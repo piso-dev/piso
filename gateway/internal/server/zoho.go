@@ -26,10 +26,13 @@ type zohoConnection struct {
 	Name    string          `json:"name"`
 	Config  zohomail.Config `json:"config"`
 	Workers []string        `json:"workers"`
+	// CredentialSet reports that the client secret and refresh token have a
+	// value. Neither is ever returned.
+	CredentialSet bool `json:"credentialSet,omitempty"`
 }
 
 func zohoView(rec store.SecretRec) zohoConnection {
-	return zohoConnection{rec.ID, rec.Name, *rec.Zoho, rec.Workers}
+	return zohoConnection{rec.ID, rec.Name, *rec.Zoho, rec.Workers, rec.Value != ""}
 }
 
 func (s *Server) registerZoho(mux *http.ServeMux) {

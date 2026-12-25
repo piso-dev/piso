@@ -150,7 +150,7 @@ test('Observability rows separate metadata and actions and open capability hints
  h.run('renderObservability("")');
  const doc = h.dom.window.document;
  assert.equal(doc.querySelector('.git-record-head h3').textContent, 'Production');
- assert.deepEqual([...doc.querySelectorAll('.git-record-meta dt')].map((el) => el.textContent), ['Endpoint', 'Authentication', 'Worker scope']);
+ assert.deepEqual([...doc.querySelectorAll('.git-record-meta dt')].map((el) => el.textContent), ['Endpoint', 'Authentication', 'Credential', 'Worker scope']);
  assert.equal(doc.querySelectorAll('.git-record-workers span').length, 1);
  assert.equal(doc.querySelector('[data-action="observability-probe"]').textContent, 'Test connection');
  assert.equal(doc.querySelector('[data-action="observability-capabilities"]').getAttribute('aria-haspopup'), 'dialog');

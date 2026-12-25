@@ -24,10 +24,13 @@ type umamiConnection struct {
 	Name    string       `json:"name"`
 	Config  umami.Config `json:"config"`
 	Workers []string     `json:"workers"`
+	// CredentialSet reports that the API key has a value. The key itself is
+	// never returned.
+	CredentialSet bool `json:"credentialSet,omitempty"`
 }
 
 func umamiView(rec store.SecretRec) umamiConnection {
-	return umamiConnection{rec.ID, rec.Name, *rec.Umami, rec.Workers}
+	return umamiConnection{rec.ID, rec.Name, *rec.Umami, rec.Workers, rec.Value != ""}
 }
 
 func (s *Server) registerUmami(mux *http.ServeMux) {

@@ -952,6 +952,7 @@ func storeRecToSummary(rc store.SecretRec) model.SecretSummary {
 		AllowedHosts: rc.AllowedHosts, Workers: rc.Workers, GatewayOnly: rc.GatewayOnly, CreatedAt: rc.CreatedAt,
 		TechnocoreID: rc.TechnocoreID, ScopeRevision: store.SecretScopeRevision(rc),
 		PublishFailures: rc.PublishFailures, PublishError: rc.PublishError,
+		ValueSet: rc.Value != "",
 	}
 }
 
