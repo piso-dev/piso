@@ -61,6 +61,56 @@ func TestGitAdminTokenReplicatesToAPeer(t *testing.T) {
 	}
 }
 
+// A newer coordinator version whose bundle carries no admin token must not
+// erase one this gateway already holds. This is the pull half of the clobber
+// that lost the admin token across gateways.
+func TestGitAdminTokenSurvivesNewerRewrap(t *testing.T) {
+	st := testStore(t)
+	id, err := tc.Generate("https://s", "gw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcfg := gitaccess.Config{Provider: "gitea", TokenType: "user", BaseURL: "https://git.example.test"}
+	oldBundle, _ := gitaccess.Encode(gcfg, "user-token", "admin-token", []string{"demo"})
+	if err := st.AddSecret(store.SecretRec{
+		ID: "tc_rid-2", Name: "Gitea", Kind: gitaccess.Kind, Git: &gcfg,
+		Placeholder: "piso_git_y", EnvKey: "TEA_TOKEN", Workers: []string{"demo"},
+		Value: "user-token", AdminValue: "admin-token", AdminTokenKnown: true, TechnocoreID: "rid-2",
+		PublishedHash: plaintextHash(oldBundle), ContentVersion: 3, CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The coordinator is one version ahead but its bundle carries no admin token.
+	obj := gitEnvelope(t, id, "rid-2", "user-token")
+	obj.ContentVersion = 4
+	if _, err := applyEnvelope(st, id, obj); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := st.SecretByID("tc_rid-2")
+	if got.AdminValue != "admin-token" {
+		t.Fatalf("admin token lost on newer rewrap: %q", got.AdminValue)
+	}
+	if !got.AdminTokenKnown {
+		t.Fatal("admin token presence not recorded")
+	}
+}
+
+// The envelope metadata must carry the admin-token presence so a gateway can
+// see it without opening the sealed bundle. The token value never travels here.
+func TestGitAdminTokenPresenceRidesMetadata(t *testing.T) {
+	body := baseShareBody(ShareInput{Kind: gitaccess.Kind, AdminTokenSet: true}, nil, nil, nil, nil)
+	meta, ok := body["metadata"].(map[string]any)
+	if !ok || meta["adminToken"] != true {
+		t.Fatalf("metadata %+v", body["metadata"])
+	}
+	body = baseShareBody(ShareInput{Kind: gitaccess.Kind}, nil, nil, nil, nil)
+	meta, _ = body["metadata"].(map[string]any)
+	if meta["adminToken"] != false {
+		t.Fatalf("empty admin token must be false, got %+v", meta["adminToken"])
+	}
+}
+
 func TestGitTokenEditSurvivesNewerRewrap(t *testing.T) {
 	st := testStore(t)
 	id, err := tc.Generate("https://s", "gw")

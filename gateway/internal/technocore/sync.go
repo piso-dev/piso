@@ -461,6 +461,7 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 	var gitConfig *gitaccess.Config
 	var gitWorkers []string
 	var gitAdminToken string
+	gitAdminTokenSet, _ := obj.Metadata["adminToken"].(bool)
 	if kind == gitaccess.Kind && obj.Status != statusRevoked {
 		bundle, err := gitaccess.Decode(plain)
 		if err != nil {
@@ -646,7 +647,15 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 		if kind == gitaccess.Kind {
 			local.Git = gitConfig
 			local.Workers = gitWorkers
-			local.AdminValue = gitAdminToken
+			// A bundle with no admin token must not erase one this gateway already
+			// holds: an empty pull would otherwise drop it everywhere, because the
+			// coordinator is authoritative.
+			if gitAdminToken != "" || local.AdminValue == "" {
+				local.AdminValue = gitAdminToken
+			} else {
+				log.Printf("technocore: preserved local admin token for %s (%s): coordinator bundle carried none", local.Name, local.ID)
+			}
+			local.AdminTokenKnown = local.AdminTokenKnown || local.AdminValue != "" || gitAdminTokenSet || gitAdminToken != ""
 		}
 		if kind == coolify.Kind {
 			local.Coolify = coolifyConfig
@@ -724,21 +733,22 @@ func applySecretEnvelope(st *store.Store, id tc.Identity, obj envelope) (applied
 
 	rec := store.SecretRec{
 		ScopeVersion: scopeVersion, ScopeUnresolved: scopeVersion != 1,
-		ID:            secretID,
-		Git:           gitConfig,
-		Coolify:       coolifyConfig,
-		Namecheap:     namecheapConfig,
-		Brevo:         brevoConfig,
-		Umami:         umamiConfig,
-		Zoho:          zohoConfig,
-		Observability: observabilityConfig,
-		Workers:       gitWorkers,
-		Name:          obj.Name,
-		Kind:          kind,
-		Placeholder:   placeholder,
-		Value:         plain,
-		AdminValue:    gitAdminToken,
-		EnvKey:        envKey,
+		ID:              secretID,
+		Git:             gitConfig,
+		Coolify:         coolifyConfig,
+		Namecheap:       namecheapConfig,
+		Brevo:           brevoConfig,
+		Umami:           umamiConfig,
+		Zoho:            zohoConfig,
+		Observability:   observabilityConfig,
+		Workers:         gitWorkers,
+		Name:            obj.Name,
+		Kind:            kind,
+		Placeholder:     placeholder,
+		Value:           plain,
+		AdminValue:      gitAdminToken,
+		AdminTokenKnown: gitAdminTokenSet || gitAdminToken != "",
+		EnvKey:          envKey,
 		// The envelope is the coordinator's state, so its env_key is already
 		// confirmed: no publish is owed for this row.
 		PublishedEnvKey: envKey,

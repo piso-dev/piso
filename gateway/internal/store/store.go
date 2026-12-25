@@ -247,12 +247,16 @@ type SecretRec struct {
 	// original repository. It is gateway-only: never returned by a view, never
 	// substituted into worker traffic, and used only for operations the Git
 	// server guards with admin. Empty falls back to Value.
-	AdminValue   string    `json:"adminValue,omitempty"`
-	Kind         string    `json:"kind,omitempty"` // opaque or provider-specific token
-	EnvKey       string    `json:"envKey,omitempty"`
-	AllowedHosts []string  `json:"allowedHosts,omitempty"`
-	Workers      []string  `json:"workers,omitempty"` // empty or "*" = all workers
-	CreatedAt    time.Time `json:"createdAt"`
+	AdminValue string `json:"adminValue,omitempty"`
+	// AdminTokenKnown records that the coordinator's Git bundle carries an admin
+	// token, so a gateway that has not received it yet refuses to publish an
+	// empty one over it. Gateway-local; never sent to a worker.
+	AdminTokenKnown bool      `json:"adminTokenKnown,omitempty"`
+	Kind            string    `json:"kind,omitempty"` // opaque or provider-specific token
+	EnvKey          string    `json:"envKey,omitempty"`
+	AllowedHosts    []string  `json:"allowedHosts,omitempty"`
+	Workers         []string  `json:"workers,omitempty"` // empty or "*" = all workers
+	CreatedAt       time.Time `json:"createdAt"`
 	// ContentVersion is the coordinator version this copy was synced at. 0
 	// means the secret has never been published, so it has no base to be
 	// stale against.

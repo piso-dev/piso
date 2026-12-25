@@ -1,6 +1,7 @@
 package gitaccess
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -79,23 +80,49 @@ func listActionsSecrets(ctx context.Context, client *http.Client, c Config, toke
 		if readErr != nil || len(raw) > 1<<20 {
 			return nil, fmt.Errorf("secret response could not be read")
 		}
-		var wire struct {
-			Secrets []struct {
-				Name string `json:"name"`
-			} `json:"secrets"`
+		items, err := decodeSecretPage(raw)
+		if err != nil {
+			return nil, err
 		}
-		if err := json.Unmarshal(raw, &wire); err != nil {
-			return nil, fmt.Errorf("invalid secret response")
-		}
-		for _, s := range wire.Secrets {
+		for _, s := range items {
 			if s.Name != "" && !seen[s.Name] {
 				seen[s.Name] = true
 				names = append(names, s.Name)
 			}
 		}
-		if len(wire.Secrets) < 100 {
+		if len(items) < 100 {
 			return names, nil
 		}
 	}
 	return nil, fmt.Errorf("secret pagination exceeded the safety limit")
+}
+
+// namedSecret is one entry in a secrets listing: only the name is used.
+type namedSecret struct {
+	Name string `json:"name"`
+}
+
+// decodeSecretPage reads one page of a secrets listing. GitHub answers with an
+// envelope, {"secrets":[...]}, while Gitea answers with a bare array. Both
+// carry objects with a name; no other field is read, and no value is returned.
+// A null or empty body is an empty page, not a parse error.
+func decodeSecretPage(raw []byte) ([]namedSecret, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil, nil
+	}
+	if trimmed[0] == '[' {
+		var arr []namedSecret
+		if err := json.Unmarshal(trimmed, &arr); err != nil {
+			return nil, fmt.Errorf("invalid secret response")
+		}
+		return arr, nil
+	}
+	var wire struct {
+		Secrets []namedSecret `json:"secrets"`
+	}
+	if err := json.Unmarshal(trimmed, &wire); err != nil {
+		return nil, fmt.Errorf("invalid secret response")
+	}
+	return wire.Secrets, nil
 }

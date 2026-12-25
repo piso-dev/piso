@@ -46,13 +46,13 @@ func (s *Server) attachTelegramMailbox() {
 		if text == "" {
 			return nil
 		}
-		_, err := s.Store.EnqueueMail(store.MailMessage{
+		queued, err := s.Store.EnqueueMail(store.MailMessage{
 			ChatID: m.Chat.ID,
 			UserID: m.From.ID,
 			Text:   text,
 		})
 		if err == nil {
-			s.Diagnostics.Info(diagnostics.SubsystemMailbox, "", "message queued for chat %d", m.Chat.ID)
+			s.Diagnostics.Info(diagnostics.SubsystemMailbox, "", "message %s queued for chat %d: %s", queued.ID, m.Chat.ID, diagnosticPreview(text))
 		}
 		return err
 	}
@@ -67,7 +67,7 @@ func (s *Server) attachTelegramMailbox() {
 		if err := s.Store.SaveMailFile(fileID, content); err != nil {
 			return err
 		}
-		_, err := s.Store.EnqueueMail(store.MailMessage{
+		queued, err := s.Store.EnqueueMail(store.MailMessage{
 			ChatID: m.Chat.ID,
 			UserID: m.From.ID,
 			Text:   strings.TrimSpace(m.Caption),
@@ -81,7 +81,7 @@ func (s *Server) attachTelegramMailbox() {
 		if err != nil {
 			s.Store.DeleteMailFile(fileID)
 		} else {
-			s.Diagnostics.Info(diagnostics.SubsystemFile, "", "inbound %s %q queued (%d bytes)", kind, name, len(content))
+			s.Diagnostics.Info(diagnostics.SubsystemFile, "", "file message %s queued for chat %d (%s %q, %d bytes)", queued.ID, m.Chat.ID, kind, name, len(content))
 		}
 		return err
 	}
@@ -129,6 +129,28 @@ func workerHasIP(rec store.WorkerRec, ip string) bool {
 		}
 	}
 	return false
+}
+
+// diagnosticPreview renders a short, single-line, bounded form of a message
+// body for the diagnostics ring. The ring is rendered on the board, so the
+// preview must stay small and must not carry credentials.
+func diagnosticPreview(text string) string {
+	text = strings.Join(strings.Fields(text), " ")
+	if text == "" {
+		return "(no text)"
+	}
+	if len(text) > 80 {
+		text = text[:80] + "\u2026"
+	}
+	return strconv.Quote(text)
+}
+
+// diagnosticIDs renders a bounded list of ids for the diagnostics ring.
+func diagnosticIDs(ids []string) string {
+	if len(ids) > 8 {
+		ids = ids[:8]
+	}
+	return strings.Join(ids, ",")
 }
 
 // handleWorkerGetMessages is the supervisor's long-poll. It hands out pending
@@ -207,6 +229,9 @@ func (s *Server) handleWorkerAckMessages(w http.ResponseWriter, r *http.Request)
 	if err := s.Store.AckMail(in.IDs); err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
+	}
+	if len(in.IDs) > 0 {
+		s.Diagnostics.Info(diagnostics.SubsystemMailbox, in.Worker, "worker acked %d item(s): %s", len(in.IDs), diagnosticIDs(in.IDs))
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "acked": len(in.IDs)})
 }
@@ -302,6 +327,7 @@ func (s *Server) handleWorkerReply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 502, map[string]string{"error": "telegram is unreachable right now"})
 		return
 	}
+	s.Diagnostics.Info(diagnostics.SubsystemMailbox, in.Worker, "reply sent to chat %d (%d bytes)", in.ChatID, len(in.Text))
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -490,5 +516,6 @@ func (s *Server) handleWorkerStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 502, map[string]string{"error": "telegram is unreachable right now"})
 		return
 	}
+	s.Diagnostics.Info(diagnostics.SubsystemMailbox, in.Worker, "status line sent to chat %d (message %d)", in.ChatID, id)
 	writeJSON(w, 200, map[string]any{"ok": true, "messageId": id})
 }
