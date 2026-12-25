@@ -692,7 +692,16 @@ class Supervisor:
         self._file_pool = ThreadPoolExecutor(max_workers=FILE_WORKERS)
         # The multiplexed link replaces the mailbox and nudge long-polls when it
         # is enabled and connected. HTTP remains the fallback.
-        self.link_enabled = bool(os.environ.get("PISO_WORKER_LINK", "").strip()) and piso_link is not None
+        #
+        # One link per worker: the gateway closes the previous connection when a
+        # second one arrives for the same worker name. The entrypoint runs two
+        # supervisors on one worker (telegram and whitenoise), so only the
+        # telegram process may hold the link; the whitenoise process keeps its
+        # HTTP mailbox and nudge polls. Two links would flap every couple of
+        # seconds and no Telegram message would ever be delivered.
+        self.link_enabled = (CHANNEL == "telegram"
+                             and bool(os.environ.get("PISO_WORKER_LINK", "").strip())
+                             and piso_link is not None)
         self._link_client = None
         self._link_streams = {}
         self._staged_files = {}

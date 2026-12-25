@@ -93,16 +93,30 @@ func (s *Server) linkAuthenticate(hello link.Hello, peer string) (string, error)
 	return "", errors.New("no token and unknown peer")
 }
 
-// linkTake hands out chat messages and this worker's nudges as one stream.
+// containsChannel reports whether a link declared a channel in its HELLO.
+func containsChannel(channels []string, want string) bool {
+	for _, c := range channels {
+		if c == want {
+			return true
+		}
+	}
+	return false
+}
+
+// linkTake hands out chat messages and this worker's nudges as one stream. Only
+// a link that declared the telegram channel may drain the Telegram mailbox; a
+// session-addressed link (for example whitenoise) must not steal chat messages.
 func (s *Server) linkTake(worker string, channels []string, limit int) []link.Item {
 	now := time.Now()
 	var out []link.Item
-	for _, m := range s.Store.TakeMail(now, limit) {
-		item := link.Item{ID: m.ID, Kind: "message", ChatID: m.ChatID, Text: m.Text}
-		for _, f := range m.Files {
-			item.Files = append(item.Files, link.FileRef{ID: f.ID, Name: f.Name, Kind: f.Kind, Size: f.Size})
+	if containsChannel(channels, "telegram") {
+		for _, m := range s.Store.TakeMail(now, limit) {
+			item := link.Item{ID: m.ID, Kind: "message", ChatID: m.ChatID, Text: m.Text}
+			for _, f := range m.Files {
+				item.Files = append(item.Files, link.FileRef{ID: f.ID, Name: f.Name, Kind: f.Kind, Size: f.Size})
+			}
+			out = append(out, item)
 		}
-		out = append(out, item)
 	}
 	if len(out) >= limit {
 		return out

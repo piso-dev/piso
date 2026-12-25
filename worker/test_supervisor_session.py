@@ -1123,5 +1123,23 @@ class LinkIntegrationTest(unittest.TestCase):
         self.assertEqual(content, b"video")
 
 
+class LinkEnableTest(unittest.TestCase):
+    """One link per worker: only the telegram supervisor may hold it."""
+
+    def test_only_telegram_holds_the_link(self):
+        old = os.environ.get("PISO_WORKER_LINK")
+        os.environ["PISO_WORKER_LINK"] = "1"
+        self.addCleanup(
+            lambda: os.environ.pop("PISO_WORKER_LINK", None) if old is None else os.environ.__setitem__("PISO_WORKER_LINK", old)
+        )
+        old_channel = session.CHANNEL
+        self.addCleanup(lambda: setattr(session, "CHANNEL", old_channel))
+
+        session.CHANNEL = "telegram"
+        self.assertTrue(session.Supervisor(FakeGateway()).link_enabled)
+        session.CHANNEL = "whitenoise"
+        self.assertFalse(session.Supervisor(FakeGateway()).link_enabled)
+
+
 if __name__ == "__main__":
     unittest.main()
