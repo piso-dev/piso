@@ -20,6 +20,9 @@ type gitConnection struct {
 	Placeholder   string           `json:"placeholder"`
 	Workers       []string         `json:"workers"`
 	AdminTokenSet bool             `json:"adminTokenSet,omitempty"`
+	// TokenSet reports that the primary token has a value. The token itself is
+	// never returned.
+	TokenSet bool `json:"tokenSet,omitempty"`
 	// AdminTokenKnown is true when the coordinator's bundle reports an admin
 	// token this gateway has not received yet. It lets the dashboard say
 	// "set elsewhere, pending" instead of a bare "not set".
@@ -31,6 +34,7 @@ func gitView(rec store.SecretRec) gitConnection {
 		ID: rec.ID, Name: rec.Name, Config: *rec.Git,
 		EnvKey: rec.EnvKey, Placeholder: rec.Placeholder, Workers: rec.Workers,
 		AdminTokenSet:   strings.TrimSpace(rec.AdminValue) != "",
+		TokenSet:        strings.TrimSpace(rec.Value) != "",
 		AdminTokenKnown: rec.AdminTokenKnown,
 	}
 }

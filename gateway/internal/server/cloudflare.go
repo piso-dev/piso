@@ -26,10 +26,13 @@ type cloudflareConnection struct {
 	Name    string            `json:"name"`
 	Config  cloudflare.Config `json:"config"`
 	Workers []string          `json:"workers"`
+	// CredentialSet reports that the API token has a value. The token itself is
+	// never returned.
+	CredentialSet bool `json:"credentialSet,omitempty"`
 }
 
 func cloudflareView(rec store.SecretRec) cloudflareConnection {
-	return cloudflareConnection{rec.ID, rec.Name, *rec.Cloudflare, rec.Workers}
+	return cloudflareConnection{rec.ID, rec.Name, *rec.Cloudflare, rec.Workers, rec.Value != ""}
 }
 
 func (s *Server) registerCloudflare(mux *http.ServeMux) {

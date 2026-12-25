@@ -7352,7 +7352,7 @@ function gitStart(id = '') {
   const connection = list('git').find(x => x.id === id);
   gitDraft = {
     id, step: 0, name: connection?.name || '', token: '',
-    adminToken: '', adminTokenSet: !!connection?.adminTokenSet,
+    adminToken: '', adminTokenSet: !!connection?.adminTokenSet, tokenSet: !!connection?.tokenSet,
     envKey: connection?.envKey || '', workers: (connection?.workers || []).join(', '),
     provider: connection?.config.provider || 'github',
     tokenType: connection?.config.tokenType || 'user',
@@ -7417,7 +7417,7 @@ function gitWizard() {
   const d = gitDraft;
   const spine = gitStepTitles.map((title, i) => `<li class="git-step" data-state="${i < d.step ? 'passed' : i === d.step ? 'active' : 'todo'}"${i === d.step ? ' aria-current="step"' : ''}><button type="button" class="git-step-link" data-action="git-goto" data-id="${i}" ${d.busy ? 'disabled' : ''}><span class="git-step-mark" aria-hidden="true">${i < d.step ? '✓' : i + 1}</span><span>${esc(title)}</span></button></li>`).join('');
   let body = '';
-  if (d.step === 0) body = `<p>The real token stays in the gateway. Workers receive a placeholder.</p>${gitInput('name', 'Connection name')}${gitInput('token', d.id ? 'Replacement token (leave blank to keep)' : 'Token', 'password')}${gitInput('adminToken', d.id ? 'Admin token (leave blank to keep)' : 'Admin token (optional)', 'password', d.adminTokenSet ? 'An admin token is set. Used only for repository creation and Actions secrets/variables; never given to workers.' : 'Optional. Used only for repository creation and Actions secrets/variables; never given to workers.')}${gitInput('envKey', 'Worker environment key', 'text', 'Use GH_TOKEN for your default GitHub credential, or a unique key for explicit selection. Use TEA_TOKEN for your default Gitea credential.')}${gitInput('workers', 'Workers', 'text', 'Comma-separated project slugs. Empty means all workers.')}`;
+  if (d.step === 0) body = `<p>The real token stays in the gateway. Workers receive a placeholder.</p>${gitInput('name', 'Connection name')}${gitInput('token', d.id ? 'Replacement token (leave blank to keep)' : 'Token', 'password', d.id ? (d.tokenSet ? 'A value is set.' : 'No value is set.') : '')}${gitInput('adminToken', d.id ? 'Admin token (leave blank to keep)' : 'Admin token (optional)', 'password', d.adminTokenSet ? 'An admin token is set. Used only for repository creation and Actions secrets/variables; never given to workers.' : 'Optional. Used only for repository creation and Actions secrets/variables; never given to workers.')}${gitInput('envKey', 'Worker environment key', 'text', 'Use GH_TOKEN for your default GitHub credential, or a unique key for explicit selection. Use TEA_TOKEN for your default Gitea credential.')}${gitInput('workers', 'Workers', 'text', 'Comma-separated project slugs. Empty means all workers.')}`;
   if (d.step === 1) body = `<p>Select the server and credential type. Token formats are hints, not proof of identity or permissions.</p><label class="field full">Provider<select data-git-field="provider">${[['github','GitHub'],['gitea','Gitea']].map(([v,t])=>`<option value="${v}" ${d.provider === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label><label class="field full">Credential type<select data-git-field="tokenType"><option value="user" ${d.tokenType === 'user' ? 'selected' : ''}>User token (PAT or supplied OAuth token)</option>${d.provider === 'github' ? `<option value="installation" ${d.tokenType === 'installation' ? 'selected' : ''}>GitHub installation token</option>` : ''}</select></label><p>No sign-in, bot provisioning, invitations, or forks are performed by Piso.</p>`;
   if (d.step === 2) body = `${gitInput('baseURL', 'Instance URL', 'url', 'HTTPS is required. Gitea may include a deployment path; GitHub Enterprise uses the instance origin.')}<p>No token has been sent to this host. Saving binds substitution to the confirmed destinations.</p><label class="field full"><span><input type="checkbox" data-git-field="confirmHost" ${d.confirmHost ? 'checked' : ''}> I allow this credential to be sent to <strong id="git-destinations">${esc(gitDestinations(d))}</strong>.</span></label>`;
   if (d.step === 3) body = `<p class="notice">Operator-provided guidance; not verified or enforced by Piso. The Git server authorizes every operation. Unknown means no guidance was provided.</p><label class="field full"><span><input type="checkbox" data-git-field="allowRepoCreationWithoutApproval" ${d.allowRepoCreationWithoutApproval ? 'checked' : ''}> Allow repository creation without approval</span><small>When enabled, gateway creation runs immediately with no proposal card. The token and account must have repository-creation permissions on the Git server. When disabled, a human must approve each proposal.</small></label><label class="field full"><span><input type="checkbox" data-git-field="allowActionsSecrets" ${d.allowActionsSecrets ? 'checked' : ''}> Allow writing repository Actions secrets</span><small>When enabled, an approved deployment-plan step may write Actions secrets to a repository this token can reach. When disabled, every Actions-secret step is refused. The value is supplied at run time and never stored.</small></label><div class="git-hints">${gitCapabilities.map(([key,label])=>`<label>${esc(label)}<select data-git-hint="${key}">${[['unknown','Unknown'],['allowed','Allowed'],['denied','Not allowed']].map(([v,t])=>`<option value="${v}" ${(d.hints[key] || 'unknown') === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>`).join('')}</div>`;
@@ -7655,6 +7655,12 @@ function gitShowCapabilities(id) {
           : '<p class="notice" role="status">This gateway does not require a dashboard login, so there is no session to manage credentials with. Passkeys need a public HTTPS hostname — run <code>piso gateway auth enroll --host …</code> on the gateway host.</p>';
         replaceContent(intro + actions + note + (rows ? `<div class="provider-stack">${rows}</div>` : empty('No credentials', 'Register a passkey or a nostr key to sign in.')));
       }
+// credentialPresence is the mechanical Set/Blank check a connection wizard
+// shows next to a value field. The stored secret is never rendered, so the
+// form must say whether one exists.
+function credentialPresence(d) {
+  return !d.id ? "" : `<small>${d.credentialSet ? 'A value is set.' : 'No value is set.'}</small>`;
+}
 function renderGit(intro) {
   // Refreshes must never replace a panel containing an unsaved token or hint.
   if (gitDraft && $('#git-wizard')) return;
@@ -7668,6 +7674,7 @@ function renderGit(intro) {
         <div><dt>Instance URL</dt><dd><code>${esc(c.config.baseURL)}</code></dd></div>
         <div><dt>Environment key</dt><dd><code>${esc(c.envKey)}</code></dd></div>
         <div><dt>Admin token</dt><dd>${c.adminTokenSet ? 'Set' : c.adminTokenKnown ? 'Set elsewhere, pending' : 'Not set'}</dd></div>
+        <div><dt>Token</dt><dd>${c.tokenSet ? 'Set' : 'Blank'}</dd></div>
         <div><dt>Worker scope</dt><dd class="git-record-workers">${c.workers?.length ? c.workers.map(w=>`<span>${esc(w)}</span>`).join('') : 'All workers'}</dd></div>
       </dl>
       <div class="git-record-tools"><div class="actions">
@@ -7733,6 +7740,7 @@ function gitBindInputs() {
         const connection = list('coolify').find(x => x.id === id);
         coolifyDraft = {
           id, step: 0, name: connection?.name || '', token: '',
+          credentialSet: !!connection?.credentialSet,
           workers: (connection?.workers || []).join(', '),
           baseURL: connection?.config?.baseURL || '',
           hints: {...(connection?.config?.hints || {})}, confirmHost: false,
@@ -7824,7 +7832,7 @@ function gitBindInputs() {
         if (d.step === 0) {
           body = `<p>The real token stays in the gateway. Workers read through Piso tools and never receive it.</p>
             <label class="field full">Connection name<input data-coolify-field="name" value="${esc(d.name)}" autocomplete="off"></label>
-            <label class="field full">${d.id ? 'Replacement token (leave blank to keep)' : 'API token'}<input data-coolify-field="token" type="password" value="${esc(d.token)}" autocomplete="new-password"></label>
+            <label class="field full">${d.id ? 'Replacement token (leave blank to keep)' : 'API token'}<input data-coolify-field="token" type="password" value="${esc(d.token)}" autocomplete="new-password">${credentialPresence(d)}</label>
             <label class="field full">Worker scope<input data-coolify-field="workers" value="${esc(d.workers)}" autocomplete="off"><small>Comma-separated worker slugs. Leave empty for every worker. The token is gateway-only, so no worker value is rendered at all.</small></label>`;
         }
         if (d.step === 1) {
@@ -8007,6 +8015,7 @@ function gitBindInputs() {
         <header class="git-record-head"><h3>${esc(c.name)}</h3>${badge('Gateway only')}</header>
         <dl class="git-record-meta">
           <div><dt>Instance URL</dt><dd><code>${esc(c.config?.baseURL || '')}</code></dd></div>
+          <div><dt>Credential</dt><dd>${c.credentialSet ? 'Set' : 'Blank'}</dd></div>
           <div><dt>Worker scope</dt><dd class="git-record-workers">${c.workers?.length ? c.workers.map(w => `<span>${esc(w)}</span>`).join('') : 'All workers'}</dd></div>
         </dl>
         <div class="git-record-tools"><div class="actions">
@@ -8085,6 +8094,7 @@ function gitBindInputs() {
         const config = connection?.config || {};
         observabilityDraft = {
           id, step: 0, name: connection?.name || '',
+          credentialSet: !!connection?.credentialSet,
           workers: (connection?.workers || []).join(', '),
           provider: config.provider || 'grafana',
           auth: config.auth || 'bearer',
@@ -8200,7 +8210,7 @@ function gitBindInputs() {
               : '';
           body = `<p>The real credential stays in the gateway. Workers read through Piso tools and never receive it.</p>
             <label class="field full">Authentication<select data-observability-field="auth">${observabilityAuth.map(([value, label]) => `<option value="${esc(value)}" ${d.auth === value ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select></label>
-            <label class="field full">${d.id ? 'Replacement credential (leave blank to keep)' : 'Credential'}<input data-observability-field="token" type="password" value="${esc(d.token)}" autocomplete="new-password" ${d.auth === 'none' ? 'disabled' : ''}><small>${d.auth === 'basic' ? 'Write it as user:password.' : d.auth === 'none' ? 'This backend needs no credential.' : 'Sent as an Authorization: Bearer header.'}</small></label>
+            <label class="field full">${d.id ? 'Replacement credential (leave blank to keep)' : 'Credential'}<input data-observability-field="token" type="password" value="${esc(d.token)}" autocomplete="new-password" ${d.auth === 'none' ? 'disabled' : ''}>${credentialPresence(d)}<small>${d.auth === 'basic' ? 'Write it as user:password.' : d.auth === 'none' ? 'This backend needs no credential.' : 'Sent as an Authorization: Bearer header.'}</small></label>
             ${extra}`;
         }
         if (d.step === 2) {
@@ -8287,6 +8297,7 @@ function gitBindInputs() {
         <dl class="git-record-meta">
           <div><dt>Endpoint</dt><dd><code>${esc(c.config?.baseUrl || '')}</code></dd></div>
           <div><dt>Authentication</dt><dd>${esc((observabilityAuth.find(([value]) => value === (c.config?.auth || 'bearer')) || [])[1] || 'Bearer token')}</dd></div>
+          <div><dt>Credential</dt><dd>${c.credentialSet ? 'Set' : 'Blank'}</dd></div>
           <div><dt>Worker scope</dt><dd class="git-record-workers">${c.workers?.length ? c.workers.map(w => `<span>${esc(w)}</span>`).join('') : 'All workers'}</dd></div>
         </dl>
         <div class="git-record-tools"><div class="actions">
@@ -8364,6 +8375,7 @@ function gitBindInputs() {
         const r = config.registrant || {};
         namecheapDraft = {
           id, step: 0, name: connection?.name || '',
+          credentialSet: !!connection?.credentialSet,
           apiKey: '', apiUser: config.apiUser || '', clientIP: config.clientIP || '',
           sandbox: !!config.sandbox, userName: config.userName || '',
           workers: (connection?.workers || []).join(', '),
@@ -8480,7 +8492,7 @@ function gitBindInputs() {
         if (d.step === 0) {
           body = `<p>The real key stays in the gateway. Workers read through Piso tools and never receive it; a DNS write or a domain registration is proposed and a human approves it.</p>
             <label class="field full">Connection name<input data-namecheap-field="name" value="${esc(d.name)}" autocomplete="off"></label>
-            <label class="field full">${d.id ? 'Replacement API key (leave blank to keep)' : 'API key'}<input data-namecheap-field="apiKey" type="password" value="${esc(d.apiKey)}" autocomplete="new-password"></label>
+            <label class="field full">${d.id ? 'Replacement API key (leave blank to keep)' : 'API key'}<input data-namecheap-field="apiKey" type="password" value="${esc(d.apiKey)}" autocomplete="new-password">${credentialPresence(d)}</label>
             <label class="field full">API user<input data-namecheap-field="apiUser" value="${esc(d.apiUser)}" placeholder="the Namecheap account the key belongs to" autocomplete="off"></label>
             <label class="field full">Client IP<input data-namecheap-field="clientIP" value="${esc(d.clientIP)}" placeholder="203.0.113.10" autocomplete="off"><small>The IPv4 address Namecheap sees this gateway call from. It must be allowlisted in the Namecheap account, or every call is refused.</small></label>
             <label class="field full">Managed account<input data-namecheap-field="userName" value="${esc(d.userName)}" placeholder="defaults to the API user" autocomplete="off"></label>
@@ -8590,6 +8602,7 @@ function gitBindInputs() {
         <dl class="git-record-meta">
           <div><dt>API user</dt><dd><code>${esc(c.config?.apiUser || '')}</code></dd></div>
           <div><dt>Client IP</dt><dd><code>${esc(c.config?.clientIP || '')}</code></dd></div>
+          <div><dt>Credential</dt><dd>${c.credentialSet ? 'Set' : 'Blank'}</dd></div>
           <div><dt>Operations</dt><dd>${(c.config?.allow || []).length ? (c.config.allow || []).map(a => `<span>${esc(a)}</span>`).join('') : 'Read only'}</dd></div>
           <div><dt>Worker scope</dt><dd class="git-record-workers">${c.workers?.length ? c.workers.map(w => `<span>${esc(w)}</span>`).join('') : 'All workers'}</dd></div>
         </dl>
@@ -8648,6 +8661,7 @@ function gitBindInputs() {
         const allow = config.allow || [];
         cloudflareDraft = {
           id, step: 0, name: connection?.name || '',
+          credentialSet: !!connection?.credentialSet,
           apiToken: '', accountId: config.accountId || '',
           workers: (connection?.workers || []).join(', '),
           allow: {read: true, zoneCreate: allow.includes('zoneCreate'), dnsWrite: allow.includes('dnsWrite'), r2BucketCreate: allow.includes('r2BucketCreate')},
@@ -8718,7 +8732,7 @@ function gitBindInputs() {
         if (d.step === 0) {
           body = `<p>The real token stays in the gateway. Workers read through Piso tools and never receive it; a zone, DNS write or R2 bucket is proposed and a human approves it.</p>
             <label class="field full">Connection name<input data-cloudflare-field="name" value="${esc(d.name)}" autocomplete="off"></label>
-            <label class="field full">${d.id ? 'Replacement API token (leave blank to keep)' : 'API token'}<input data-cloudflare-field="apiToken" type="password" value="${esc(d.apiToken)}" autocomplete="new-password"></label>
+            <label class="field full">${d.id ? 'Replacement API token (leave blank to keep)' : 'API token'}<input data-cloudflare-field="apiToken" type="password" value="${esc(d.apiToken)}" autocomplete="new-password">${credentialPresence(d)}</label>
             <label class="field full">Account id<input data-cloudflare-field="accountId" value="${esc(d.accountId)}" placeholder="32 hexadecimal characters" autocomplete="off"><small>Every API path is built from this account, so no tool can name a different one.</small></label>
             <label class="field full">Permitted operations<span class="git-hints">${cloudflareOperations.map(([key, label]) => `<label><input type="checkbox" data-cloudflare-allow="${esc(key)}" ${d.allow[key] ? 'checked' : ''} ${key === 'read' ? 'disabled checked' : ''}> ${esc(label)}</label>`).join('')}</span><small>A mutation the connection does not grant cannot even be proposed.</small></label>
             <label class="field full">Worker scope<input data-cloudflare-field="workers" value="${esc(d.workers)}" autocomplete="off"><small>Comma-separated worker slugs. Leave empty for every worker. The token is gateway-only.</small></label>`;
@@ -8799,6 +8813,7 @@ function gitBindInputs() {
         <header class="git-record-head"><h3>${esc(c.name)}</h3>${badge('Gateway only')}</header>
         <dl class="git-record-meta">
           <div><dt>Account</dt><dd><code>${esc(c.config?.accountId || '')}</code></dd></div>
+          <div><dt>Credential</dt><dd>${c.credentialSet ? 'Set' : 'Blank'}</dd></div>
           <div><dt>Operations</dt><dd>${(c.config?.allow || []).length ? (c.config.allow || []).map(a => `<span>${esc(a)}</span>`).join('') : 'Read only'}</dd></div>
           <div><dt>Worker scope</dt><dd class="git-record-workers">${c.workers?.length ? c.workers.map(w => `<span>${esc(w)}</span>`).join('') : 'All workers'}</dd></div>
         </dl>
@@ -8852,6 +8867,7 @@ function gitBindInputs() {
         const allow = config.allow || [];
         brevoDraft = {
           id, step: 0, name: connection?.name || '',
+          credentialSet: !!connection?.credentialSet,
           apiKey: '', apiHost: config.apiHost || 'https://api.brevo.com/v3',
           workers: (connection?.workers || []).join(', '),
           allow: {read: true, domainWrite: allow.includes('domainWrite')},
@@ -8923,7 +8939,7 @@ function gitBindInputs() {
         if (d.step === 0) {
           body = `<p>The API key stays in the gateway. Workers read through Piso tools and never receive it; adding or authenticating a sender domain is a plan step a human runs.</p>
             <label class="field full">Connection name<input data-brevo-field="name" value="${esc(d.name)}" autocomplete="off"></label>
-            <label class="field full">${d.id ? 'Replacement API key (leave blank to keep)' : 'API key'}<input data-brevo-field="apiKey" type="password" value="${esc(d.apiKey)}" autocomplete="new-password"></label>
+            <label class="field full">${d.id ? 'Replacement API key (leave blank to keep)' : 'API key'}<input data-brevo-field="apiKey" type="password" value="${esc(d.apiKey)}" autocomplete="new-password">${credentialPresence(d)}</label>
             <label class="field full">API host<input data-brevo-field="apiHost" value="${esc(d.apiHost)}" placeholder="https://api.brevo.com/v3" autocomplete="off"><small>The origin the key may be sent to. Defaults to the public Brevo API.</small></label>
             <label class="field full">Permitted operations<span class="git-hints">${brevoOperations.map(([key, label]) => `<label><input type="checkbox" data-brevo-allow="${esc(key)}" ${d.allow[key] ? 'checked' : ''} ${key === 'read' ? 'disabled checked' : ''}> ${esc(label)}</label>`).join('')}</span><small>A mutation the connection does not grant cannot even be proposed.</small></label>
             <label class="field full">Worker scope<input data-brevo-field="workers" value="${esc(d.workers)}" autocomplete="off"><small>Comma-separated worker slugs. Leave empty for every worker. The key is gateway-only.</small></label>`;
@@ -9004,6 +9020,7 @@ function gitBindInputs() {
         <header class="git-record-head"><h3>${esc(c.name)}</h3>${badge('Gateway only')}</header>
         <dl class="git-record-meta">
           <div><dt>Host</dt><dd><code>${esc(c.config?.apiHost || 'api.brevo.com')}</code></dd></div>
+          <div><dt>Credential</dt><dd>${c.credentialSet ? 'Set' : 'Blank'}</dd></div>
           <div><dt>Operations</dt><dd>${(c.config?.allow || []).length ? (c.config.allow || []).map(a => `<span>${esc(a)}</span>`).join('') : 'Read only'}</dd></div>
           <div><dt>Worker scope</dt><dd class="git-record-workers">${c.workers?.length ? c.workers.map(w => `<span>${esc(w)}</span>`).join('') : 'All workers'}</dd></div>
         </dl>
@@ -9061,6 +9078,7 @@ function gitBindInputs() {
         const allow = config.allow || [];
         umamiDraft = {
           id, step: 0, name: connection?.name || '',
+          credentialSet: !!connection?.credentialSet,
           apiKey: '', apiHost: config.apiHost || 'https://api.umami.is/v1',
           workers: (connection?.workers || []).join(', '),
           allow: {read: true, websiteWrite: allow.includes('websiteWrite'), linkWrite: allow.includes('linkWrite')},
@@ -9132,7 +9150,7 @@ function gitBindInputs() {
         if (d.step === 0) {
           body = `<p>The API key stays in the gateway. Workers read through Piso tools and never receive it; creating, updating or sharing a website is a plan step a human runs.</p>
             <label class="field full">Connection name<input data-umami-field="name" value="${esc(d.name)}" autocomplete="off"></label>
-            <label class="field full">${d.id ? 'Replacement API key (leave blank to keep)' : 'API key'}<input data-umami-field="apiKey" type="password" value="${esc(d.apiKey)}" autocomplete="new-password"></label>
+            <label class="field full">${d.id ? 'Replacement API key (leave blank to keep)' : 'API key'}<input data-umami-field="apiKey" type="password" value="${esc(d.apiKey)}" autocomplete="new-password">${credentialPresence(d)}</label>
             <label class="field full">API host<input data-umami-field="apiHost" value="${esc(d.apiHost)}" placeholder="https://api.umami.is/v1" autocomplete="off"><small>The origin the key may be sent to. Defaults to Umami Cloud; a self-hosted instance uses its own origin, for example https://analytics.example.com/api.</small></label>
             <label class="field full">Permitted operations<span class="git-hints">${umamiOperations.map(([key, label]) => `<label><input type="checkbox" data-umami-allow="${esc(key)}" ${d.allow[key] ? 'checked' : ''} ${key === 'read' ? 'disabled checked' : ''}> ${esc(label)}</label>`).join('')}</span><small>A mutation the connection does not grant cannot even be proposed.</small></label>
             <label class="field full">Worker scope<input data-umami-field="workers" value="${esc(d.workers)}" autocomplete="off"><small>Comma-separated worker slugs. Leave empty for every worker. The key is gateway-only.</small></label>`;
@@ -9211,6 +9229,7 @@ function gitBindInputs() {
         <header class="git-record-head"><h3>${esc(c.name)}</h3>${badge('Gateway only')}</header>
         <dl class="git-record-meta">
           <div><dt>Host</dt><dd><code>${esc(c.config?.apiHost || 'api.umami.is')}</code></dd></div>
+          <div><dt>Credential</dt><dd>${c.credentialSet ? 'Set' : 'Blank'}</dd></div>
           <div><dt>Operations</dt><dd>${(c.config?.allow || []).length ? (c.config.allow || []).map(a => `<span>${esc(a)}</span>`).join('') : 'Read only'}</dd></div>
           <div><dt>Worker scope</dt><dd class="git-record-workers">${c.workers?.length ? c.workers.map(w => `<span>${esc(w)}</span>`).join('') : 'All workers'}</dd></div>
         </dl>
@@ -9279,6 +9298,7 @@ function gitBindInputs() {
         const allow = config.allow || [];
         zohoDraft = {
           id, step: 0, name: connection?.name || '',
+          credentialSet: !!connection?.credentialSet,
           clientId: config.clientId || '', dataCenter: config.dataCenter || 'com', orgId: config.orgId || '',
           clientSecret: '', refreshToken: '', authCode: '', exchange: null,
           workers: (connection?.workers || []).join(', '),
@@ -9401,7 +9421,7 @@ function gitBindInputs() {
             <label class="field full">OAuth client id<input data-zoho-field="clientId" value="${esc(d.clientId)}" placeholder="1000.XXXXXXXXXXXXXXXXXXXXXXXX" autocomplete="off"><small>From Self Client &gt; Client Secret in the API console.</small></label>
             <label class="field full">Data center<select data-zoho-field="dataCenter">${zohoDataCenters.map(([key, label]) => `<option value="${esc(key)}" ${d.dataCenter === key ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select><small>A token for one data center is refused by another.</small></label>
             <label class="field full">Organization id (zoid)<input data-zoho-field="orgId" value="${esc(d.orgId)}" placeholder="699103332" autocomplete="off"><small>Every administrative path is built from this id. Leave it blank and exchange the code on the Destination step to discover it.</small></label>
-            <label class="field full">${d.id ? 'Replacement client secret (leave blank to keep)' : 'Client secret'}<input data-zoho-field="clientSecret" type="password" value="${esc(d.clientSecret)}" autocomplete="new-password"></label>
+            <label class="field full">${d.id ? 'Replacement client secret (leave blank to keep)' : 'Client secret'}<input data-zoho-field="clientSecret" type="password" value="${esc(d.clientSecret)}" autocomplete="new-password">${credentialPresence(d)}</label>
             <label class="field full">Permitted operations<span class="git-hints">${zohoOperations.map(([key, label]) => `<label><input type="checkbox" data-zoho-allow="${esc(key)}" ${d.allow[key] ? 'checked' : ''} ${key === 'read' ? 'disabled checked' : ''}> ${esc(label)}</label>`).join('')}</span><small>A mutation the connection does not grant cannot even be proposed.</small></label>
             <label class="field full">Worker scope<input data-zoho-field="workers" value="${esc(d.workers)}" autocomplete="off"><small>Comma-separated worker slugs. Leave empty for every worker. The credential is gateway-only.</small></label>`;
         }
@@ -9494,6 +9514,7 @@ function gitBindInputs() {
         <dl class="git-record-meta">
           <div><dt>Organization</dt><dd><code>${esc(c.config?.orgId || '')}</code></dd></div>
           <div><dt>Data center</dt><dd><code>${esc(c.config?.dataCenter || '')}</code></dd></div>
+          <div><dt>Credential</dt><dd>${c.credentialSet ? 'Set' : 'Blank'}</dd></div>
           <div><dt>Operations</dt><dd>${(c.config?.allow || []).length ? (c.config.allow || []).map(a => `<span>${esc(a)}</span>`).join('') : 'Read only'}</dd></div>
           <div><dt>Worker scope</dt><dd class="git-record-workers">${c.workers?.length ? c.workers.map(w => `<span>${esc(w)}</span>`).join('') : 'All workers'}</dd></div>
         </dl>
@@ -10221,7 +10242,7 @@ function gitBindInputs() {
               : "") +
             field(
               "value",
-              id ? "New value (blank keeps existing)" : "Real credential",
+              id ? "New value (blank keeps existing)" + (s.valueSet ? " — a value is set" : " — no value is set") : "Real credential",
               "",
               { type: "password", required: !id, full: true },
             ) +

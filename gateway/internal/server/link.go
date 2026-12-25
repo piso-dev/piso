@@ -108,6 +108,11 @@ func containsChannel(channels []string, want string) bool {
 // session-addressed link (for example whitenoise) must not steal chat messages.
 func (s *Server) linkTake(worker string, channels []string, limit int) []link.Item {
 	now := time.Now()
+	// The link is the supervisor's poll. Record the same mailbox-readiness the
+	// HTTP long-poll records, so the coordinator's lease health carries a
+	// lastPoll and the panel reports connected instead of starting forever.
+	// MarkSupervisorMailboxPoll is a no-op unless worker is the live supervisor.
+	s.Store.MarkSupervisorMailboxPoll(worker, now)
 	var out []link.Item
 	if containsChannel(channels, "telegram") {
 		for _, m := range s.Store.TakeMail(now, limit) {

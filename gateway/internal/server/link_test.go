@@ -121,6 +121,21 @@ func TestLinkTakeNeedsTelegramChannelForMail(t *testing.T) {
 	}
 }
 
+// The link is the supervisor's poll: taking work must record the same mailbox
+// readiness the HTTP long-poll records, or the panel stays on "Starting".
+func TestLinkTakeMarksSupervisorReadiness(t *testing.T) {
+	s := testServer(t)
+	setLiveSupervisor(t, s, mailWorker)
+	if _, live := s.Store.Supervisor(time.Now()); !live {
+		t.Fatal("test supervisor is not live")
+	}
+	_ = s.linkTake(mailWorker, []string{"telegram"}, 20)
+	link, _ := s.Store.Supervisor(time.Now())
+	if link.LastMailboxPoll.IsZero() {
+		t.Fatal("link take did not record a mailbox poll")
+	}
+}
+
 func TestWorkerLinkStatusRoundTrip(t *testing.T) {
 	s := testServer(t)
 	setLiveSupervisor(t, s, mailWorker)

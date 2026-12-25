@@ -26,10 +26,13 @@ type coolifyConnection struct {
 	Name    string         `json:"name"`
 	Config  coolify.Config `json:"config"`
 	Workers []string       `json:"workers"`
+	// CredentialSet reports that the token has a value. The token itself is
+	// never returned.
+	CredentialSet bool `json:"credentialSet,omitempty"`
 }
 
 func coolifyView(rec store.SecretRec) coolifyConnection {
-	return coolifyConnection{rec.ID, rec.Name, *rec.Coolify, rec.Workers}
+	return coolifyConnection{rec.ID, rec.Name, *rec.Coolify, rec.Workers, rec.Value != ""}
 }
 
 // coolifyConnection resolves a visible Coolify connection by id.

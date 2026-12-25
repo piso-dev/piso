@@ -26,10 +26,13 @@ type namecheapConnection struct {
 	Name    string           `json:"name"`
 	Config  namecheap.Config `json:"config"`
 	Workers []string         `json:"workers"`
+	// CredentialSet reports that the API key has a value. The key itself is
+	// never returned.
+	CredentialSet bool `json:"credentialSet,omitempty"`
 }
 
 func namecheapView(rec store.SecretRec) namecheapConnection {
-	return namecheapConnection{rec.ID, rec.Name, *rec.Namecheap, rec.Workers}
+	return namecheapConnection{rec.ID, rec.Name, *rec.Namecheap, rec.Workers, rec.Value != ""}
 }
 
 func (s *Server) registerNamecheap(mux *http.ServeMux) {
