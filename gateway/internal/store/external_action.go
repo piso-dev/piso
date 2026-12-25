@@ -311,6 +311,15 @@ type GateProvider interface {
 	Gate() bool
 }
 
+// ConnectionMatcher is an optional interface. A provider implements it when its
+// connection kind is shared with another backend, so a resolver can discard
+// connections that belong to the other backend. For example Grafana and
+// GlitchTip both use the observability kind, so a GlitchTip step must not
+// default to a Grafana connection.
+type ConnectionMatcher interface {
+	MatchesConnection(SecretRec) bool
+}
+
 var actionProviders = map[string]ActionProvider{}
 
 func registerActionProvider(p ActionProvider) {
@@ -320,6 +329,68 @@ func registerActionProvider(p ActionProvider) {
 func lookupActionProvider(kind, action string) (ActionProvider, bool) {
 	p, ok := actionProviders[kind+"/"+action]
 	return p, ok
+}
+
+// PlanStepConnection resolves the connection a plan step should use. An explicit
+// id must name a connection of the provider's kind that is assigned to the
+// worker. Without one, exactly one assigned connection of that kind must exist,
+// because guessing between two could reach the wrong account. A provider that
+// shares its kind with another backend narrows the candidates through
+// ConnectionMatcher.
+func (s *Store) PlanStepConnection(caller WorkerRec, provider, action, connectionID string) (string, error) {
+	p, ok := lookupActionProvider(provider, action)
+	if !ok {
+		return "", fmt.Errorf("unknown action")
+	}
+	kind := p.ConnectionKind()
+	candidates := []SecretRec{}
+	for _, rec := range s.Secrets() {
+		if rec.Kind != kind {
+			continue
+		}
+		if m, ok := p.(ConnectionMatcher); ok && !m.MatchesConnection(rec) {
+			continue
+		}
+		if !s.SecretAssignedToWorker(rec, caller.Slug) {
+			continue
+		}
+		candidates = append(candidates, rec)
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
+	if connectionID != "" {
+		for _, rec := range candidates {
+			if rec.ID == connectionID {
+				return rec.ID, nil
+			}
+		}
+		return "", fmt.Errorf("no %s connection with that id is assigned to this worker; assigned: %s", provider, describeSecretConnections(candidates))
+	}
+	switch len(candidates) {
+	case 0:
+		return "", fmt.Errorf("no %s connection is assigned to this worker", provider)
+	case 1:
+		return candidates[0].ID, nil
+	default:
+		return "", fmt.Errorf("more than one %s connection is assigned to this worker; pass connectionId: %s", provider, describeSecretConnections(candidates))
+	}
+}
+
+// describeSecretConnections names connections so an ambiguity error states which
+// ids exist. It lists only connections the worker is already scoped to, so it
+// reveals nothing new to it.
+func describeSecretConnections(conns []SecretRec) string {
+	if len(conns) == 0 {
+		return "none"
+	}
+	parts := make([]string, 0, len(conns))
+	for _, rec := range conns {
+		if name := strings.TrimSpace(rec.Name); name != "" {
+			parts = append(parts, rec.ID+" ("+name+")")
+			continue
+		}
+		parts = append(parts, rec.ID)
+	}
+	return strings.Join(parts, ", ")
 }
 
 func (s *Store) ExternalActions() []ExternalActionRec {
