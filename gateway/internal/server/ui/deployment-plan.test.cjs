@@ -517,9 +517,9 @@ test('the current step is highlighted and a running step wins', async t => {
   assert.deepEqual(active(), ['s3'], 'the running step should be active');
 });
 
-test('the secret walker steps through secrets and fills the page inputs', async t => {
+test('the value walker steps through every value input and fills the page inputs', async t => {
   const plan = {
-    id: 'plan_1', title: 'Secrets', worker: 'w', slug: 'piso',
+    id: 'plan_1', title: 'Values', worker: 'w', slug: 'piso',
     status: 'submitted', version: 1, allDone: false,
     steps: [
       {
@@ -529,46 +529,92 @@ test('the secret walker steps through secrets and fills the page inputs', async 
       },
       {
         id: 's2', order: 1, provider: 'coolify', action: 'set_env_many', title: 'Env two', state: 'pending', canRun: false,
-        inputs: [{ name: 'B_SECRET', kind: 'secret', required: false, label: 'B secret', help: 'Optional' }],
-        target: { applications: ['app-2'], envs: [{ key: 'B_SECRET', value: '$input:B_SECRET' }] },
+        inputs: [
+          { name: 'B_SECRET', kind: 'secret', required: false, label: 'B secret', help: 'Optional' },
+          { name: 'B_TEXT', kind: 'text', required: false, label: 'B text' },
+        ],
+        target: { applications: ['app-2'], envs: [{ key: 'B_SECRET', value: '$input:B_SECRET' }, { key: 'B_TEXT', value: '$input:B_TEXT' }] },
       },
     ],
   };
   const h = await harness(t, { plans: [plan] });
-  const open = h.doc.querySelector('button[data-action="plan-secret-walk"]');
-  assert.ok(open, 'the secret walker button is missing');
+  const open = h.doc.querySelector('button[data-action="plan-value-walk"]');
+  assert.ok(open, 'the value walker button is missing');
+  assert.match(open.textContent, /Enter 3 values/);
   open.click();
   await tick();
 
   const dlg = h.doc.querySelector('#dialog');
-  const walk = () => h.doc.querySelector('[data-secret-walk]');
-  const input = () => walk().querySelector('input[data-secret-walk-input]');
+  const walk = () => h.doc.querySelector('[data-plan-walk]');
+  const input = () => walk().querySelector('input[data-plan-walk-input]');
   assert.equal(dlg.open, true, 'the walker did not open');
-  assert.equal(h.doc.querySelector('#dialogTitle').textContent, 'Enter secrets');
-  assert.match(walk().textContent, /Secret 1 of 2/);
-  assert.equal(walk().querySelector('button[data-action="plan-secret-prev"]').disabled, true, 'Previous should be disabled on the first secret');
+  assert.equal(h.doc.querySelector('#dialogTitle').textContent, 'Enter values');
+  assert.match(walk().textContent, /Value 1 of 3/);
+  assert.match(walk().textContent, /A secret \*/);
+  assert.equal(walk().querySelector('button[data-action="plan-value-prev"]').disabled, true, 'Previous should be disabled on the first value');
   assert.equal(input().dataset.planVal, 's1.A_SECRET');
+  assert.equal(input().type, 'password');
 
   input().value = 'one';
   input().dispatchEvent(new h.w.Event('input', { bubbles: true }));
   await tick();
   assert.equal(h.doc.querySelector('#content input[data-plan-val="s1.A_SECRET"]').value, 'one', 'the page input was not filled');
 
-  // Next moves to the second secret.
-  walk().querySelector('button[data-action="plan-secret-next"]').click();
+  // Next moves to the second value, an optional secret.
+  walk().querySelector('button[data-action="plan-value-next"]').click();
   await tick();
-  assert.match(walk().textContent, /Secret 2 of 2/);
+  assert.match(walk().textContent, /Value 2 of 3/);
+  assert.match(walk().textContent, /B secret \(optional\)/);
   assert.equal(input().dataset.planVal, 's2.B_SECRET');
   input().value = 'two';
   input().dispatchEvent(new h.w.Event('input', { bubbles: true }));
   await tick();
 
-  // Done closes the walker; both values stay on the page.
-  walk().querySelector('button[data-action="plan-secret-next"]').click();
+  // Next moves to the third value, an optional text input.
+  walk().querySelector('button[data-action="plan-value-next"]').click();
+  await tick();
+  assert.match(walk().textContent, /Value 3 of 3/);
+  assert.match(walk().textContent, /B text \(optional\)/);
+  assert.equal(input().dataset.planVal, 's2.B_TEXT');
+  assert.equal(input().type, 'text');
+  input().value = 'three';
+  input().dispatchEvent(new h.w.Event('input', { bubbles: true }));
+  await tick();
+
+  // Done closes the walker; all values stay on the page.
+  walk().querySelector('button[data-action="plan-value-next"]').click();
   await tick();
   assert.equal(dlg.open, false, 'Done did not close the walker');
   assert.equal(h.doc.querySelector('#content input[data-plan-val="s1.A_SECRET"]').value, 'one');
   assert.equal(h.doc.querySelector('#content input[data-plan-val="s2.B_SECRET"]').value, 'two');
+  assert.equal(h.doc.querySelector('#content input[data-plan-val="s2.B_TEXT"]').value, 'three');
+});
+
+test('the value walker covers a text input and an optional value does not gate Run all', async t => {
+  const plan = {
+    id: 'plan_1', title: 'Text values', worker: 'w', slug: 'piso',
+    status: 'submitted', version: 1, allDone: false,
+    steps: [
+      {
+        id: 's1', order: 0, provider: 'coolify', action: 'set_env_many', title: 'Env', state: 'pending', canRun: true,
+        inputs: [{ name: 'PLAIN', kind: 'text', required: false, label: 'Plain value' }],
+        target: { applications: ['app-1'], envs: [{ key: 'PLAIN', value: '$input:PLAIN' }] },
+      },
+    ],
+  };
+  const h = await harness(t, { plans: [plan] });
+  const open = h.doc.querySelector('button[data-action="plan-value-walk"]');
+  assert.ok(open, 'a text-only plan should still get the value walker button');
+  assert.match(open.textContent, /Enter 1 value/);
+  // An optional value is in the walker but does not gate Run all.
+  assert.equal(h.doc.querySelector('[data-action="plan-run-all"]').disabled, false, 'an optional value should not gate Run all');
+  open.click();
+  await tick();
+  const walk = h.doc.querySelector('[data-plan-walk]');
+  const input = walk.querySelector('input[data-plan-walk-input]');
+  assert.equal(input.type, 'text');
+  assert.match(walk.textContent, /Plain value \(optional\)/);
+  assert.equal(input.dataset.planVal, 's1.PLAIN');
 });
 
 test('the step badge and the Run button state the step', async t => {

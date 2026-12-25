@@ -2351,13 +2351,13 @@
         color: #2a1f0c;
         font-weight: 650;
       }
-      /* The secret walker: one field at a time in a stable card, so a phone
+      /* The value walker: one field at a time in a stable card, so a phone
          keyboard never has to chase a field down a long page. */
-      .secret-walk {
+      .plan-walk {
         display: grid;
         gap: 16px;
       }
-      .secret-walk-progress {
+      .plan-walk-progress {
         display: flex;
         flex-wrap: wrap;
         align-items: baseline;
@@ -2368,34 +2368,34 @@
         text-transform: uppercase;
         letter-spacing: .04em;
       }
-      .secret-walk-field {
+      .plan-walk-field {
         display: grid;
         gap: 8px;
       }
-      .secret-walk-label {
+      .plan-walk-label {
         color: var(--text);
         font-size: 15px;
         font-weight: 600;
         overflow-wrap: anywhere;
       }
-      .secret-walk-field input {
+      .plan-walk-field input {
         width: 100%;
         min-width: 0;
         /* 16px stops iOS Safari from zooming the page when the field focuses. */
         font-size: 16px;
         padding: 12px 14px;
       }
-      .secret-walk-help {
+      .plan-walk-help {
         margin: 0;
         color: var(--muted);
         font-size: 12px;
       }
-      .secret-walk-nav {
+      .plan-walk-nav {
         display: flex;
         justify-content: space-between;
         gap: 10px;
       }
-      .secret-walk-nav button {
+      .plan-walk-nav button {
         min-height: 44px;
       }
       @media (max-width: 720px) {
@@ -2413,7 +2413,7 @@
         /* Full screen so the field stays in view while the keyboard is up. The
            layout is a centred column with the footer pinned, and dvh tracks the
            visible height instead of the browser chrome. */
-        dialog.secret-walk-dialog {
+        dialog.plan-walk-dialog {
           width: 100%;
           max-width: none;
           height: 100dvh;
@@ -2422,14 +2422,14 @@
           border: 0;
           border-radius: 0;
         }
-        dialog.secret-walk-dialog[open] {
+        dialog.plan-walk-dialog[open] {
           display: flex;
           flex-direction: column;
         }
-        .secret-walk-dialog .dialog-head {
+        .plan-walk-dialog .dialog-head {
           flex: 0 0 auto;
         }
-        .secret-walk-dialog .dialog-content {
+        .plan-walk-dialog .dialog-content {
           display: flex;
           flex: 1;
           flex-direction: column;
@@ -2439,10 +2439,10 @@
         }
         /* Centre the card when there is room, but let it scroll when the
            keyboard shrinks the viewport instead of clipping its top. */
-        .secret-walk-dialog .secret-walk {
+        .plan-walk-dialog .plan-walk {
           margin: auto 0;
         }
-        .secret-walk-nav {
+        .plan-walk-nav {
           position: sticky;
           bottom: 0;
           padding-top: 12px;
@@ -5159,7 +5159,7 @@
       // Which collapsible rows the reader opened. It is module state, not DOM
       // state, so the 10-second poll does not close them. `seen` records a row
       // that started open because it carries an input, so a later close sticks.
-      const planUI = { open: new Set(), seen: new Set(), collapsed: new Set(), secret: { planId: "", index: 0 } };
+      const planUI = { open: new Set(), seen: new Set(), collapsed: new Set(), walk: { planId: "", index: 0 } };
       const planKeyAcronyms = { id: "ID", uuid: "UUID", url: "URL", uri: "URI", ttl: "TTL", dns: "DNS", mx: "MX", api: "API", ip: "IP", fqdn: "FQDN" };
       // baseRevision -> "Base revision", applicationUuid -> "Application UUID".
       function humanizeKey(key) {
@@ -5375,19 +5375,21 @@
         steps.forEach((s) => collapse ? planUI.collapsed.add(s.id) : planUI.collapsed.delete(s.id));
         renderContent();
       }
-      // The plan's secret inputs in step order. A finished step will not run
-      // again, so it carries no editable secret.
-      function planSecretFields(plan) {
+      // The plan's value inputs in step order: secret and text. An option is a
+      // confirmation, not a value, so it stays on the step panel. A finished
+      // step will not run again, so it carries no editable input.
+      function planValueFields(plan) {
         const fields = [];
         (plan.steps || []).forEach((s, i) => {
           if (s.state === "done") return;
           for (const inp of s.inputs || []) {
-            if (inp.kind !== "secret") continue;
+            if (inp.kind !== "secret" && inp.kind !== "text") continue;
             fields.push({
               stepId: s.id,
               stepNo: i + 1,
               stepTitle: s.title || `${s.provider}/${s.action}`,
               name: inp.name,
+              kind: inp.kind,
               label: inp.label || inp.name,
               required: !!inp.required,
               help: inp.help || "",
@@ -5399,47 +5401,51 @@
       // Read the live value from the page input, so the walker and the page
       // never disagree about what was typed. The scope excludes the walker's
       // own field.
-      function planSecretValue(field) {
+      function planWalkValue(field) {
         const scope = $("#content");
         const el = scope && scope.querySelector(`[data-plan-val="${CSS.escape(field.stepId + "." + field.name)}"]`);
         return el ? el.value : "";
       }
-      function planSecretWalkMarkup(fields, index) {
+      function planValueWalkMarkup(fields, index) {
         const f = fields[index];
         const last = index === fields.length - 1;
-        return `<div class="secret-walk" data-secret-walk>
-          <div class="secret-walk-progress"><span>Secret ${index + 1} of ${fields.length}</span><span>Step ${f.stepNo} · ${esc(f.stepTitle)}</span></div>
-          <label class="secret-walk-field"><span class="secret-walk-label">${esc(f.label)}${f.required ? " *" : ""}</span><input type="password" data-plan-val="${esc(f.stepId + "." + f.name)}" data-plan-name="${esc(f.name)}" data-secret-walk-input autocomplete="new-password" value="${esc(planSecretValue(f))}" placeholder="${f.required ? "required" : "optional"}"></label>
-          ${f.help ? `<p class="secret-walk-help">${esc(f.help)}</p>` : ""}
-          <div class="secret-walk-nav"><button type="button" data-action="plan-secret-prev"${index === 0 ? " disabled" : ""}>← Previous</button><button type="button" class="${last ? "primary" : ""}" data-action="plan-secret-next">${last ? "Done" : "Next →"}</button></div>
+        const secret = f.kind === "secret";
+        const type = secret ? "password" : "text";
+        const autocomplete = secret ? ' autocomplete="new-password"' : ' autocomplete="off"';
+        const requirement = f.required ? " *" : " (optional)";
+        return `<div class="plan-walk" data-plan-walk>
+          <div class="plan-walk-progress"><span>Value ${index + 1} of ${fields.length}</span><span>Step ${f.stepNo} · ${esc(f.stepTitle)}</span></div>
+          <label class="plan-walk-field"><span class="plan-walk-label">${esc(f.label)}${requirement}</span><input type="${type}" data-plan-val="${esc(f.stepId + "." + f.name)}" data-plan-name="${esc(f.name)}" data-plan-walk-input${autocomplete} value="${esc(planWalkValue(f))}" placeholder="${f.required ? "required" : "optional"}"></label>
+          ${f.help ? `<p class="plan-walk-help">${esc(f.help)}</p>` : ""}
+          <div class="plan-walk-nav"><button type="button" data-action="plan-value-prev"${index === 0 ? " disabled" : ""}>← Previous</button><button type="button" class="${last ? "primary" : ""}" data-action="plan-value-next">${last ? "Done" : "Next →"}</button></div>
         </div>`;
       }
-      function renderPlanSecretWalk() {
-        const plan = list("deploymentPlans").find((x) => x.id === planUI.secret.planId);
+      function renderPlanValueWalk() {
+        const plan = list("deploymentPlans").find((x) => x.id === planUI.walk.planId);
         if (!plan) return closeDialog(true);
-        const fields = planSecretFields(plan);
+        const fields = planValueFields(plan);
         if (!fields.length) return closeDialog(true);
-        if (planUI.secret.index >= fields.length) planUI.secret.index = fields.length - 1;
-        mountDialog("Enter secrets", planSecretWalkMarkup(fields, planUI.secret.index), "secret-walk-dialog");
+        if (planUI.walk.index >= fields.length) planUI.walk.index = fields.length - 1;
+        mountDialog("Enter values", planValueWalkMarkup(fields, planUI.walk.index), "plan-walk-dialog");
         // Focus the field so the keyboard opens on it and never covers the
         // field the reader is working in.
-        $("#dialogContent [data-secret-walk-input]")?.focus({ preventScroll: true });
+        $("#dialogContent [data-plan-walk-input]")?.focus({ preventScroll: true });
       }
-      function openPlanSecretWalk(planId) {
+      function openPlanValueWalk(planId) {
         const plan = list("deploymentPlans").find((x) => x.id === planId);
-        if (!plan || !planSecretFields(plan).length) return;
-        planUI.secret = { planId, index: 0 };
-        renderPlanSecretWalk();
+        if (!plan || !planValueFields(plan).length) return;
+        planUI.walk = { planId, index: 0 };
+        renderPlanValueWalk();
       }
-      function planSecretStep(delta) {
-        const plan = list("deploymentPlans").find((x) => x.id === planUI.secret.planId);
+      function planValueStep(delta) {
+        const plan = list("deploymentPlans").find((x) => x.id === planUI.walk.planId);
         if (!plan) return closeDialog(true);
-        const fields = planSecretFields(plan);
-        const next = planUI.secret.index + delta;
+        const fields = planValueFields(plan);
+        const next = planUI.walk.index + delta;
         if (next < 0) return;
         if (next >= fields.length) return closeDialog();
-        planUI.secret.index = next;
-        renderPlanSecretWalk();
+        planUI.walk.index = next;
+        renderPlanValueWalk();
       }
       // Jump to the step that produces a referenced value, and flash its panel
       // so the eye lands on the right place.
@@ -5533,11 +5539,11 @@
       }
       document.addEventListener("input", planGateChanged);
       document.addEventListener("input", planMirrorInput);
-      // Typing in the secret walker fills the page input through planMirrorInput,
+      // Typing in the value walker fills the page input through planMirrorInput,
       // but the walker sits outside the plan scope, so refresh the run gate here.
       document.addEventListener("input", (e) => {
-        if (!e.target?.closest?.("[data-secret-walk]")) return;
-        const plan = list("deploymentPlans").find((x) => x.id === planUI.secret.planId);
+        if (!e.target?.closest?.("[data-plan-walk]")) return;
+        const plan = list("deploymentPlans").find((x) => x.id === planUI.walk.planId);
         if (plan) syncPlanGate(plan, $("#content"));
       });
       document.addEventListener("change", planGateChanged);
@@ -5607,8 +5613,8 @@
         if (steps.length && r.status === "running") verbs.push(`<button type="button" class="plan-run" disabled data-key="run-all"><span class="plan-spinner" aria-hidden="true"></span>Running</button>`);
         else if (planOpen(r.status) && steps.length) verbs.push(`<button type="button" class="primary" data-action="plan-run-all" data-id="${esc(r.id)}" data-key="run-all" aria-label="Run all steps" title="Run all steps"><span class="plan-run-icon" aria-hidden="true">▶</span>Run</button>`);
         if (r.allDone) verbs.push(button("Mark as complete", "plan-complete", r.id, "primary", "", false, "complete"));
-        const secretCount = planSecretFields(r).length;
-        if (secretCount && r.status !== "complete") verbs.push(button(`Enter ${secretCount} secret${secretCount === 1 ? "" : "s"}`, "plan-secret-walk", r.id, "", "", false, "secrets"));
+        const valueCount = planValueFields(r).length;
+        if (valueCount && r.status !== "complete") verbs.push(button(`Enter ${valueCount} value${valueCount === 1 ? "" : "s"}`, "plan-value-walk", r.id, "", "", false, "values"));
         if (steps.length) verbs.push(button(steps.every((s) => planUI.collapsed.has(s.id)) ? "Expand all" : "Collapse all", "plan-collapse-all", r.id, "", "", false, "collapse-all"));
         if (r.status !== "complete") verbs.push(button("Reject", "plan-reject", r.id, "", "", false, "reject"));
         return `<article class="task-detail plan-detail" data-key="deployment-plan-${esc(r.id)}" data-type="proposal" data-plan="${esc(r.id)}">
@@ -12194,9 +12200,9 @@ function gitBindInputs() {
         if (name === "plan-jump") return planJump(id);
         if (name === "plan-step-toggle") return planStepToggle(id);
         if (name === "plan-collapse-all") return planCollapseAll(id);
-        if (name === "plan-secret-walk") return openPlanSecretWalk(id);
-        if (name === "plan-secret-prev") return planSecretStep(-1);
-        if (name === "plan-secret-next") return planSecretStep(1);
+        if (name === "plan-value-walk") return openPlanValueWalk(id);
+        if (name === "plan-value-prev") return planValueStep(-1);
+        if (name === "plan-value-next") return planValueStep(1);
         if (["plan-run-all", "plan-run-step", "plan-complete", "plan-reject"].includes(name)) return deploymentPlanAction(name, id, source);
         if (["dns-approve", "dns-reject", "dns-retry"].includes(name)) return dnsDecision(name.slice(4), id, source);
         if (name === "git-capabilities") return gitShowCapabilities(id);
