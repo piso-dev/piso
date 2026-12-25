@@ -72,6 +72,26 @@ func (gitRepoProvider) Validate(target json.RawMessage) error {
 	return t.Creation.Validate()
 }
 
+// ExpandTarget pins the connection destination at authoring time, the way
+// ProposeRepoCreation does for the standalone proposal path. A plan step has no
+// such call, so without this hook the stored target carries no hostProvider,
+// baseURL, or tokenType, and Revalidate refuses it at run time as a changed
+// destination. The worker cannot supply these values: the Git connection
+// configuration is never exposed to it.
+func (gitRepoProvider) ExpandTarget(_ context.Context, _ *http.Client, secret SecretRec, target json.RawMessage) (json.RawMessage, error) {
+	t, err := decodeRepoCreationTarget(target)
+	if err != nil {
+		return nil, err
+	}
+	if secret.Kind != gitaccess.Kind || secret.Git == nil {
+		return nil, fmt.Errorf("Git connection is unavailable to this worker")
+	}
+	t.HostProvider = secret.Git.Provider
+	t.BaseURL = secret.Git.BaseURL
+	t.TokenType = secret.Git.TokenType
+	return json.Marshal(t)
+}
+
 func (gitRepoProvider) Revalidate(secret SecretRec, rec ExternalActionRec, human bool) error {
 	t, err := decodeRepoCreationTarget(rec.Target)
 	if err != nil {
