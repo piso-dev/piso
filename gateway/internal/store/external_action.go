@@ -794,8 +794,10 @@ func (s *Store) connectionBusy(connectionID, inProgress, exceptID string) bool {
 }
 
 // AdvanceExternalAction takes one step for a tracked action: submit if it is
-// approved, poll if it has been submitted. It is a no-op for any other state,
-// so the executor can call it for every record without branching.
+// approved, poll if it has been submitted. A non-inline provider with no
+// Submit/Poll handle is run synchronously here, because its approval only
+// queues it. It is a no-op for any other state, so the executor can call it for
+// every record without branching.
 func (s *Store) AdvanceExternalAction(ctx context.Context, client *http.Client, id string) (bool, error) {
 	rec, ok := s.ExternalAction(id)
 	if !ok {
@@ -806,7 +808,24 @@ func (s *Store) AdvanceExternalAction(ctx context.Context, client *http.Client, 
 		return true, fmt.Errorf("unknown external action")
 	}
 	if _, async := provider.(AsyncActionProvider); !async {
-		return true, nil
+		// An inline provider runs inside its approval request, so it is never
+		// picked up here. A non-inline provider with no Submit/Poll handle is
+		// queued by its approval and must be run now. Without this branch a
+		// queued step (for example namecheap/register_domain) would stay
+		// approved forever, which the plan page renders as "running".
+		if provider.Inline() {
+			return true, nil
+		}
+		switch {
+		case rec.Status == ActionStatusApproved:
+			_, err := s.ExecuteExternalAction(ctx, client, id, rec.Revision, false)
+			return true, err
+		case rec.Status == ActionStatusReady && rec.Automatic:
+			_, err := s.ExecuteExternalAction(ctx, client, id, rec.Revision, false)
+			return true, err
+		default:
+			return true, nil
+		}
 	}
 	switch {
 	case rec.Status == ActionStatusApproved:
