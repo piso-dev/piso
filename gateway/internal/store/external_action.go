@@ -120,7 +120,11 @@ type ExternalActionRec struct {
 	Approved       bool            `json:"approved,omitempty"`
 	Retryable      bool            `json:"retryable,omitempty"`
 	Error          string          `json:"error,omitempty"`
-	Result         json.RawMessage `json:"result,omitempty"`
+	// ErrorClass is the failure category (transient, conflict, mismatch,
+	// invalid, ambiguous). The plan page uses it to tell a write that landed
+	// but failed its readback from a definite refusal. Empty on success.
+	ErrorClass string          `json:"errorClass,omitempty"`
+	Result     json.RawMessage `json:"result,omitempty"`
 	// PlanID groups this action as an ordered step of one deployment plan.
 	// Empty means a standalone proposal with its own board card.
 	PlanID    string `json:"planId,omitempty"`
@@ -199,8 +203,16 @@ func (s *Store) ExpandPlanStepTarget(ctx context.Context, client *http.Client, p
 }
 
 func (s *Store) ExternalActionsForPlan(planID string) []ExternalActionRec {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.externalActionsForPlanLocked(planID)
+}
+
+// externalActionsForPlanLocked is ExternalActionsForPlan for a caller that
+// already holds the store lock.
+func (s *Store) externalActionsForPlanLocked(planID string) []ExternalActionRec {
 	out := []ExternalActionRec{}
-	for _, r := range s.ExternalActions() {
+	for _, r := range s.state.ExternalActions {
 		if r.PlanID == planID {
 			out = append(out, r)
 		}
@@ -215,11 +227,50 @@ func (s *Store) ExternalActionsForPlan(planID string) []ExternalActionRec {
 type ActionError struct {
 	Retryable bool
 	Ambiguous bool
-	Err       error
+	// Class is the failure category. It is finer than Retryable: a mismatch is
+	// re-checked without repeating the write, a conflict is re-read and
+	// rebased, and an invalid request is never repeated. Empty derives a class
+	// from Retryable and Ambiguous, so existing callers keep their meaning.
+	Class string
+	Err   error
 }
 
 func (e *ActionError) Error() string { return e.Err.Error() }
 func (e *ActionError) Unwrap() error { return e.Err }
+
+// Action classes. A class names what should happen next, so the runner and the
+// plan page do not have to infer it from one boolean.
+const (
+	// ActionClassTransient is a fault a repeated attempt can pass.
+	ActionClassTransient = "transient"
+	// ActionClassConflict is a concurrent change: re-read and rebase, do not
+	// replay the same payload.
+	ActionClassConflict = "conflict"
+	// ActionClassMismatch is a write that may have landed but whose readback
+	// did not compare. Re-check the desired state; do not repeat the write.
+	ActionClassMismatch = "mismatch"
+	// ActionClassInvalid is a definite refusal that a repeat cannot fix.
+	ActionClassInvalid = "invalid"
+	// ActionClassAmbiguous is a possible side effect that must be inspected,
+	// never replayed.
+	ActionClassAmbiguous = "ambiguous"
+)
+
+// ClassOf returns the effective failure category, deriving one from Retryable
+// and Ambiguous when Class is unset.
+func (e *ActionError) ClassOf() string {
+	if e.Class != "" {
+		return e.Class
+	}
+	switch {
+	case e.Ambiguous:
+		return ActionClassAmbiguous
+	case e.Retryable:
+		return ActionClassTransient
+	default:
+		return ActionClassInvalid
+	}
+}
 
 // ActionProvider is the pluggable half of an external mutation. It is
 // stateless; the store owns the record, the revision fence, and the human
@@ -251,6 +302,16 @@ type ActionProvider interface {
 	// MaxDuration bounds how long an in-progress operation may run before it
 	// is declared unknown. Zero means no bound (inline actions).
 	MaxDuration() time.Duration
+}
+
+// Verifier is an optional provider interface. A provider implements it when a
+// step can confirm the desired state after a write whose readback did not
+// compare. Verify performs read-only provider I/O and reports whether the
+// pinned target now holds, so a mismatch can be cleared without repeating the
+// mutation.
+type Verifier interface {
+	ActionProvider
+	Verify(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec) (bool, error)
 }
 
 // GitCredential is the resolved configuration and token of a git connection.
@@ -924,6 +985,7 @@ func (s *Store) markInProgress(id string, revision int, human bool) (ExternalAct
 	rec.Approved = human || rec.Approved
 	rec.Status = provider.InProgressStatus()
 	rec.Error = ""
+	rec.ErrorClass = ""
 	rec.Retryable = false
 	rec.Revision++
 	rec.UpdatedAt = time.Now().UTC()
@@ -949,6 +1011,7 @@ func (s *Store) persistOutcome(id string, rec ExternalActionRec, result json.Raw
 		switch {
 		case errors.As(execErr, &ae):
 			rec.Retryable = ae.Retryable
+			rec.ErrorClass = ae.ClassOf()
 			if ae.Ambiguous {
 				rec.Status = ActionStatusUnknown
 			}
@@ -956,6 +1019,9 @@ func (s *Store) persistOutcome(id string, rec ExternalActionRec, result json.Raw
 			// The request was cut off, not rejected. It may have been applied.
 			rec.Status = ActionStatusUnknown
 			rec.Error = "the request did not complete; the provider may have applied it"
+			rec.ErrorClass = ActionClassAmbiguous
+		default:
+			rec.ErrorClass = ActionClassInvalid
 		}
 	}
 	rec.Revision++
@@ -978,6 +1044,67 @@ func (s *Store) persistOutcome(id string, rec ExternalActionRec, result json.Raw
 	}
 	if s.activitiesDB != nil {
 		_, _ = s.InsertActivity(Activity{Worker: rec.Worker, Slug: rec.Slug, Kind: kind, Text: text})
+	}
+	return rec, nil
+}
+
+// PlanStepRecheck re-reads the provider and confirms a failed step's desired
+// state without repeating the write. It is how a step that wrote correctly but
+// failed its readback is cleared: the value is already live, so the only safe
+// recovery is to confirm it. The provider must implement Verifier. It performs
+// read-only provider I/O, then records success on a confirmation.
+func (s *Store) PlanStepRecheck(ctx context.Context, client *http.Client, id string) (ExternalActionRec, error) {
+	rec, ok := s.ExternalAction(id)
+	if !ok {
+		return ExternalActionRec{}, fmt.Errorf("step not found")
+	}
+	if rec.PlanID == "" {
+		return rec, fmt.Errorf("only a plan step can be re-checked")
+	}
+	if rec.Status != ActionStatusFailed && rec.Status != ActionStatusUnknown {
+		return rec, fmt.Errorf("the step is not in a re-checkable state")
+	}
+	secret, ok := s.SecretByID(rec.ConnectionID)
+	if !ok {
+		return rec, fmt.Errorf("connection is unavailable")
+	}
+	provider, ok := lookupActionProvider(rec.Provider, rec.Action)
+	if !ok {
+		return rec, fmt.Errorf("unknown action")
+	}
+	verifier, ok := provider.(Verifier)
+	if !ok {
+		return rec, fmt.Errorf("this step cannot be re-checked")
+	}
+	resolved := s.resolvePlanAction(rec)
+	confirmed, err := verifier.Verify(ctx, client, secret, resolved)
+	if err != nil {
+		return rec, fmt.Errorf("the re-check could not read the provider: %w", err)
+	}
+	if !confirmed {
+		return rec, fmt.Errorf("the step's desired state does not hold")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := s.actionIndexLocked(id)
+	if idx < 0 {
+		return rec, fmt.Errorf("step disappeared before its re-check was stored")
+	}
+	previous := s.state.ExternalActions[idx]
+	rec = previous
+	rec.Status = provider.SuccessStatus()
+	rec.Error = ""
+	rec.ErrorClass = ""
+	rec.Retryable = false
+	rec.Revision++
+	rec.UpdatedAt = time.Now().UTC()
+	s.state.ExternalActions[idx] = rec
+	if err := s.save(); err != nil {
+		s.state.ExternalActions[idx] = previous
+		return previous, fmt.Errorf("could not persist the re-check")
+	}
+	if s.activitiesDB != nil {
+		_, _ = s.InsertActivity(Activity{Worker: rec.Worker, Slug: rec.Slug, Kind: ActivityKindMilestone, Text: "External action re-checked and confirmed"})
 	}
 	return rec, nil
 }
@@ -1009,6 +1136,7 @@ func (s *Store) ExpireExternalActions(now time.Time) (int, error) {
 		}
 		rec.Status = ActionStatusUnknown
 		rec.Error = fmt.Sprintf("no terminal status within %s; inspect the provider before retrying", max)
+		rec.ErrorClass = ActionClassAmbiguous
 		rec.Retryable = false
 		rec.Revision++
 		rec.UpdatedAt = now
@@ -1041,6 +1169,7 @@ func (s *Store) recoverExternalActions() error {
 		}
 		rec.Status = ActionStatusUnknown
 		rec.Error = "Gateway restarted during execution. Inspect the provider; this request will not be retried."
+		rec.ErrorClass = ActionClassAmbiguous
 		rec.Retryable = false
 		rec.Revision++
 		s.state.ExternalActions[i] = rec

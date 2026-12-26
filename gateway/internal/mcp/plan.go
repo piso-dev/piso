@@ -82,7 +82,7 @@ func (h *Handler) registerPlan() {
 	})
 	h.Register(Tool{
 		Name:        "deployment_plan_step_edit",
-		Description: "Edit a draft step in place: title, target, inputs and rationale. The step id, its position and its outputs do not change, so a later step's $step: reference still resolves. provider, action and connectionId are fixed; to change one of those, withdraw the plan and author a new one. A changed payload invalidates an earlier approval. Version-fenced.",
+		Description: "Edit a step in place: title, target, inputs and rationale. The step id, its position and its outputs do not change, so a later step's $step: reference still resolves. provider, action and connectionId are fixed; to change one of those, withdraw the plan and author a new one. A draft step is always editable. A step of a failed plan may be amended when the plan has stopped: no step is running, no step has an unknown outcome, and no later step has run. A changed payload invalidates an earlier approval. Version-fenced.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -97,6 +97,20 @@ func (h *Handler) registerPlan() {
 			"additionalProperties": false,
 		},
 		Write: true, Call: h.toolPlanStepEdit,
+	})
+	h.Register(Tool{
+		Name:        "deployment_plan_step_recheck",
+		Description: "Re-read the provider and confirm a failed plan step's desired state without repeating the write. Use it when a step reports a readback mismatch (its state reads as unverified): the write may have landed, so a repeat would be a second mutation. A confirmation marks the step done and lets the plan continue.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":     idProp,
+				"stepId": map[string]any{"type": "string", "description": "Step id."},
+			},
+			"required":             []string{"id", "stepId"},
+			"additionalProperties": false,
+		},
+		Write: true, Call: h.toolPlanStepRecheck,
 	})
 	h.Register(Tool{
 		Name:        "deployment_plan_step_remove",
@@ -378,6 +392,37 @@ func (h *Handler) toolPlanStepEdit(caller store.WorkerRec, args json.RawMessage)
 		return map[string]any{"ok": false, "conflict": true, "currentVersion": updated.Version, "plan": updated}, nil
 	}
 	return map[string]any{"ok": true, "version": updated.Version, "stepId": edited.ID}, nil
+}
+
+func (h *Handler) toolPlanStepRecheck(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {
+	var in struct {
+		ID     string `json:"id"`
+		StepID string `json:"stepId"`
+	}
+	if err := json.Unmarshal(args, &in); err != nil || in.ID == "" || in.StepID == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "id and stepId are required"}
+	}
+	rec, rerr := h.ownPlanRec(caller, in.ID)
+	if rerr != nil {
+		return nil, rerr
+	}
+	var step store.ExternalActionRec
+	for _, st := range h.Store.ExternalActionsForPlan(rec.ID) {
+		if st.ID == in.StepID {
+			step = st
+			break
+		}
+	}
+	if step.ID == "" {
+		return nil, &rpcError{Code: codeInvalidParams, Message: "step not found"}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	updated, err := h.Store.PlanStepRecheck(ctx, h.planStepClient(step.Provider), in.StepID)
+	if err != nil {
+		return nil, &rpcError{Code: codeInvalidParams, Message: err.Error()}
+	}
+	return map[string]any{"ok": true, "stepId": updated.ID, "status": updated.Status, "version": rec.Version}, nil
 }
 
 func (h *Handler) toolPlanSetTitle(caller store.WorkerRec, args json.RawMessage) (any, *rpcError) {

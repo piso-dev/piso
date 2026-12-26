@@ -248,3 +248,96 @@ func TestRunPlanPassCompletesAPlanWhenAllStepsSucceed(t *testing.T) {
 		t.Fatalf("plan status = %q, want %q", got.Status, store.PlanStatusComplete)
 	}
 }
+
+// A running plan must not offer a runnable step. The plan status is derived, and
+// canRun folds that state in, so the page and the runner cannot disagree.
+func TestRunningPlanViewHasNoRunnableStep(t *testing.T) {
+	s := testServer(t)
+	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
+	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	plan, _, err := s.Store.ProposePlan(caller, "req-running", "", "Do not double-run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, _, _, err = s.Store.PlanAddStep(caller, plan.ID, plan.Version,
+		store.ProviderCoolify, store.ActionRestart, connection.ID, "Restart api",
+		json.RawMessage(`{"applicationUuid":"app-1"}`), "running test", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Store.PlanSetRunning(plan.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	w := doJSON(t, s.ControlHandler(), "GET", "/api/v1/plans/"+plan.ID, nil)
+	if w.Code != 200 {
+		t.Fatalf("get: %d %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"status":"running"`) {
+		t.Fatalf("a Run-all plan must read as running: %s", w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), `"canRun":true`) {
+		t.Fatalf("a running plan must not offer a runnable step: %s", w.Body.String())
+	}
+}
+
+// A Run-all request is refused while a step is in flight, so a double-click
+// cannot start a second run. An async step that is approved but not yet
+// submitted is in flight; that is the window a second click would race.
+func TestRunAllRefusedWhileAStepIsInFlight(t *testing.T) {
+	s := testServer(t)
+	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
+	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	plan, _, err := s.Store.ProposePlan(caller, "req-inflight", "", "One at a time")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, step, _, err := s.Store.PlanAddStep(caller, plan.ID, plan.Version,
+		store.ProviderCoolify, store.ActionRedeploy, connection.ID, "Redeploy api",
+		json.RawMessage(`{"applicationUuid":"a1"}`), "in-flight test", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Store.PlanSetRunning(plan.ID); err != nil {
+		t.Fatal(err)
+	}
+	// An async approval parks the step as approved without touching the
+	// provider, so the step is in flight until the next pass submits it.
+	approved, err := s.Store.ApproveExternalAction(context.Background(), s.httpClient(), step.ID, step.Revision)
+	if err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if approved.Status != store.ActionStatusApproved {
+		t.Fatalf("an async approval must park the step as approved, got %q", approved.Status)
+	}
+	w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/plans/"+plan.ID+"/run-all", map[string]any{})
+	if w.Code != 409 {
+		t.Fatalf("run-all while a step is in flight: %d %s", w.Code, w.Body.String())
+	}
+	view := doJSON(t, s.ControlHandler(), "GET", "/api/v1/plans/"+plan.ID, nil)
+	if strings.Contains(view.Body.String(), `"canRun":true`) {
+		t.Fatalf("an in-flight plan must not offer a runnable step: %s", view.Body.String())
+	}
+}
+
+// The re-check route is wired and refuses a step that has not failed.
+func TestPlanStepRecheckRefusesANonFailedStep(t *testing.T) {
+	s := testServer(t)
+	connection := saveCoolifyWithWorkers(t, s, []string{"demo"})
+	caller := store.WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	plan, _, err := s.Store.ProposePlan(caller, "req-recheck", "", "Re-check a step")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, _, _, err = s.Store.PlanAddStep(caller, plan.ID, plan.Version,
+		store.ProviderCoolify, store.ActionRestart, connection.ID, "Restart api",
+		json.RawMessage(`{"applicationUuid":"app-1"}`), "recheck test", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := s.Store.ExternalActionsForPlan(plan.ID)[0]
+	w := doJSON(t, s.ControlHandler(), "POST", "/api/v1/plans/"+plan.ID+"/step/"+step.ID+"/recheck", map[string]any{})
+	if w.Code != 409 {
+		t.Fatalf("a proposed step must not be re-checkable: %d %s", w.Code, w.Body.String())
+	}
+}
