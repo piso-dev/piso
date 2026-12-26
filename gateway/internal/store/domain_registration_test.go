@@ -252,6 +252,49 @@ func TestRegistrationRecoveryQuarantinesAnInFlightPurchase(t *testing.T) {
 	}
 }
 
+// register_domain is declared non-inline, so a human approval only queues it.
+// Nothing polls it (it has no Submit/Poll handle), so the executor must run it
+// synchronously. Before this branch existed the step stayed approved, which the
+// plan page renders as "running", and the plan never progressed.
+func TestExecutorRunsQueuedRegistration(t *testing.T) {
+	st := registrationStore(t, []string{namecheap.OpRegister}, adaContact(), 25)
+	caller := WorkerRec{Name: "piso-worker-demo", Slug: "demo"}
+	prop, _, err := st.ProposeDomainRegistration(caller, "req-1", "nc1", "newdomain.com", 1, nil, true, oneYearCom, "Buy the name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	approved, err := st.ApproveExternalAction(context.Background(), http.DefaultClient, prop.ID, prop.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if approved.Status != ActionStatusApproved {
+		t.Fatalf("approval status = %q, want %q (a non-inline action is only queued)", approved.Status, ActionStatusApproved)
+	}
+	client := &http.Client{Transport: roundTripXML(func(r *http.Request) string {
+		switch r.FormValue("Command") {
+		case "namecheap.domains.check":
+			return regCheckReply(true, "10.87")
+		case "namecheap.users.getPricing":
+			return regPricingReply("10.87")
+		case "namecheap.domains.create":
+			return regCreateReply()
+		}
+		t.Fatalf("unexpected command %q", r.FormValue("Command"))
+		return ""
+	})}
+	done, err := st.AdvanceExternalAction(context.Background(), client, prop.ID)
+	if err != nil {
+		t.Fatalf("advance: %v", err)
+	}
+	if !done {
+		t.Fatal("the executor did not treat the queued step as finished")
+	}
+	row, _ := st.ExternalAction(prop.ID)
+	if row.Status != "registered" {
+		t.Fatalf("status = %q (%s), want registered", row.Status, row.Error)
+	}
+}
+
 func roundTripXML(body func(*http.Request) string) http.RoundTripper {
 	return roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{

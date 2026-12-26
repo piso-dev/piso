@@ -1086,6 +1086,46 @@ class LinkIntegrationTest(unittest.TestCase):
         self.assertEqual(gw.status(9, "working"), 55)
         self.assertEqual(gw.link.requests[-1][0], "status")
 
+    def test_link_status_failure_raises_instead_of_looking_unsupported(self):
+        # A failing link request is transient. It must raise so flush retries;
+        # returning None would look like "this gateway has no status route" and
+        # switch activity lines off for the life of the process.
+        class FailingLink:
+            def request(self, kind, payload=None, timeout=10.0):
+                raise session.piso_link.LinkError("temporary outage")
+
+        gw = session.Gateway("http://127.0.0.1:1", "w", "s")
+        gw.link = FailingLink()
+        with self.assertRaises(session.piso_link.LinkError):
+            gw.status(9, "working")
+
+    def test_link_status_transient_failure_keeps_activity_lines_on(self):
+        class FlakyLink:
+            def __init__(self):
+                self.calls = 0
+
+            def request(self, kind, payload=None, timeout=10.0):
+                self.calls += 1
+                if self.calls == 1:
+                    raise session.piso_link.LinkError("temporary outage")
+                return {"data": {"messageId": 55}}
+
+        link = FlakyLink()
+        gw = session.Gateway("http://127.0.0.1:1", "w", "s")
+        gw.link = link
+        sup = session.Supervisor(gw, lambda chat_id, on_event, on_response: FakePi(on_event, on_response))
+        sup.feed({"chatId": 7, "text": "run"})
+        sess = sup.sessions[7]
+        sup.tool_started(sess, {"toolCallId": "t1", "toolName": "bash", "args": {"command": "ls"}})
+        # The first flush fails transiently: the pending line is restored and
+        # activity lines stay on, so the next tick retries.
+        self.assertTrue(sup.status_ok)
+        self.assertIsNotNone(sess.pending)
+        sup.flush(sess, force=True)
+        self.assertTrue(sup.status_ok)
+        self.assertIsNone(sess.pending)
+        self.assertEqual(sess.status_id, 55)
+
     def test_send_file_cli_writes_an_outbox_job(self):
         session.OUTBOX_DIR = os.path.join(self.temp.name, "outbox")
         path = os.path.join(self.temp.name, "report.txt")
