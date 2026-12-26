@@ -465,17 +465,20 @@ class Gateway:
 
     def status(self, chat_id, text, message_id=0):
         """Write the chat's one activity line and return the id to edit next
-        time. A gateway too old for the route answers 404; None then means
-        "stay quiet", so a new worker still works against an old gateway."""
+        time. None means the gateway has no status route (an old build), so the
+        caller stays quiet; a transient failure raises instead, so the caller
+        keeps the pending line and tries again rather than switching activity
+        lines off for the rest of the process."""
         if self.link is not None:
-            try:
-                out = self.link.request("status", {
-                    "chatId": chat_id, "text": text, "parseMode": "HTML",
-                    "messageId": message_id or 0,
-                })
-            except Exception as exc:
-                log("link status failed: %s" % exc)
-                return None
+            # A failure here is transient: a timeout, a dropped outbound job, a
+            # link that just reconnected, or a gateway that is not ready yet.
+            # Let it raise so flush restores the pending line. Swallowing it
+            # into None would read as "no status route" and disable the line
+            # for the life of the process, which is the bug this guards.
+            out = self.link.request("status", {
+                "chatId": chat_id, "text": text, "parseMode": "HTML",
+                "messageId": message_id or 0,
+            })
             data = (out or {}).get("data") or {}
             return int(data.get("messageId") or 0)
         try:
