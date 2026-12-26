@@ -659,8 +659,8 @@ func ApplyHosts(ctx context.Context, client *http.Client, cfg Config, apiKey, do
 	if err != nil {
 		return RecordSet{}, fmt.Errorf("records were written but could not be verified: %w", err)
 	}
-	if after.Revision != want {
-		return after, fmt.Errorf("records were written but the zone does not match the request; re-read before retrying")
+	if after.Revision != want && !Equivalent(after.Records, records) {
+		return after, fmt.Errorf("%w: %s", ErrUnconfirmed, DescribeMismatch(records, after.Records))
 	}
 	return after, nil
 }
@@ -741,12 +741,96 @@ func canonicalKey(r Record) string {
 	return strings.ToLower(hostName(r.Name)) + "\x1f" + defaultStr(strings.ToUpper(strings.TrimSpace(r.Type)), "A")
 }
 
+// hostnameRecordTypes are the record types whose value is a DNS name. A name is
+// case-insensitive and may carry a trailing root dot, so it is canonicalized
+// before comparison. TXT and A/AAAA values are kept as written.
+var hostnameRecordTypes = map[string]bool{
+	"CNAME": true, "MX": true, "NS": true, "SRV": true, "ALIAS": true, "PTR": true,
+}
+
+// canonicalAddress normalizes a record value for comparison. Namecheap returns
+// a CNAME or MX target as a fully-qualified name with a trailing dot, while the
+// authoring side may write it without one. The two name the same host, so the
+// dot and the case are removed before comparison.
+func canonicalAddress(r Record) string {
+	addr := strings.TrimSpace(r.Address)
+	if !hostnameRecordTypes[strings.ToUpper(strings.TrimSpace(r.Type))] {
+		return addr
+	}
+	return strings.TrimSpace(strings.TrimSuffix(strings.ToLower(addr), "."))
+}
+
 // canonical is the full value of a record, with Namecheap's defaults applied
 // so an unset TTL and an explicit 1800 compare equal.
 func canonical(r Record) string {
-	return canonicalKey(r) + "\x1f" + strings.ToLower(strings.TrimSpace(r.Address)) +
+	return canonicalKey(r) + "\x1f" + canonicalAddress(r) +
 		"\x1f" + strconv.Itoa(defaultInt(r.TTL, DefaultTTL)) +
 		"\x1f" + strconv.Itoa(defaultInt(r.MXPref, DefaultMXPref))
+}
+
+// compareKey is the part of a record a write must reproduce: name, type, value
+// and MX preference. TTL is excluded: Namecheap clamps a TTL to its own allowed
+// set, so a TTL difference is not a failed write.
+func compareKey(r Record) string {
+	return canonicalKey(r) + "\x1f" + canonicalAddress(r) +
+		"\x1f" + strconv.Itoa(defaultInt(r.MXPref, DefaultMXPref))
+}
+
+// Equivalent reports whether two record sets hold the same names, types, values
+// and MX preferences. It ignores TTL and order, because neither is a failed
+// write on Namecheap.
+func Equivalent(a, b []Record) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	counts := map[string]int{}
+	for _, r := range a {
+		counts[compareKey(r)]++
+	}
+	for _, r := range b {
+		k := compareKey(r)
+		if counts[k] == 0 {
+			return false
+		}
+		counts[k]--
+	}
+	return true
+}
+
+// DescribeMismatch names the records that differ, so a readback that did not
+// compare shows what was expected and what the provider returned. It is bounded
+// so a large zone cannot flood the step error.
+func DescribeMismatch(want, got []Record) string {
+	parts := []string{}
+	for _, d := range Changes(want, got) {
+		switch d.Action {
+		case "unchanged":
+			continue
+		case "add":
+			parts = append(parts, "missing "+describeRecord(*d.After))
+		case "delete":
+			parts = append(parts, "unexpected "+describeRecord(*d.Before))
+		default:
+			// A changed value is a delete plus an add in this diff form, so this
+			// branch is unreachable today; guard the pointers anyway.
+			if d.Before == nil || d.After == nil {
+				continue
+			}
+			parts = append(parts, "differs "+describeRecord(*d.Before)+" != "+describeRecord(*d.After))
+		}
+		if len(parts) >= 6 {
+			parts = append(parts, "...")
+			break
+		}
+	}
+	if len(parts) == 0 {
+		return "the record sets differ"
+	}
+	return strings.Join(parts, "; ")
+}
+
+func describeRecord(r Record) string {
+	return fmt.Sprintf("%s %s %q (ttl %d)", defaultStr(strings.TrimSpace(r.Name), "@"), defaultStr(strings.ToUpper(strings.TrimSpace(r.Type)), "A"), r.Address, defaultInt(r.TTL, DefaultTTL))
 }
 
 // call performs one API request against the pinned endpoint. Redirects are

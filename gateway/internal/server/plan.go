@@ -56,19 +56,18 @@ type planStepView struct {
 
 func (s *Server) planView(plan store.PlanRec) planView {
 	steps := s.Store.ExternalActionsForPlan(plan.ID)
+	derived := s.Store.DerivePlanStateFor(plan, steps)
 	view := planView{
-		ID: plan.ID, Title: plan.Title, Worker: plan.Worker, Slug: plan.Slug, Status: plan.Status,
+		ID: plan.ID, Title: plan.Title, Worker: plan.Worker, Slug: plan.Slug, Status: derived.Status,
 		Version: plan.Version, Steps: []planStepView{}, AllDone: s.Store.PlanAllDone(plan),
 		LastAction: plan.LastAction,
 	}
 	for _, st := range steps {
 		state := store.StepState(st)
-		ready, reason := s.Store.PlanStepReadiness(st)
-		// A failed step is runnable again: a human may retry it after fixing the
-		// cause. Retryable only governs automatic retries. An unknown outcome is
-		// deliberately not runnable, because it might already have applied.
-		canRun := ready && (st.Status == store.ActionStatusProposed ||
-			st.Status == store.ActionStatusFailed)
+		// The plan-level state is folded into canRun, so a step button is never
+		// enabled while the plan is running or another step is in flight. The
+		// server refuses the same runs, so the page and the API agree.
+		canRun, reason := s.Store.PlanStepCanRun(plan, st)
 		view.Steps = append(view.Steps, planStepView{
 			ID: st.ID, Provider: st.Provider, Action: st.Action, Title: st.StepTitle,
 			Order: st.PlanOrder, State: state, Phase: st.Status, Reason: reason, Error: st.Error,
@@ -98,6 +97,7 @@ func (s *Server) registerPlan(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("POST /api/v1/plans/{id}/run-all", s.handlePlanRunAll)
 	mux.HandleFunc("POST /api/v1/plans/{id}/step/{stepID}/run", s.handlePlanRunStep)
+	mux.HandleFunc("POST /api/v1/plans/{id}/step/{stepID}/recheck", s.handlePlanStepRecheck)
 	mux.HandleFunc("POST /api/v1/plans/{id}/complete", s.handlePlanComplete)
 	mux.HandleFunc("POST /api/v1/plans/{id}/reject", s.handlePlanReject)
 }
@@ -166,6 +166,10 @@ func (s *Server) handlePlanRunAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	steps := s.Store.ExternalActionsForPlan(id)
+	if inFlight, busy := s.Store.PlanInFlight(steps); busy {
+		writeJSON(w, 409, map[string]string{"error": "a step is already running: " + store.StepLabel(inFlight)})
+		return
+	}
 	if missing := missingPlanInputs(steps, in, ""); len(missing) > 0 {
 		writeJSON(w, 400, map[string]any{"error": "supply every required input before Run all", "missing": missing})
 		return
@@ -210,8 +214,8 @@ func (s *Server) handlePlanRunStep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Store.SetPlanInputs(id, in.Values)
-	ready, reason := s.Store.PlanStepReadiness(step)
-	if !ready {
+	canRun, reason := s.Store.PlanStepCanRun(plan, step)
+	if !canRun {
 		writeJSON(w, 409, map[string]string{"error": reason})
 		return
 	}
@@ -256,6 +260,39 @@ func (s *Server) handlePlanRunStep(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	writeJSON(w, 202, s.planView(plan))
+}
+
+// handlePlanStepRecheck confirms a failed step's desired state against the
+// provider without repeating the write, then records success. It is how a
+// readback mismatch is cleared: the write may already have landed, so a repeat
+// would be a second mutation.
+func (s *Server) handlePlanStepRecheck(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	stepID := r.PathValue("stepID")
+	if _, ok := s.Store.Plan(id); !ok {
+		writeJSON(w, 404, map[string]string{"error": "plan not found"})
+		return
+	}
+	stepFound := false
+	for _, st := range s.Store.ExternalActionsForPlan(id) {
+		if st.ID == stepID {
+			stepFound = true
+			break
+		}
+	}
+	if !stepFound {
+		writeJSON(w, 404, map[string]string{"error": "step not found"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	if _, err := s.Store.PlanStepRecheck(ctx, s.httpClient(), stepID); err != nil {
+		writeJSON(w, 409, map[string]string{"error": err.Error()})
+		return
+	}
+	// Re-read, so the view reflects the confirmed step and any resume.
+	plan, _ := s.Store.Plan(id)
+	writeJSON(w, 200, s.planView(plan))
 }
 
 func (s *Server) handlePlanComplete(w http.ResponseWriter, r *http.Request) {
@@ -313,13 +350,42 @@ func (s *Server) nudgePlanFailure(plan store.PlanRec, step store.ExternalActionR
 }
 
 // runPlanPass walks every running plan and advances its first unfinished step.
-// It is called from the external-action loop so a restart resumes.
+// It is called from the external-action loop so a restart resumes. Plan status
+// is derived from the steps, so the runner and the page cannot disagree.
 func (s *Server) runPlanPass(ctx context.Context) {
 	for _, plan := range s.Store.Plans() {
-		if plan.Status != store.PlanStatusRunning && plan.Status != store.PlanStatusWaiting {
+		if !plan.RunAll && plan.Status != store.PlanStatusRunning && plan.Status != store.PlanStatusWaiting {
 			continue
 		}
 		steps := s.Store.ExternalActionsForPlan(plan.ID)
+		state := s.Store.DerivePlanStateFor(plan, steps)
+		if state.Status == store.PlanStatusFailed {
+			// Surface the failure once; the nudge is deduped by step revision.
+			if step, ok := failingStep(steps); ok {
+				reason := state.Reason
+				if reason == "" {
+					reason = step.Error
+				}
+				s.nudgePlanFailure(plan, step, reason)
+			}
+		}
+		if state.Status != plan.Status {
+			switch state.Status {
+			case store.PlanStatusComplete:
+				s.Store.PlanComplete(plan.ID)
+			case store.PlanStatusWaiting:
+				s.Store.PlanSetWaiting(plan.ID)
+			case store.PlanStatusBlocked:
+				s.Store.PlanSetBlocked(plan.ID)
+			case store.PlanStatusFailed:
+				s.Store.PlanSetStatus(plan.ID, store.PlanStatusFailed, "failed")
+			default:
+				s.Store.PlanSetStatus(plan.ID, state.Status, "running")
+			}
+		}
+		if state.Status != store.PlanStatusRunning {
+			continue
+		}
 		var current *store.ExternalActionRec
 		for i := range steps {
 			if !store.StepSucceeded(steps[i]) {
@@ -330,31 +396,10 @@ func (s *Server) runPlanPass(ctx context.Context) {
 		if current == nil {
 			// Every step succeeded: the plan is done. Without this it stays
 			// "running" after its last step.
-			if s.Store.PlanAllDone(plan) {
-				s.Store.PlanComplete(plan.ID)
-			}
+			s.Store.PlanComplete(plan.ID)
 			continue
 		}
 		step := *current
-		// A gate pauses the plan on an external condition with no human
-		// action. The executor keeps polling it; the plan resumes when it opens.
-		if store.GateWaiting(step) {
-			s.Store.PlanSetWaiting(plan.ID)
-			continue
-		}
-		if plan.Status == store.PlanStatusWaiting {
-			s.Store.PlanSetResumed(plan.ID)
-		}
-		if step.Status == store.ActionStatusUnknown {
-			s.Store.PlanSetStatus(plan.ID, store.PlanStatusFailed, "unknown")
-			s.nudgePlanFailure(plan, step, "the outcome is unknown: "+step.Error)
-			continue
-		}
-		if step.Status == store.ActionStatusFailed && !step.Retryable {
-			s.Store.PlanSetStatus(plan.ID, store.PlanStatusFailed, "failed")
-			s.nudgePlanFailure(plan, step, step.Error)
-			continue
-		}
 		if step.Status == store.ActionStatusApproved {
 			continue
 		}
@@ -370,4 +415,14 @@ func (s *Server) runPlanPass(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// failingStep returns the first step that failed or reached an unknown outcome.
+func failingStep(steps []store.ExternalActionRec) (store.ExternalActionRec, bool) {
+	for _, st := range steps {
+		if st.Status == store.ActionStatusFailed || st.Status == store.ActionStatusUnknown {
+			return st, true
+		}
+	}
+	return store.ExternalActionRec{}, false
 }

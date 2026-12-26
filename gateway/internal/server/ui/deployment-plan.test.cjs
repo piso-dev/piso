@@ -620,7 +620,7 @@ test('the value walker covers a text input and an optional value does not gate R
 test('the step badge and the Run button state the step', async t => {
   const plan = {
     id: 'plan_1', title: 'States', worker: 'w', slug: 'piso',
-    status: 'running', version: 1, allDone: false,
+    status: 'failed', version: 1, allDone: false,
     steps: [
       { id: 'd1', order: 0, provider: 'coolify', action: 'deploy', title: 'Done', state: 'done', canRun: false, target: {} },
       { id: 'r1', order: 1, provider: 'coolify', action: 'deploy', title: 'Rejected', state: 'rejected', canRun: false, target: {} },
@@ -667,4 +667,65 @@ test('the step badge and the Run button state the step', async t => {
   assert.equal(state('n1').textContent, 'Deploying');
   assert.ok(state('n1').classList.contains('info') && state('n1').querySelector('.plan-spinner'), 'a running badge should be info with a spinner');
   assert.ok(button('n1').disabled && button('n1').querySelector('.plan-spinner'), 'a running button should show a spinner');
+});
+
+test('a running plan disables every step control', async t => {
+  const plan = {
+    id: 'plan_1', title: 'Running', worker: 'w', slug: 'piso',
+    status: 'running', version: 2, allDone: false,
+    steps: [
+      { id: 'a1', order: 0, provider: 'coolify', action: 'deploy', title: 'One', state: 'running', phase: 'deploying', canRun: false, target: {} },
+      // A stale read that still says canRun: the client must not trust it while
+      // the plan is running, or a second run races the runner.
+      { id: 'a2', order: 1, provider: 'coolify', action: 'deploy', title: 'Two', state: 'failed', canRun: true, target: {} },
+    ],
+  };
+  const h = await harness(t, { plans: [plan] });
+  for (const id of ['a1', 'a2']) {
+    const btn = h.doc.querySelector(`.plan-step[data-step="${id}"] button[data-action="plan-run-step"]`);
+    assert.ok(btn, `step ${id} has no run control`);
+    assert.ok(btn.disabled, `step ${id} must be disabled while the plan runs`);
+  }
+  // A step that is not itself in flight states why it is disabled.
+  const a2 = h.doc.querySelector('.plan-step[data-step="a2"] button[data-action="plan-run-step"]');
+  assert.match(a2.title, /plan is running/i);
+  const runAll = h.doc.querySelector('#content .card-actions button[data-key="run-all"]');
+  assert.ok(runAll, 'the header Run control is missing');
+  assert.ok(runAll.disabled, 'Run all must be disabled while the plan runs');
+});
+
+test('an unverified step offers a Re-check that does not repeat the write', async t => {
+  const plan = {
+    id: 'plan_1', title: 'Unverified', worker: 'w', slug: 'piso',
+    status: 'failed', version: 3, allDone: false,
+    steps: [
+      {
+        id: 'v1', order: 0, provider: 'namecheap', action: 'dns_set_hosts', title: 'Point the domain',
+        state: 'unverified', canRun: false,
+        error: 'the zone does not match; re-check it', target: {},
+      },
+    ],
+  };
+  const h = await harness(t, { plans: [plan] });
+  const step = () => h.doc.querySelector('.plan-step[data-step="v1"]');
+  const badge = step().querySelector('.plan-state');
+  assert.equal(badge.textContent, 'Unverified');
+  assert.ok(badge.classList.contains('warn'), 'the unverified badge should be a warning');
+  const recheck = step().querySelector('button[data-action="plan-recheck"]');
+  assert.ok(recheck, 'the Re-check control is missing');
+  assert.equal(recheck.disabled, false, 'Re-check should be enabled');
+  assert.match(recheck.textContent, /Re-check/);
+  assert.equal(step().querySelector('button[data-action="plan-run-step"]'), null, 'a repeat-write control must not be offered');
+
+  const calls = [];
+  const realFetch = h.w.fetch;
+  h.w.fetch = (path, opts) => { calls.push(String(path)); return realFetch(path, opts); };
+  recheck.click();
+  await tick();
+  assert.equal(h.doc.querySelector('#dialog').open, true, 'the re-check confirm did not open');
+  assert.equal(h.doc.querySelector('#dialogTitle').textContent, 'Re-check this step?');
+  h.doc.querySelector('#dialogContent [data-confirm-bg]').click();
+  await tick();
+  await tick();
+  assert.ok(calls.some(p => p.endsWith('/step/v1/recheck')), `the recheck route was not called: ${calls.join(', ')}`);
 });

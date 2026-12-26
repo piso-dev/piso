@@ -115,27 +115,43 @@ func (dnsSetHostsProvider) Execute(ctx context.Context, client *http.Client, sec
 			return nil, gerr
 		}
 		if namecheap.HasDDNS(live.Records) {
-			return nil, &ActionError{Retryable: false, Err: fmt.Errorf("the zone has a Dynamic DNS record; Namecheap cannot preserve it through a whole-set write")}
+			return nil, &ActionError{Retryable: false, Class: ActionClassInvalid, Err: fmt.Errorf("the zone has a Dynamic DNS record; Namecheap cannot preserve it through a whole-set write")}
 		}
 		if base != "" && live.Revision != base {
-			return nil, &ActionError{Retryable: false, Err: fmt.Errorf("the zone's records changed after the proposal was made; propose the change again")}
+			return nil, &ActionError{Retryable: false, Class: ActionClassConflict, Err: fmt.Errorf("the zone's records changed after the proposal was made; read it again and propose the change")}
 		}
 		desired, _, aerr := namecheap.ApplyOps(live.Records, t.Ops)
 		if aerr != nil {
-			return nil, &ActionError{Retryable: false, Err: aerr}
+			return nil, &ActionError{Retryable: false, Class: ActionClassInvalid, Err: aerr}
 		}
 		records = desired
 		base = live.Revision
 	}
 	set, applyErr := namecheap.ApplyHosts(ctx, client, cfg, secret.Value, t.Domain, base, records)
+	// A delta that lost a race with another writer is a concurrent change, not a
+	// refusal. Re-read the zone, re-apply the ops to the new live set, and try
+	// once more. A second conflict, or a full record set, is terminal: replaying
+	// it would overwrite the change it lost to.
+	if applyErr != nil && errors.Is(applyErr, namecheap.ErrRevisionConflict) && len(t.Ops) > 0 {
+		if live, gerr := namecheap.GetHosts(ctx, client, cfg, secret.Value, t.Domain); gerr == nil && !namecheap.HasDDNS(live.Records) {
+			if desired, _, aerr := namecheap.ApplyOps(live.Records, t.Ops); aerr == nil {
+				set, applyErr = namecheap.ApplyHosts(ctx, client, cfg, secret.Value, t.Domain, live.Revision, desired)
+			}
+		}
+	}
 	if applyErr != nil {
-		// A drifted zone, an over-full host list, or one carrying a Dynamic DNS
-		// record is not transient: retrying the same record set would overwrite
-		// whatever changed the zone, fail the same way, or clear the flag.
-		drift := errors.Is(applyErr, namecheap.ErrRevisionConflict) ||
-			errors.Is(applyErr, namecheap.ErrTooManyRecords) ||
-			errors.Is(applyErr, namecheap.ErrDynamicDNS)
-		return nil, &ActionError{Retryable: !drift, Err: applyErr}
+		switch {
+		case errors.Is(applyErr, namecheap.ErrUnconfirmed):
+			// The write may have landed; the readback did not compare. Do not
+			// repeat it. A re-check can confirm the desired state.
+			return nil, &ActionError{Retryable: false, Class: ActionClassMismatch, Err: applyErr}
+		case errors.Is(applyErr, namecheap.ErrRevisionConflict):
+			return nil, &ActionError{Retryable: false, Class: ActionClassConflict, Err: applyErr}
+		case errors.Is(applyErr, namecheap.ErrTooManyRecords), errors.Is(applyErr, namecheap.ErrDynamicDNS):
+			return nil, &ActionError{Retryable: false, Class: ActionClassInvalid, Err: applyErr}
+		default:
+			return nil, &ActionError{Retryable: true, Class: ActionClassTransient, Err: applyErr}
+		}
 	}
 	return json.Marshal(dnsSetHostsResult{Set: set})
 }
@@ -179,6 +195,25 @@ func (dnsSetHostsProvider) ExpandTarget(ctx context.Context, client *http.Client
 }
 
 func init() { registerActionProvider(dnsSetHostsProvider{}) }
+
+// Verify confirms the pinned host set is live without writing. It is the
+// readback a mismatch failure leaves open: the write may have applied, so a
+// re-read can clear the step instead of repeating the mutation.
+func (dnsSetHostsProvider) Verify(ctx context.Context, client *http.Client, secret SecretRec, rec ExternalActionRec) (bool, error) {
+	t, err := decodeDNSTarget(rec.Target)
+	if err != nil {
+		return false, err
+	}
+	cfg, err := secret.Namecheap.Normalize()
+	if err != nil {
+		return false, err
+	}
+	live, err := namecheap.GetHosts(ctx, client, cfg, secret.Value, t.Domain)
+	if err != nil {
+		return false, err
+	}
+	return namecheap.Equivalent(live.Records, t.Records), nil
+}
 
 func decodeDNSTarget(target json.RawMessage) (dnsSetHostsTarget, error) {
 	var t dnsSetHostsTarget

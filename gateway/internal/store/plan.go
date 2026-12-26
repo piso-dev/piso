@@ -239,7 +239,15 @@ func (s *Store) PlanEditStep(caller WorkerRec, id string, expectedVersion int, s
 	if rec.Worker != caller.Name {
 		return PlanRec{}, ExternalActionRec{}, false, fmt.Errorf("plan not found")
 	}
-	if rec.Status != PlanStatusDraft {
+	amending := false
+	switch rec.Status {
+	case PlanStatusDraft:
+	case PlanStatusFailed:
+		if why := s.blockedForAmendmentLocked(rec, stepID); why != "" {
+			return rec, ExternalActionRec{}, false, fmt.Errorf("this plan cannot be amended: %s", why)
+		}
+		amending = true
+	default:
 		return rec, ExternalActionRec{}, false, fmt.Errorf("a %s plan can no longer be edited", rec.Status)
 	}
 	if rec.Version != expectedVersion {
@@ -295,7 +303,11 @@ func (s *Store) PlanEditStep(caller WorkerRec, id string, expectedVersion int, s
 	s.state.ExternalActions[j] = step
 
 	rec.Version++
-	rec.LastAction = PlanAction{By: "worker", Action: "step_edit", At: time.Now().UTC()}
+	editAction := "step_edit"
+	if amending {
+		editAction = "step_amend"
+	}
+	rec.LastAction = PlanAction{By: "worker", Action: editAction, At: time.Now().UTC()}
 	rec.UpdatedAt = rec.LastAction.At
 	s.state.Plans[i] = rec
 	if err := s.save(); err != nil {
@@ -470,11 +482,12 @@ func GateWaiting(rec ExternalActionRec) bool {
 	return rec.Status == p.InProgressStatus()
 }
 
-// PlanSetBlocked pauses a Run all that is waiting on a reason.
+// PlanSetBlocked pauses a Run all that is waiting on a reason. RunAll stays
+// true: a batch run pauses on a condition and resumes when the condition
+// clears. Clearing it would strand a plan that merely waited.
 func (s *Store) PlanSetBlocked(id string) (PlanRec, error) {
 	return s.applyPlanRec(id, func(rec *PlanRec) error {
 		rec.Status = PlanStatusBlocked
-		rec.RunAll = false
 		return nil
 	}, "blocked")
 }
@@ -619,6 +632,11 @@ func StepState(rec ExternalActionRec) string {
 	case ActionStatusRejected:
 		return "rejected"
 	case ActionStatusFailed:
+		// A write that landed but failed its readback is not a plain failure:
+		// a re-check can clear it without repeating the write.
+		if rec.ErrorClass == ActionClassMismatch {
+			return "unverified"
+		}
 		return "failed"
 	case ActionStatusUnknown:
 		return "unknown"
@@ -651,6 +669,182 @@ func actionSucceeded(rec ExternalActionRec) bool {
 	return rec.Status == "done"
 }
 
+// PlanState is the coherent plan-level state. It is derived from the plan's
+// steps and the RunAll intent, not read from the stored Status field, so a read
+// can never report a plan state that disagrees with its steps.
+type PlanState struct {
+	Status         string
+	Reason         string
+	InFlightStepID string
+}
+
+// PlanInFlight returns the step the plan is executing or waiting on, if any. A
+// gate that is polling counts, because the plan is waiting on it.
+func (s *Store) PlanInFlight(steps []ExternalActionRec) (ExternalActionRec, bool) {
+	for _, st := range steps {
+		if st.Status == ActionStatusApproved || GateWaiting(st) {
+			return st, true
+		}
+	}
+	return ExternalActionRec{}, false
+}
+
+// DerivePlanState computes the plan-level state from the plan's steps.
+func (s *Store) DerivePlanState(plan PlanRec) PlanState {
+	return s.derivePlanState(plan, s.ExternalActionsForPlan(plan.ID))
+}
+
+// DerivePlanStateFor is DerivePlanState for a caller that already holds the
+// steps, so one read does not fan out into a second.
+func (s *Store) DerivePlanStateFor(plan PlanRec, steps []ExternalActionRec) PlanState {
+	return s.derivePlanState(plan, steps)
+}
+
+func (s *Store) derivePlanState(plan PlanRec, steps []ExternalActionRec) PlanState {
+	// A completed plan is terminal; do not re-derive it.
+	if plan.Status == PlanStatusComplete {
+		return PlanState{Status: plan.Status}
+	}
+	if len(steps) == 0 {
+		if plan.Status == PlanStatusDraft {
+			return PlanState{Status: PlanStatusDraft}
+		}
+		return PlanState{Status: PlanStatusSubmitted}
+	}
+	// A step in flight outranks the stored status: the plan is running while
+	// one of its steps is, and waiting while a gate polls.
+	for _, st := range steps {
+		if GateWaiting(st) {
+			return PlanState{Status: PlanStatusWaiting, Reason: "waiting for " + stepLabel(st), InFlightStepID: st.ID}
+		}
+	}
+	for _, st := range steps {
+		if st.Status == ActionStatusApproved {
+			return PlanState{Status: PlanStatusRunning, InFlightStepID: st.ID}
+		}
+	}
+	// The first step that is not done decides the plan.
+	var current *ExternalActionRec
+	for i := range steps {
+		if !actionSucceeded(steps[i]) {
+			current = &steps[i]
+			break
+		}
+	}
+	if current == nil {
+		// Every step succeeded. The runner completes the plan on its next pass;
+		// until then the plan is still running.
+		return PlanState{Status: PlanStatusRunning, Reason: "every step is done"}
+	}
+	step := *current
+	switch {
+	case step.Status == ActionStatusUnknown:
+		return PlanState{Status: PlanStatusFailed, Reason: "the outcome of " + stepLabel(step) + " is unknown"}
+	case step.Status == ActionStatusFailed && step.ErrorClass == ActionClassMismatch:
+		// The write may have landed; only a re-check can tell. Do not replay it.
+		return PlanState{Status: PlanStatusFailed, Reason: "the write for " + stepLabel(step) + " could not be confirmed; re-check it"}
+	case step.Status == ActionStatusFailed:
+		// A retryable failure in an active batch run is retried by the runner.
+		// Every other failure is terminal and waits for a human, so the plan
+		// never reads "submitted" over a failed step.
+		if step.Retryable && plan.RunAll && (plan.Status == PlanStatusRunning || plan.Status == PlanStatusWaiting) {
+			if ready, reason := s.PlanStepReadiness(step); !ready {
+				return PlanState{Status: PlanStatusBlocked, Reason: reason}
+			}
+			return PlanState{Status: PlanStatusRunning}
+		}
+		return PlanState{Status: PlanStatusFailed, Reason: step.Error}
+	case plan.RunAll:
+		if ready, reason := s.PlanStepReadiness(step); !ready {
+			return PlanState{Status: PlanStatusBlocked, Reason: reason}
+		}
+		return PlanState{Status: PlanStatusRunning}
+	default:
+		// No batch run is active. Keep a blocked plan blocked, and otherwise
+		// leave the plan open for a human to run one step at a time.
+		if plan.Status == PlanStatusBlocked {
+			_, reason := s.PlanStepReadiness(step)
+			return PlanState{Status: PlanStatusBlocked, Reason: reason}
+		}
+		if plan.Status == PlanStatusFailed {
+			return PlanState{Status: PlanStatusFailed, Reason: step.Error}
+		}
+		return PlanState{Status: PlanStatusSubmitted}
+	}
+}
+
+// PlanStepCanRun reports whether a step may be started from the page now, and
+// why not. It folds the plan-level state into the step's own readiness, so a
+// step is never runnable while the plan is running or another step is in
+// flight. The server uses it to refuse a run; the plan view uses it to disable
+// the button, so the two cannot disagree.
+func (s *Store) PlanStepCanRun(plan PlanRec, step ExternalActionRec) (bool, string) {
+	// A finished or rejected step carries no reason; its button states the
+	// outcome, and a spurious note would read as a new problem.
+	if actionSucceeded(step) || step.Status == ActionStatusRejected {
+		return false, ""
+	}
+	steps := s.ExternalActionsForPlan(plan.ID)
+	state := s.derivePlanState(plan, steps)
+	switch state.Status {
+	case PlanStatusRunning, PlanStatusWaiting:
+		return false, "the plan is running; wait for it to pause or finish"
+	case PlanStatusComplete:
+		return false, "the plan is closed"
+	}
+	if inFlight, ok := s.PlanInFlight(steps); ok {
+		return false, "another step is running: " + stepLabel(inFlight)
+	}
+	if step.Status == ActionStatusUnknown {
+		return false, "the outcome is unknown; inspect the provider before retrying"
+	}
+	if ready, reason := s.PlanStepReadiness(step); !ready {
+		return false, reason
+	}
+	if step.Status != ActionStatusProposed && step.Status != ActionStatusFailed {
+		return false, "the step cannot run in its current state"
+	}
+	return true, ""
+}
+
+// BlockedForAmendment reports why a stopped plan cannot be amended in place, or
+// "" when it can. A failed plan may be corrected: no step may be in flight, no
+// step may have an unknown outcome, and no later step may have run, because a
+// correction would invalidate what that step already consumed.
+func (s *Store) BlockedForAmendment(plan PlanRec, stepID string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.blockedForAmendmentLocked(plan, stepID)
+}
+
+// blockedForAmendmentLocked is BlockedForAmendment for a caller that already
+// holds the store lock.
+func (s *Store) blockedForAmendmentLocked(plan PlanRec, stepID string) string {
+	steps := s.externalActionsForPlanLocked(plan.ID)
+	if _, ok := s.PlanInFlight(steps); ok {
+		return "a step is still running"
+	}
+	for _, st := range steps {
+		if st.Status == ActionStatusUnknown {
+			return "a step has an unknown outcome"
+		}
+	}
+	found := false
+	for _, st := range steps {
+		if st.ID == stepID {
+			found = true
+			continue
+		}
+		if found && actionSucceeded(st) {
+			return "a later step has already run"
+		}
+	}
+	if !found {
+		return "step not found"
+	}
+	return ""
+}
+
 func stepLabel(rec ExternalActionRec) string {
 	if rec.StepTitle != "" {
 		return rec.StepTitle
@@ -660,6 +854,10 @@ func stepLabel(rec ExternalActionRec) string {
 	}
 	return rec.ID
 }
+
+// StepLabel is the human label for a step, for reasons and messages outside
+// the store package.
+func StepLabel(rec ExternalActionRec) string { return stepLabel(rec) }
 
 // PlanStepPreflight runs the same checks a run does before it touches the
 // provider, so the run route can return the refusal as an error instead of

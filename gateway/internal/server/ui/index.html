@@ -5114,7 +5114,7 @@
       }
       // Shared by the plan status and the step state. A step uses pending, ready,
       // done and unknown; a plan uses draft, submitted, blocked and complete.
-      const planStatusLabels = { draft: "Draft", submitted: "Submitted", running: "Running", blocked: "Waiting", failed: "Failed", complete: "Complete", rejected: "Rejected", pending: "Pending", ready: "Ready", done: "Done", unknown: "Unknown" };
+      const planStatusLabels = { draft: "Draft", submitted: "Submitted", running: "Running", blocked: "Waiting", failed: "Failed", complete: "Complete", rejected: "Rejected", pending: "Pending", ready: "Ready", done: "Done", unverified: "Unverified", unknown: "Unknown" };
       // The provider's own phase, so a running step says what it is doing.
       const planPhaseLabels = { creating_project: "Creating project", project_created: "Project created", creating_compose: "Creating compose", compose_created: "Compose created", reading: "Reading app", read: "App read", setting: "Setting", set: "Set", deploying: "Deploying", deployed: "Deployed", restarting: "Restarting", restarted: "Restarted", deleting: "Deleting", cancelled: "Cancelled" };
       const planStepLabel = (s) => (s.state === "running" && s.phase && planPhaseLabels[s.phase]) ? planPhaseLabels[s.phase] : (planStatusLabels[s.state] || s.state);
@@ -5149,7 +5149,7 @@
           <p class="card-note">${esc(hint)}</p>
         </a>`;
       }
-      const planStepTone = (s) => s === "failed" ? "bad" : s === "unknown" ? "warn" : s === "done" ? "good" : (s === "pending" || s === "rejected") ? "" : "info";
+      const planStepTone = (s) => s === "failed" ? "bad" : s === "unverified" ? "warn" : s === "unknown" ? "warn" : s === "done" ? "good" : (s === "pending" || s === "rejected") ? "" : "info";
       // The target is the exact payload the gateway sends for a step. Short
       // fields are shown inline so the reader sees what will happen without a
       // click. A long document is collapsed, and carries a stable data-key so
@@ -5495,13 +5495,15 @@
       function syncPlanGate(plan, scope) {
         if (!scope) return;
         const {byStep, all} = planInputState(plan, scope);
+        const planIsRunning = plan.status === "running" || plan.status === "waiting";
         const runAll = scope.querySelector('[data-action="plan-run-all"]');
-        if (runAll) runAll.disabled = all.length > 0;
+        if (runAll) runAll.disabled = planIsRunning || all.length > 0;
         scope.querySelectorAll("[data-step]").forEach(el => {
           const btn = el.querySelector('[data-action="plan-run-step"]');
           // Only a runnable control is gated by inputs. A Done, Rejected,
-          // Running or blocked button is already disabled on its own.
-          if (btn && btn.dataset.planGated) btn.disabled = (byStep[el.dataset.step] || []).length > 0;
+          // Running or blocked button is already disabled on its own. A running
+          // plan disables every step control, not only the one in flight.
+          if (btn && btn.dataset.planGated) btn.disabled = planIsRunning || (byStep[el.dataset.step] || []).length > 0;
         });
         const note = scope.querySelector("[data-plan-gate-note]");
         if (note) note.textContent = all.length ? ("Supply " + [...new Set(all)].join(", ") + " before running.") : "";
@@ -5550,7 +5552,7 @@
       // The step's action control states the step. A runnable step gets a solid
       // Run or Retry; a step that cannot act gets an outline button with the
       // state in words, so the control and the badge never disagree.
-      function planStepRunButton(s, busy) {
+      function planStepRunButton(s, busy, planIsRunning) {
         const attrs = `data-action="plan-run-step" data-id="${esc(s.id)}" data-key="run"`;
         if (busy)
           return `<button type="button" class="plan-run" disabled ${attrs}><span class="plan-spinner" aria-hidden="true"></span>Running</button>`;
@@ -5561,6 +5563,14 @@
         const retry = s.state === "failed" || s.state === "unknown";
         const label = retry ? "Retry" : "Run";
         const icon = retry ? "↻" : "▶";
+        // The plan owns the batch while it runs. No step may start under it, so
+        // every step action is disabled even if a stale read says it can run.
+        if (planIsRunning)
+          return `<button type="button" class="plan-run" disabled ${attrs} title="The plan is running; wait for it to pause or finish."><span class="plan-run-icon" aria-hidden="true">${icon}</span>${label}</button>`;
+        // A write that landed but failed its readback is confirmed by a
+        // re-check, not repeated: a repeat could be a second mutation.
+        if (s.state === "unverified")
+          return `<button type="button" class="warn" data-action="plan-recheck" data-id="${esc(s.id)}" data-key="recheck"><span class="plan-run-icon" aria-hidden="true">⟳</span>Re-check</button>`;
         if (!s.canRun)
           return `<button type="button" class="plan-run" disabled ${attrs}${s.reason ? ` title="${esc(s.reason)}"` : ""}><span class="plan-run-icon" aria-hidden="true">${icon}</span>${label}</button>`;
         const cls = s.state === "unknown" ? "warn" : "primary";
@@ -5570,6 +5580,9 @@
       // Run all, Reject, and Complete.
       function deploymentPlanDetailMarkup(r) {
         const steps = r.steps || [];
+        // The plan owns the batch while it runs; every step control is disabled
+        // until it pauses or finishes.
+        const planIsRunning = r.status === "running" || r.status === "waiting";
         // A step id resolves to its 1-based number, so a $step: reference can
         // read as "Step 3 | uuid" and link to the panel that produces it.
         const refs = new Map(steps.map((s, i) => [s.id, {n: i + 1}]));
@@ -5588,7 +5601,7 @@
           const result = s.result ? `<p class="card-note" data-key="result">Result: <code>${esc(typeof s.result === "string" ? s.result : JSON.stringify(s.result))}</code></p>` : "";
           const stateLabel = busy && s.state !== "running" ? "Starting" : planStepLabel(s);
           const stateTone = busy && s.state !== "running" ? "info" : planStepTone(s.state);
-          const run = planStepRunButton(s, busy);
+          const run = planStepRunButton(s, busy, planIsRunning);
           // Every block below the head is keyed. A step gains and loses these
           // as it runs (a reason clears, a result or error appears), and an
           // unkeyed patch would match them by position and rebuild the rest.
@@ -5647,7 +5660,7 @@
       // While a run is in flight, poll faster than the 10-second board refresh so
       // the step's state and phase move on screen. It stops when the plan (or the
       // watched step) is terminal.
-      const planStepTerminal = (state) => ["done", "failed", "rejected", "unknown"].includes(state);
+      const planStepTerminal = (state) => ["done", "failed", "rejected", "unverified", "unknown"].includes(state);
       const planTerminal = (status) => ["complete", "failed", "rejected"].includes(status);
       async function watchPlan(planId, stepId, maxMs) {
         const deadline = Date.now() + (maxMs || 5 * 60 * 1000);
@@ -5682,6 +5695,8 @@
           return confirmBackground("Run every step?", "The steps run in order and each one changes a live system. The plan cannot be edited while it runs.", "Run all", run);
         if (name === "plan-run-step")
           return confirmBackground("Run this step?", "This runs the step against the provider now.", "Run step", run);
+        if (name === "plan-recheck")
+          return confirmBackground("Re-check this step?", "The gateway reads the provider again. It does not repeat the write.", "Re-check", run);
         if (name === "plan-reject")
           return confirmAction("Reject this plan?", "This deletes the plan and its steps. It does not undo a step that already ran.", "Reject plan", run);
         return run();
@@ -5710,6 +5725,11 @@
             await api("plans/" + enc(planId) + "/step/" + enc(stepId) + "/run", "POST", planRunBody(scope), 600000);
             notify("Plan updated.");
             await watchPlan(planId, stepId, 10 * 60 * 1000);
+            return;
+          } else if (name === "plan-recheck") {
+            await api("plans/" + enc(planId) + "/step/" + enc(stepId) + "/recheck", "POST", {}, 60000);
+            notify("Step re-checked.");
+            await changed(["deploymentPlans", "activities"]);
             return;
           } else if (name === "plan-complete") {
             await api("plans/" + enc(planId) + "/complete", "POST", {}, 35000);
@@ -12203,7 +12223,7 @@ function gitBindInputs() {
         if (name === "plan-value-walk") return openPlanValueWalk(id);
         if (name === "plan-value-prev") return planValueStep(-1);
         if (name === "plan-value-next") return planValueStep(1);
-        if (["plan-run-all", "plan-run-step", "plan-complete", "plan-reject"].includes(name)) return deploymentPlanAction(name, id, source);
+        if (["plan-run-all", "plan-run-step", "plan-recheck", "plan-complete", "plan-reject"].includes(name)) return deploymentPlanAction(name, id, source);
         if (["dns-approve", "dns-reject", "dns-retry"].includes(name)) return dnsDecision(name.slice(4), id, source);
         if (name === "git-capabilities") return gitShowCapabilities(id);
         if (name === "coolify-capabilities") return coolifyShowCapabilities(id);
